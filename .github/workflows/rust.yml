@@ -15,8 +15,14 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
+  pick:
+    uses: MeticulousHome/office-runners-pick/.github/workflows/pick-runner.yml@main
+    secrets:
+      OFFICE_RUNNERS_READER_KEY: ${{ secrets.OFFICE_RUNNERS_READER_KEY }}
+
   lint:
-    runs-on: ${{ fromJSON(vars.OFFICE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","Linux","x64","office"]' || '"ubuntu-latest"') }}
+    needs: pick
+    runs-on: ${{ fromJSON(needs.pick.outputs.general == 'true' && '["self-hosted","Linux","x64","office"]' || '"ubuntu-latest"') }}
     steps:
     - uses: actions/checkout@v4
       with:
@@ -28,7 +34,8 @@ jobs:
       run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   typecheck:
-    runs-on: ${{ fromJSON(vars.OFFICE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","Linux","x64","office"]' || '"ubuntu-latest"') }}
+    needs: pick
+    runs-on: ${{ fromJSON(needs.pick.outputs.general == 'true' && '["self-hosted","Linux","x64","office"]' || '"ubuntu-latest"') }}
     steps:
     - uses: actions/checkout@v4
       with:
@@ -38,7 +45,8 @@ jobs:
       run: cargo check --workspace --all-targets --locked
 
   test:
-    runs-on: ${{ fromJSON(vars.OFFICE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","Linux","x64","office"]' || '"ubuntu-latest"') }}
+    needs: pick
+    runs-on: ${{ fromJSON(needs.pick.outputs.general == 'true' && '["self-hosted","Linux","x64","office"]' || '"ubuntu-latest"') }}
     steps:
     - uses: actions/checkout@v4
       with:
@@ -51,7 +59,8 @@ jobs:
   # fails here. Reproduce with the seed from the log:
   # cargo +nightly test --workspace -- -Z unstable-options --shuffle --shuffle-seed <seed>
   test-random-order:
-    runs-on: ${{ fromJSON(vars.OFFICE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","Linux","x64","office"]' || '"ubuntu-latest"') }}
+    needs: pick
+    runs-on: ${{ fromJSON(needs.pick.outputs.general == 'true' && '["self-hosted","Linux","x64","office"]' || '"ubuntu-latest"') }}
     steps:
     - uses: actions/checkout@v4
       with:
@@ -62,7 +71,8 @@ jobs:
       run: cargo +nightly test --workspace -- -Z unstable-options --shuffle --shuffle-seed ${{ github.run_id }}
 
   coverage:
-    runs-on: ${{ fromJSON(vars.OFFICE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","Linux","x64","office"]' || '"ubuntu-latest"') }}
+    needs: pick
+    runs-on: ${{ fromJSON(needs.pick.outputs.general == 'true' && '["self-hosted","Linux","x64","office"]' || '"ubuntu-latest"') }}
     steps:
     - uses: actions/checkout@v4
       with:
@@ -89,7 +99,8 @@ jobs:
   # it. The Python reads it here, from a checkout of the beta the Rust
   # backend replaced; HISTORY_REQUIRE_PYTHON makes a missing setup a failure.
   rollback-compat:
-    runs-on: ${{ fromJSON(vars.OFFICE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","Linux","x64","office"]' || '"ubuntu-latest"') }}
+    needs: pick
+    runs-on: ${{ fromJSON(needs.pick.outputs.general == 'true' && '["self-hosted","Linux","x64","office"]' || '"ubuntu-latest"') }}
     steps:
     - uses: actions/checkout@v4
       with:
