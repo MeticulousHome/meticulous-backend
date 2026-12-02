@@ -5,6 +5,7 @@
 #   docker build -f packaging/Dockerfile.cross-arm64 -t meticulous-cross .
 #   docker run --rm -v "$PWD:/src" -v meticulous-cross-target:/target \
 #       -v meticulous-cross-registry:/usr/local/cargo/registry \
+#       -e METICULOUS_BACKEND_VERSION="$(bash packaging/version.sh)" \
 #       meticulous-cross packaging/build-deb-cross.sh
 FROM debian:bookworm
 RUN apt-get update -y && apt-get install -y --no-install-recommends \

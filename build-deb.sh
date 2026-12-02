@@ -2,8 +2,9 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# The workspace version ([workspace.package]), which the binary reports too.
-VERSION=$(grep '^version' "$SCRIPT_DIR/Cargo.toml" | head -1 | sed 's/.*"\(.*\)".*/\1/')
+# The workspace version plus the commit, see packaging/version.sh. Computed
+# here because .git is not in the Docker build context.
+VERSION=$(bash "$SCRIPT_DIR/packaging/version.sh")
 ARCH="${1:-arm64}"
 OUTPUT_DIR="${2:-$SCRIPT_DIR/out}"
 
@@ -17,4 +18,9 @@ docker build \
     --output "type=local,dest=$OUTPUT_DIR" \
     "$SCRIPT_DIR"
 
-echo "Built: $OUTPUT_DIR/meticulous-backend_${VERSION}_${ARCH}.deb"
+DEB="$OUTPUT_DIR/meticulous-backend_${VERSION}_${ARCH}.deb"
+if [ ! -f "$DEB" ]; then
+    echo "build-deb.sh: the build did not write $DEB" >&2
+    exit 1
+fi
+echo "Built: $DEB"

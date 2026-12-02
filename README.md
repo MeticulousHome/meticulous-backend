@@ -112,12 +112,15 @@ Set `DB_VERSION_REQUIRED` to an earlier revision: at the next boot the backend d
 
 `Dockerfile.deb` builds the binary natively for the target and assembles the package: `/usr/bin/meticulous-backend`, `met-config`, the data under `/opt/meticulous-backend`, and the paths the machine image still uses from the Python package.
 
+The package version is the workspace version in `Cargo.toml`, bumped by hand, plus the commit it was built from: `1.0.0+g<first 8 characters of the commit hash>`, with `.dirty` appended when tracked files differ from that commit. `packaging/version.sh` prints it, and every build of the package takes it from there.
+
 To try a build on a machine from an amd64 workstation, cross-compile instead (`packaging/Dockerfile.cross-arm64`):
 
 ```bash
 docker build -f packaging/Dockerfile.cross-arm64 -t meticulous-cross .
 docker run --rm -v "$PWD:/src" -v meticulous-cross-target:/target \
     -v meticulous-cross-registry:/usr/local/cargo/registry \
+    -e METICULOUS_BACKEND_VERSION="$(bash packaging/version.sh)" \
     meticulous-cross packaging/build-deb-cross.sh
 ```
 
