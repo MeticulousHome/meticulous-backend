@@ -512,6 +512,38 @@ async fn post_partial_retraction_out_of_range_returns_400() {
     assert_eq!(bench.writes(), no_writes());
 }
 
+/// The Dial sends `screen_brightness` as a fraction; a whole 1 from a
+/// client must still save as the float the default (`config::defaults`) is,
+/// or the type check refuses every later float.
+#[tokio::test]
+async fn post_screen_brightness_integer_is_stored_as_float() {
+    let bench = Bench::new();
+    let reply = bench.post_settings(json!({"screen_brightness": 1})).await;
+
+    assert_eq!(reply.status_code(), 200);
+    bench.assert_saved(json!({"screen_brightness": 1.0}));
+    assert!(bench.user()["screen_brightness"].is_f64());
+}
+
+/// A brightness below `config::SCREEN_BRIGHTNESS_MIN` would turn the awake
+/// screen off, with no way to find the setting again; above 1 is not a
+/// fraction.
+#[tokio::test]
+async fn post_screen_brightness_out_of_range_returns_400() {
+    for value in [json!(0), json!(0.005), json!(1.5)] {
+        let bench = Bench::new();
+        let reply = bench
+            .post_settings(json!({"screen_brightness": value}))
+            .await;
+
+        bench.assert_rejected(
+            &reply,
+            400,
+            "screen_brightness must be between 0.01 and 1.00",
+        );
+    }
+}
+
 /// tests/test_api_settings.py::TestSettingsAPI::test_post_auto_purge_writes_the_flag_to_the_esp32
 #[tokio::test]
 async fn post_auto_purge_writes_the_flag_to_the_esp32() {

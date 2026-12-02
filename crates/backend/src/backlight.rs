@@ -1,5 +1,9 @@
 //! `backlight_controller.py`: fade the display's sysfs backlight to a
 //! fraction of its maximum on a background thread.
+//!
+//! The level a client asks for (1 awake, 0.33 on the idle screen, 0 off) is
+//! relative to the user's `screen_brightness` setting: the panel goes to
+//! `level * screen_brightness` of its maximum.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,6 +14,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde_json::Value;
 
+use crate::config::{SCREEN_BRIGHTNESS_MAX, SCREEN_BRIGHTNESS_MIN};
 use crate::os_update::python_round;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +28,10 @@ pub struct BacklightController {
     max_brightness_file: PathBuf,
     max_brightness: Mutex<Option<i64>>,
     adjust: Mutex<Option<(Arc<AtomicBool>, JoinHandle<()>)>>,
+    /// The saved `screen_brightness` setting every level is scaled by.
+    screen_brightness: Mutex<f64>,
+    /// The last level a client asked for, re-applied when the setting changes.
+    level: Mutex<f64>,
 }
 
 /// A JSON number or bool as Python arithmetic sees it.
@@ -41,17 +50,42 @@ impl BacklightController {
             max_brightness_file: sysfs_dir.join("max_brightness"),
             max_brightness: Mutex::new(None),
             adjust: Mutex::new(None),
+            screen_brightness: Mutex::new(SCREEN_BRIGHTNESS_MAX),
+            level: Mutex::new(1.0),
         }
     }
 
+    /// Load the saved `screen_brightness` without touching the panel (at
+    /// startup, before any client asked for a level).
+    pub fn load_screen_brightness(&self, value: f64) {
+        *self.screen_brightness.lock() = clamp_screen_brightness(value);
+    }
+
+    /// A new `screen_brightness` was saved: fade the last level asked for to
+    /// it, with the same one second curve every dim uses.
+    pub fn set_screen_brightness(self: &Arc<Self>, value: f64, leave_hardware_alone: bool) {
+        self.load_screen_brightness(value);
+        let level = *self.level.lock();
+        self.dim(
+            &Value::from(level),
+            &Value::from("curve"),
+            &Value::from(1),
+            None,
+            leave_hardware_alone,
+        );
+    }
+
     /// `BacklightController.dim`: a fade of `target_time` seconds at 75
-    /// steps per second. `leave_hardware_alone` is `Machine.emulated` (and
-    /// the faked hardware).
+    /// steps per second to `target_percent` of the user's brightness.
+    /// `preview` stands in for the saved `screen_brightness` for this fade
+    /// only (the Dial's brightness screen while the knob turns).
+    /// `leave_hardware_alone` is `Machine.emulated` (and the faked hardware).
     pub fn dim(
         self: &Arc<Self>,
         target_percent: &Value,
         interpolation: &Value,
         target_time: &Value,
+        preview: Option<f64>,
         leave_hardware_alone: bool,
     ) {
         let Some(mut target) = as_number(target_percent) else {
@@ -62,7 +96,14 @@ impl BacklightController {
             return;
         };
         target = target.clamp(0.0, 1.0);
-        tracing::info!("Adjusting Brightness to {}", pyfmt::repr_f64(target));
+        *self.level.lock() = target;
+        let scale = preview.map_or_else(|| *self.screen_brightness.lock(), clamp_screen_brightness);
+        tracing::info!(
+            "Adjusting Brightness to {} (screen brightness {})",
+            pyfmt::repr_f64(target),
+            pyfmt::repr_f64(scale)
+        );
+        let target = target * scale;
         if leave_hardware_alone {
             return;
         }
@@ -110,6 +151,11 @@ impl BacklightController {
     #[cfg(test)]
     pub fn is_adjusting(&self) -> bool {
         self.adjust.lock().is_some()
+    }
+
+    #[cfg(test)]
+    pub fn screen_brightness(&self) -> f64 {
+        *self.screen_brightness.lock()
     }
 
     fn current_raw_brightness(&self) -> Result<i64, String> {
@@ -182,6 +228,14 @@ impl BacklightController {
             pyfmt::repr_f64(start.elapsed().as_secs_f64())
         );
         Ok(())
+    }
+}
+
+fn clamp_screen_brightness(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(SCREEN_BRIGHTNESS_MIN, SCREEN_BRIGHTNESS_MAX)
+    } else {
+        SCREEN_BRIGHTNESS_MAX
     }
 }
 

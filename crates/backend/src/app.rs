@@ -183,6 +183,11 @@ impl App {
             env.hooks.fake_hardware,
         ));
         let backlight = Arc::new(BacklightController::new(system.backlight.clone()));
+        backlight.load_screen_brightness(
+            config
+                .get_f64(config::keys::USER, config::keys::SCREEN_BRIGHTNESS)
+                .unwrap_or(config::SCREEN_BRIGHTNESS_DEFAULT),
+        );
         let imager = Arc::new(DiscImager::new(
             notifications.clone(),
             host.clone(),
