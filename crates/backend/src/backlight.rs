@@ -3,7 +3,9 @@
 //!
 //! The level a client asks for (1 awake, 0.33 on the idle screen, 0 off) is
 //! relative to the user's `screen_brightness` setting: the panel goes to
-//! `level * screen_brightness` of its maximum.
+//! `level * perceived_to_light(screen_brightness)` of its maximum. The setting
+//! stays linear in how bright the screen looks; only the light it asks of the
+//! panel follows the eye's curve.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -103,7 +105,7 @@ impl BacklightController {
             pyfmt::repr_f64(target),
             pyfmt::repr_f64(scale)
         );
-        let target = target * scale;
+        let target = target * perceived_to_light(scale);
         if leave_hardware_alone {
             return;
         }
@@ -189,7 +191,12 @@ impl BacklightController {
         stop: &AtomicBool,
     ) -> Result<(), String> {
         let current = self.current_raw_brightness()? as f64;
-        let target = python_round(self.max_raw_brightness()? as f64 * target_percent);
+        let mut target = python_round(self.max_raw_brightness()? as f64 * target_percent);
+        // A lit level never rounds to off: a dim screen_brightness on the idle
+        // screen (0.33 of it) would otherwise turn the panel off.
+        if target_percent > 0.0 {
+            target = target.max(1);
+        }
         let interpolation =
             interpolation.ok_or("Interpolation must be 'linear' or 'curve'".to_string())?;
         let target_time = target_time.ok_or("unsupported operand type(s) for *".to_string())?;
@@ -231,6 +238,18 @@ impl BacklightController {
     }
 }
 
+/// The share of the panel's light for a `screen_brightness`. The eye sees
+/// light roughly logarithmically, so the linear setting maps to light
+/// exponentially: every step of the setting is the same ratio of light, from
+/// `SCREEN_BRIGHTNESS_MIN` of the maximum at the bottom to all of it at the
+/// top. Without it the top half of the setting looks almost the same and the
+/// screen only gets visibly darker in the last few percent.
+fn perceived_to_light(screen_brightness: f64) -> f64 {
+    let value = clamp_screen_brightness(screen_brightness);
+    SCREEN_BRIGHTNESS_MIN
+        .powf((SCREEN_BRIGHTNESS_MAX - value) / (SCREEN_BRIGHTNESS_MAX - SCREEN_BRIGHTNESS_MIN))
+}
+
 fn clamp_screen_brightness(value: f64) -> f64 {
     if value.is_finite() {
         value.clamp(SCREEN_BRIGHTNESS_MIN, SCREEN_BRIGHTNESS_MAX)
@@ -252,5 +271,39 @@ fn python_type(value: &Value) -> &'static str {
         Value::Object(_) => "dict",
         Value::Bool(_) => "bool",
         Value::Number(_) => "float",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The ends of the setting keep their light (1% and all of it), and every
+    /// step of the setting is the same ratio of light. Without the curve 50%
+    /// would be half the light, which looks nearly as bright as 100%.
+    /// Expected values: 0.01^(0.5 / 0.99) = 0.0977 for 50%.
+    #[test]
+    fn perceived_to_light_is_exponential_between_the_ends() {
+        assert!((perceived_to_light(SCREEN_BRIGHTNESS_MIN) - SCREEN_BRIGHTNESS_MIN).abs() < 1e-12);
+        assert!((perceived_to_light(SCREEN_BRIGHTNESS_MAX) - 1.0).abs() < 1e-12);
+        assert!((perceived_to_light(0.5) - 0.0977).abs() < 1e-4);
+        let steps: Vec<f64> = (1..=100)
+            .map(|p| perceived_to_light(f64::from(p) / 100.0))
+            .collect();
+        let ratio = steps[1] / steps[0];
+        for pair in steps.windows(2) {
+            assert!((pair[1] / pair[0] - ratio).abs() < 1e-9);
+        }
+    }
+
+    /// Out of range or not a number is clamped as the setting is.
+    #[test]
+    fn perceived_to_light_clamps_like_the_setting() {
+        assert_eq!(
+            perceived_to_light(0.0),
+            perceived_to_light(SCREEN_BRIGHTNESS_MIN)
+        );
+        assert_eq!(perceived_to_light(2.0), 1.0);
+        assert_eq!(perceived_to_light(f64::NAN), 1.0);
     }
 }
