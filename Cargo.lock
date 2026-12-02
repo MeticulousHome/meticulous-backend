@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "esp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "indexmap",
  "md-5 0.10.6",
@@ -1194,7 +1194,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "history"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1797,7 +1797,7 @@ dependencies = [
 
 [[package]]
 name = "meticulous-backend"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2364,7 +2364,7 @@ dependencies = [
 
 [[package]]
 name = "profile"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "md-5 0.11.0",
  "pyfmt",
@@ -2375,7 +2375,7 @@ dependencies = [
 
 [[package]]
 name = "pyfmt"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "ryu",
  "serde_json",
@@ -2493,7 +2493,7 @@ dependencies = [
 
 [[package]]
 name = "redactor"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aho-corasick",
  "hmac 0.12.1",
@@ -3765,7 +3765,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tstype"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde_json",
 ]
