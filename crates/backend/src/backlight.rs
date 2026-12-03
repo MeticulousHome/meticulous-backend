@@ -239,16 +239,21 @@ impl BacklightController {
     }
 }
 
+/// The power that maps the linear setting to light (see `perceived_to_light`).
+/// Lower than the 2.2 display gamma on purpose: on the panel's 100 steps it
+/// leaves more distinct levels at the dim end (1 to 25 % of the setting spans
+/// 11 of them).
+const PERCEPTUAL_EXPONENT: f64 = 1.6;
+
 /// The share of the panel's light for a `screen_brightness`. The eye sees
-/// light roughly logarithmically, so the linear setting maps to light
-/// exponentially: every step of the setting is the same ratio of light, from
-/// `SCREEN_BRIGHTNESS_MIN` of the maximum at the bottom to all of it at the
-/// top. Without it the top half of the setting looks almost the same and the
-/// screen only gets visibly darker in the last few percent.
+/// light roughly logarithmically, so the linear setting maps to light on a
+/// power curve, `screen_brightness ^ 1.6`: darker than linear in the middle
+/// (50 % gives a third of the light), all of it at the top. Without it the top
+/// half of the setting looks almost the same and the screen only gets visibly
+/// darker in the last few percent. The bottom of the setting asks for less
+/// than the panel's lowest step; `adjust` keeps a lit level at that step.
 fn perceived_to_light(screen_brightness: f64) -> f64 {
-    let value = clamp_screen_brightness(screen_brightness);
-    SCREEN_BRIGHTNESS_MIN
-        .powf((SCREEN_BRIGHTNESS_MAX - value) / (SCREEN_BRIGHTNESS_MAX - SCREEN_BRIGHTNESS_MIN))
+    clamp_screen_brightness(screen_brightness).powf(PERCEPTUAL_EXPONENT)
 }
 
 fn clamp_screen_brightness(value: f64) -> f64 {
@@ -279,21 +284,26 @@ fn python_type(value: &Value) -> &'static str {
 mod tests {
     use super::*;
 
-    /// The ends of the setting keep their light (1% and all of it), and every
-    /// step of the setting is the same ratio of light. Without the curve 50%
-    /// would be half the light, which looks nearly as bright as 100%.
-    /// Expected values: 0.01^(0.5 / 0.99) = 0.0977 for 50%.
+    /// The setting maps to light on the 1.6 power curve: all of it at the
+    /// top, less than linear below, and every step brighter than the last.
+    /// Without the curve 50% would be half the light, which looks nearly as
+    /// bright as 100%. Expected values: 0.5^1.6 = 0.3299, 0.25^1.6 = 0.1088,
+    /// 0.01^1.6 = 0.00063.
     #[test]
-    fn perceived_to_light_is_exponential_between_the_ends() {
-        assert!((perceived_to_light(SCREEN_BRIGHTNESS_MIN) - SCREEN_BRIGHTNESS_MIN).abs() < 1e-12);
+    fn perceived_to_light_is_a_power_curve() {
         assert!((perceived_to_light(SCREEN_BRIGHTNESS_MAX) - 1.0).abs() < 1e-12);
-        assert!((perceived_to_light(0.5) - 0.0977).abs() < 1e-4);
+        assert!((perceived_to_light(0.5) - 0.3299).abs() < 1e-4);
+        assert!((perceived_to_light(0.25) - 0.1088).abs() < 1e-4);
+        assert!((perceived_to_light(SCREEN_BRIGHTNESS_MIN) - 0.00063).abs() < 1e-5);
         let steps: Vec<f64> = (1..=100)
             .map(|p| perceived_to_light(f64::from(p) / 100.0))
             .collect();
-        let ratio = steps[1] / steps[0];
         for pair in steps.windows(2) {
-            assert!((pair[1] / pair[0] - ratio).abs() < 1e-9);
+            assert!(pair[1] > pair[0]);
+            assert!(pair[1] <= 1.0);
+        }
+        for (p, light) in (1..=99).zip(&steps) {
+            assert!(*light < f64::from(p) / 100.0);
         }
     }
 

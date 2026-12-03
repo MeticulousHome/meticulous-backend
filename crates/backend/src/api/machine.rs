@@ -577,7 +577,7 @@ mod tests {
     /// Without it a user who turned the screen down would get full brightness
     /// back on every wake, since the Dial always asks for level 1. Expected
     /// values: max_brightness 200 (the fixture) times the level times the
-    /// light for the saved `screen_brightness` (0.0977 for 0.5, see
+    /// light for the saved `screen_brightness` (0.5^1.6 = 0.3299, see
     /// `backlight::perceived_to_light`); saving it moves the last level (1,
     /// the default) to the new value at once, without a fade.
     #[tokio::test]
@@ -588,23 +588,24 @@ mod tests {
         let reply = post_settings(&app, r#"{"screen_brightness": 0.5}"#).await;
         assert_eq!(reply.status_code(), 200);
         app.backlight.wait();
-        assert_eq!(sysfs_brightness(&dir), "20");
+        assert_eq!(sysfs_brightness(&dir), "66");
         // No fade: the one second curve every other dim uses would take 1 s.
         assert!(saved.elapsed() < std::time::Duration::from_millis(500));
 
         let reply = post_backlight(&app, r#"{"brightness": 0.5, "animation_time": 0.04}"#).await;
         assert_eq!(reply.status_code(), 200);
         app.backlight.wait();
-        assert_eq!(sysfs_brightness(&dir), "10");
+        assert_eq!(sysfs_brightness(&dir), "33");
     }
 
     /// The Dial's brightness screen previews the knob's value through
     /// `screen_brightness` on the backlight route; a cancel sends level 1
     /// without it. Without this test a preview that leaked into the saved
     /// value would leave the cancelled brightness in place. Expected values:
-    /// 200 times the light for 0.25 (0.0305), then the saved 1.0 (the
-    /// default), then the 0.01 floor of `config::SCREEN_BRIGHTNESS_MIN` for a
-    /// preview below it (200 * 0.01).
+    /// 200 times the light for 0.25 (0.25^1.6 = 0.1088), then the saved 1.0
+    /// (the default), then a preview below `config::SCREEN_BRIGHTNESS_MIN`,
+    /// clamped to 0.01 (200 * 0.01^1.6 = 0.13), held at the panel's lowest
+    /// lit step, 1.
     #[tokio::test]
     async fn screen_brightness_preview_is_not_saved() {
         let (_dir, app) = real_backlight_app();
@@ -612,7 +613,7 @@ mod tests {
         let preview = r#"{"brightness": 1, "screen_brightness": 0.25, "animation_time": 0.04}"#;
         assert_eq!(post_backlight(&app, preview).await.status_code(), 200);
         app.backlight.wait();
-        assert_eq!(sysfs_brightness(&dir), "6");
+        assert_eq!(sysfs_brightness(&dir), "22");
         assert_eq!(app.backlight.screen_brightness(), 1.0);
         assert_eq!(
             app.config.get_f64(keys::USER, keys::SCREEN_BRIGHTNESS),
@@ -627,10 +628,10 @@ mod tests {
         let too_dark = r#"{"brightness": 1, "screen_brightness": 0, "animation_time": 0.04}"#;
         assert_eq!(post_backlight(&app, too_dark).await.status_code(), 200);
         app.backlight.wait();
-        assert_eq!(sysfs_brightness(&dir), "2");
+        assert_eq!(sysfs_brightness(&dir), "1");
 
         // A lit level that rounds to nothing keeps the panel at its lowest
-        // step (200 * 0.1 * 0.01 = 0.2); level 0 still turns it off.
+        // step (200 * 0.1 * 0.01^1.6 = 0.013); level 0 still turns it off.
         let dim_idle = r#"{"brightness": 0.1, "screen_brightness": 0.01, "animation_time": 0.04}"#;
         assert_eq!(post_backlight(&app, dim_idle).await.status_code(), 200);
         app.backlight.wait();
