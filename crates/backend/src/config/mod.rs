@@ -65,6 +65,7 @@ pub mod keys {
     pub const PROFILE_ORDER: &str = "profile_order";
     pub const HOSTNAME_OVERRIDE: &str = "hostname_override";
     pub const CLOCK_FORMAT_24_HOUR: &str = "clock_format_24_hour";
+    pub const SCREEN_BRIGHTNESS: &str = "screen_brightness";
 
     // logging
     pub const LOGGING_SENSOR_MESSAGES: &str = "log_all_sensor_messages";
@@ -99,6 +100,13 @@ pub const PARTIAL_RETRACTION_MIN: f64 = 36.26;
 pub const PARTIAL_RETRACTION_MAX: f64 = 67.99;
 /// Maximum piston travel in mm.
 pub const MAX_PISTON_POSITION: f64 = 75.0;
+
+/// The `screen_brightness` setting: the fraction of the panel's maximum the
+/// awake screen uses, down to 1 %: the backlight is never turned fully off
+/// by it, so the user can always find the setting again.
+pub const SCREEN_BRIGHTNESS_DEFAULT: f64 = 1.0;
+pub const SCREEN_BRIGHTNESS_MIN: f64 = 0.01;
+pub const SCREEN_BRIGHTNESS_MAX: f64 = 1.0;
 
 pub const USB_MODES: [&str; 3] = ["client", "host", "dual_role"];
 
@@ -168,6 +176,7 @@ pub fn defaults() -> Value {
             PROFILE_ORDER: [],
             HOSTNAME_OVERRIDE: null,
             CLOCK_FORMAT_24_HOUR: true,
+            SCREEN_BRIGHTNESS: SCREEN_BRIGHTNESS_DEFAULT,
         },
         WIFI: {
             WIFI_MODE: WIFI_MODE_AP,

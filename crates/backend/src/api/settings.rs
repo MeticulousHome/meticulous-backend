@@ -97,6 +97,9 @@ fn validate(user: &Map<String, Value>, target: &str, value: &Value) -> Result<()
     if target == keys::PROFILE_PARTIAL_RETRACTION {
         validate_partial_retraction(value.as_f64().unwrap_or(f64::NAN)).map_err(Refusal::Other)?;
     }
+    if target == keys::SCREEN_BRIGHTNESS {
+        validate_screen_brightness(value.as_f64().unwrap_or(f64::NAN)).map_err(Refusal::Other)?;
+    }
     Ok(())
 }
 
@@ -119,6 +122,21 @@ pub fn validate_partial_retraction(value: f64) -> Result<(), String> {
         "partial_retraction must be between {:.2} and {:.2} mm",
         config::PARTIAL_RETRACTION_MIN,
         config::PARTIAL_RETRACTION_MAX
+    ))
+}
+
+/// `screen_brightness` is a fraction of the panel's maximum, never 0: the
+/// awake screen always stays lit.
+pub fn validate_screen_brightness(value: f64) -> Result<(), String> {
+    if value.is_finite()
+        && (config::SCREEN_BRIGHTNESS_MIN..=config::SCREEN_BRIGHTNESS_MAX).contains(&value)
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "screen_brightness must be between {:.2} and {:.2}",
+        config::SCREEN_BRIGHTNESS_MIN,
+        config::SCREEN_BRIGHTNESS_MAX
     ))
 }
 
@@ -203,7 +221,7 @@ async fn post(app: Arc<App>, req: Request) -> Reply {
     };
     let mut reply = Reply::base();
     for (target, mut value) in entries {
-        if target == keys::PROFILE_PARTIAL_RETRACTION {
+        if target == keys::PROFILE_PARTIAL_RETRACTION || target == keys::SCREEN_BRIGHTNESS {
             // isinstance(True, int) holds in Python.
             if let Some(i) = value.as_i64() {
                 value = json!(i as f64);
@@ -320,6 +338,15 @@ async fn post(app: Arc<App>, req: Request) -> Reply {
                 .machine
                 .set_tare_behavior(value.as_str().unwrap_or_default()),
             keys::SHOT_DATA_SHARING => app.shot_sharing.on_setting_changed(&app, &value),
+            keys::SCREEN_BRIGHTNESS => {
+                let brightness = value.as_f64().unwrap_or(config::SCREEN_BRIGHTNESS_DEFAULT);
+                let leave_alone = app.emulated() || app.env.hooks.fake_hardware;
+                let controller = app.backlight.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    controller.set_screen_brightness(brightness, leave_alone)
+                })
+                .await;
+            }
             _ => {}
         }
         work.insert(target, value);

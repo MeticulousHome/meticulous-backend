@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::api::{local_only, redact_ip};
 use crate::app::App;
+use crate::config::keys;
 use crate::http::{Kind, Reply, Request, Route};
 use crate::limited_access;
 
@@ -177,12 +178,32 @@ async fn backlight(app: Arc<App>, req: Request) -> Reply {
         .get("animation_time")
         .cloned()
         .unwrap_or_else(|| json!(1));
+    // A `screen_brightness` to try instead of the saved one, for this fade
+    // only: the Dial's brightness screen while the knob turns. Not saved.
+    let preview = match settings.get(keys::SCREEN_BRIGHTNESS) {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_f64() {
+            Some(preview) if !value.is_boolean() => Some(preview),
+            _ => {
+                return Reply::base().status(400).json(json!({
+                    "status": "error",
+                    "error": "screen_brightness must be a number",
+                }));
+            }
+        },
+    };
     if !brightness.is_null() {
         tracing::info!("Dimming to {}", crate::ota::python_str(&brightness));
         let leave_alone = app.emulated() || app.env.hooks.fake_hardware;
         let controller = app.backlight.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            controller.dim(&brightness, &interpolation, &animation_time, leave_alone)
+            controller.dim(
+                &brightness,
+                &interpolation,
+                &animation_time,
+                preview,
+                leave_alone,
+            )
         })
         .await;
     }
@@ -538,6 +559,108 @@ mod tests {
             std::fs::read_to_string(dir.join("brightness")).expect("read"),
             "20\n"
         );
+    }
+
+    fn post_settings(app: &Arc<App>, body: &str) -> impl std::future::Future<Output = Reply> {
+        call(
+            app,
+            http::Method::POST,
+            "/api/v1/settings",
+            body.to_string(),
+        )
+    }
+
+    fn sysfs_brightness(dir: &std::path::Path) -> String {
+        std::fs::read_to_string(dir.join("brightness")).expect("read")
+    }
+
+    /// Without it a user who turned the screen down would get full brightness
+    /// back on every wake, since the Dial always asks for level 1. Expected
+    /// values: max_brightness 200 (the fixture) times the level times the
+    /// light for the saved `screen_brightness` (0.5^1.6 = 0.3299, see
+    /// `backlight::perceived_to_light`); saving it moves the last level (1,
+    /// the default) to the new value at once, without a fade.
+    #[tokio::test]
+    async fn saved_screen_brightness_scales_every_level() {
+        let (_dir, app) = real_backlight_app();
+        let dir = backlight_files(&app);
+        let saved = std::time::Instant::now();
+        let reply = post_settings(&app, r#"{"screen_brightness": 0.5}"#).await;
+        assert_eq!(reply.status_code(), 200);
+        app.backlight.wait();
+        assert_eq!(sysfs_brightness(&dir), "66");
+        // No fade: the one second curve every other dim uses would take 1 s.
+        assert!(saved.elapsed() < std::time::Duration::from_millis(500));
+
+        let reply = post_backlight(&app, r#"{"brightness": 0.5, "animation_time": 0.04}"#).await;
+        assert_eq!(reply.status_code(), 200);
+        app.backlight.wait();
+        assert_eq!(sysfs_brightness(&dir), "33");
+    }
+
+    /// The Dial's brightness screen previews the knob's value through
+    /// `screen_brightness` on the backlight route; a cancel sends level 1
+    /// without it. Without this test a preview that leaked into the saved
+    /// value would leave the cancelled brightness in place. Expected values:
+    /// 200 times the light for 0.25 (0.25^1.6 = 0.1088), then the saved 1.0
+    /// (the default), then a preview below `config::SCREEN_BRIGHTNESS_MIN`,
+    /// clamped to 0.01 (200 * 0.01^1.6 = 0.13), held at the panel's lowest
+    /// lit step, 1.
+    #[tokio::test]
+    async fn screen_brightness_preview_is_not_saved() {
+        let (_dir, app) = real_backlight_app();
+        let dir = backlight_files(&app);
+        let preview = r#"{"brightness": 1, "screen_brightness": 0.25, "animation_time": 0.04}"#;
+        assert_eq!(post_backlight(&app, preview).await.status_code(), 200);
+        app.backlight.wait();
+        assert_eq!(sysfs_brightness(&dir), "22");
+        assert_eq!(app.backlight.screen_brightness(), 1.0);
+        assert_eq!(
+            app.config.get_f64(keys::USER, keys::SCREEN_BRIGHTNESS),
+            Some(1.0)
+        );
+
+        let cancel = r#"{"brightness": 1, "animation_time": 0.04}"#;
+        assert_eq!(post_backlight(&app, cancel).await.status_code(), 200);
+        app.backlight.wait();
+        assert_eq!(sysfs_brightness(&dir), "200");
+
+        let too_dark = r#"{"brightness": 1, "screen_brightness": 0, "animation_time": 0.04}"#;
+        assert_eq!(post_backlight(&app, too_dark).await.status_code(), 200);
+        app.backlight.wait();
+        assert_eq!(sysfs_brightness(&dir), "1");
+
+        // A lit level that rounds to nothing keeps the panel at its lowest
+        // step (200 * 0.1 * 0.01^1.6 = 0.013); level 0 still turns it off.
+        let dim_idle = r#"{"brightness": 0.1, "screen_brightness": 0.01, "animation_time": 0.04}"#;
+        assert_eq!(post_backlight(&app, dim_idle).await.status_code(), 200);
+        app.backlight.wait();
+        assert_eq!(sysfs_brightness(&dir), "1");
+        let off = r#"{"brightness": 0, "animation_time": 0.04}"#;
+        assert_eq!(post_backlight(&app, off).await.status_code(), 200);
+        app.backlight.wait();
+        assert_eq!(sysfs_brightness(&dir), "0");
+    }
+
+    /// A preview that is not a number is refused before the panel moves.
+    #[tokio::test]
+    async fn screen_brightness_preview_must_be_a_number() {
+        let (_dir, app) = real_backlight_app();
+        let dir = backlight_files(&app);
+        for preview in [r#""0.5""#, "true"] {
+            let reply = post_backlight(
+                &app,
+                &format!(r#"{{"brightness": 1, "screen_brightness": {preview}}}"#),
+            )
+            .await;
+            assert_eq!(reply.status_code(), 400);
+            assert_eq!(
+                body(&reply),
+                json!({"status": "error", "error": "screen_brightness must be a number"})
+            );
+        }
+        assert!(!app.backlight.is_adjusting());
+        assert_eq!(sysfs_brightness(&dir), "20\n");
     }
 
     async fn post_time(app: &Arc<App>, body: &str) -> Reply {
