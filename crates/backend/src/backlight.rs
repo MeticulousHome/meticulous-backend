@@ -63,15 +63,16 @@ impl BacklightController {
         *self.screen_brightness.lock() = clamp_screen_brightness(value);
     }
 
-    /// A new `screen_brightness` was saved: fade the last level asked for to
-    /// it, with the same one second curve every dim uses.
+    /// A new `screen_brightness` was saved: the last level asked for goes to
+    /// it at once, no fade (the Dial's brightness screen already shows the
+    /// value it saves, from its previews).
     pub fn set_screen_brightness(self: &Arc<Self>, value: f64, leave_hardware_alone: bool) {
         self.load_screen_brightness(value);
         let level = *self.level.lock();
         self.dim(
             &Value::from(level),
             &Value::from("curve"),
-            &Value::from(1),
+            &Value::from(0),
             None,
             leave_hardware_alone,
         );

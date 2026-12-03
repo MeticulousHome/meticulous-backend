@@ -578,16 +578,19 @@ mod tests {
     /// back on every wake, since the Dial always asks for level 1. Expected
     /// values: max_brightness 200 (the fixture) times the level times the
     /// light for the saved `screen_brightness` (0.0977 for 0.5, see
-    /// `backlight::perceived_to_light`); saving it fades the last level (1,
-    /// the default) to the new value at once.
+    /// `backlight::perceived_to_light`); saving it moves the last level (1,
+    /// the default) to the new value at once, without a fade.
     #[tokio::test]
     async fn saved_screen_brightness_scales_every_level() {
         let (_dir, app) = real_backlight_app();
         let dir = backlight_files(&app);
+        let saved = std::time::Instant::now();
         let reply = post_settings(&app, r#"{"screen_brightness": 0.5}"#).await;
         assert_eq!(reply.status_code(), 200);
         app.backlight.wait();
         assert_eq!(sysfs_brightness(&dir), "20");
+        // No fade: the one second curve every other dim uses would take 1 s.
+        assert!(saved.elapsed() < std::time::Duration::from_millis(500));
 
         let reply = post_backlight(&app, r#"{"brightness": 0.5, "animation_time": 0.04}"#).await;
         assert_eq!(reply.status_code(), 200);
