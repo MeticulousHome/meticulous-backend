@@ -185,8 +185,8 @@ pub fn qr_contents(app: &App) -> PyResult<String> {
     }
     if let Some(ip) = config.ips.first() {
         return Ok(match ip.addr {
-            std::net::IpAddr::V6(v6) => format!("http://[{v6}]:{port}"),
-            std::net::IpAddr::V4(v4) => format!("http://{v4}:{port}"),
+            std::net::IpAddr::V6(v6) => format!("http://[{v6}]"),
+            std::net::IpAddr::V4(v4) => format!("http://{v4}"),
         });
     }
     Ok(format!("http://{}.local:{port}", config.hostname))
