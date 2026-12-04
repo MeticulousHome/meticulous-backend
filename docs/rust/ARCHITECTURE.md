@@ -110,6 +110,31 @@ from a checkout of `f403168`.
   sends a request through the real route table, like the Python suite's
   `AsyncHTTPTestCase`.
 
+## Wi-Fi config request tracing
+
+The Qt Dial sends a fresh UUIDv4 (32 lowercase hex digits) in `X-Meticulous-Wifi-Trace` on
+`GET /api/v1/wifi/config`. Search the Dial and backend journals for its `trace_id`. The real Wi-Fi route
+admits up to 30 traces per rolling minute per process, with at most three INFO records per admitted
+request. Missing, malformed, repeated header fields and requests beyond the budget follow the normal
+route without tracing. The new records contain the request ID, timings, counts and a success flag.
+Check the backend log level and trace budget before interpreting a missing `received` line.
+
+- The Dial's `dispatch` marks its call to Qt before network I/O. `dial_mono_ms` is relative to the
+  Dial process clock. The backend's `received` marks entry to the Wi-Fi config handler after HTTP
+  dispatch and trace admission. On the same machine, journal monotonic timestamps can bracket
+  the hand-off to handler gap, which includes Qt scheduling, socket or proxy time, HTTP parsing,
+  and routing. The trace cannot isolate time in Qt's connection pool or prove when bytes left Qt.
+- `worker_started` records `queue_us` from submitting to Tokio's blocking pool to entering the
+  closure, including scheduling. This excludes earlier transport and HTTP work.
+- `finished` reports `worker_us` and elapsed microseconds for settings, current device config,
+  shallow health and legacy profile migration. Profile enumeration and per-profile security lookups
+  report counts and aggregate elapsed time. `security_max_us` is the longest lookup. The enumeration
+  and security buckets include checks for already migrated profiles, so they can overlap with migration
+  time. Other migration commands are measured in the migration phase. A phase
+  that was never reached is `None`. Shallow health timing covers the synchronous path and scheduling
+  any refresh. Background probes, subprocess internals and response delivery are outside the trace.
+  A worker that stays blocked can leave `received` or `worker_started` without a final breakdown.
+
 ## Socket.IO payload types
 
 Payloads are built as `serde_json::Value`s by hand, for Python's key order
