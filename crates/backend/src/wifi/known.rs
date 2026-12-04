@@ -2,8 +2,11 @@
 //! `KnownWifis` is a legacy list whose passwords are migrated into
 //! NetworkManager profiles and then scrubbed.
 
+use std::time::Instant;
+
 use serde_json::{Map, Value, json};
 
+use super::config_trace::KnownWifiTimings;
 use super::types::{AP_CONNECTION, WifiType};
 use super::{WifiManager, cmd};
 use crate::config::{WIFI_MODE_CLIENT, keys, python_truthy};
@@ -81,12 +84,32 @@ impl WifiManager {
     /// `getNetworkManagerWifiConnections()`: saved client profiles by name,
     /// with their security.
     pub fn get_network_manager_wifi_connections(&self) -> Map<String, Value> {
+        self.network_manager_wifi_connections(None)
+    }
+
+    fn network_manager_wifi_connections(
+        &self,
+        mut timings: Option<&mut KnownWifiTimings>,
+    ) -> Map<String, Value> {
         let mut known = Map::new();
-        match self.host().nmcli().connections() {
+        let started = timings.as_ref().map(|_| Instant::now());
+        let connections = self.host().nmcli().connections();
+        if let Some((timings, started)) = timings.as_deref_mut().zip(started) {
+            timings.lists += 1;
+            timings.list_time += started.elapsed();
+        }
+        match connections {
             Ok(connections) => {
                 for connection in connections {
                     if connection.conn_type == "wifi" && connection.name != AP_CONNECTION {
+                        let started = timings.as_ref().map(|_| Instant::now());
                         let wifi_type = self.saved_wifi_type(&connection.name);
+                        if let Some((timings, started)) = timings.as_deref_mut().zip(started) {
+                            let elapsed = started.elapsed();
+                            timings.security_queries += 1;
+                            timings.security_time += elapsed;
+                            timings.security_max = timings.security_max.max(elapsed);
+                        }
                         known.insert(
                             connection.name.clone(),
                             json!({"ssid": connection.name, "type": wifi_type.value()}),
@@ -264,6 +287,13 @@ impl WifiManager {
 
     /// `migrateKnownWifiSecretsToNetworkManager()`.
     pub(crate) fn migrate_known_wifi_secrets(&self) -> PyResult<()> {
+        self.migrate_known_wifi_secrets_with_timings(None)
+    }
+
+    fn migrate_known_wifi_secrets_with_timings(
+        &self,
+        timings: Option<&mut KnownWifiTimings>,
+    ) -> PyResult<()> {
         let known = self.config.get(keys::WIFI, keys::WIFI_KNOWN_WIFIS);
         if !python_truthy(&known) {
             return Ok(());
@@ -275,7 +305,7 @@ impl WifiManager {
             )));
         };
 
-        let network_manager = self.get_network_manager_wifi_connections();
+        let network_manager = self.network_manager_wifi_connections(timings);
         let mut scrubbed = Map::new();
         let mut changed = false;
         for (ssid, entry) in &known {
@@ -330,8 +360,20 @@ impl WifiManager {
 
     /// `getKnownWifis()`.
     pub fn get_known_wifis(&self) -> PyResult<Map<String, Value>> {
-        self.migrate_known_wifi_secrets()?;
-        Ok(self.get_network_manager_wifi_connections())
+        self.get_known_wifis_with_timings(None)
+    }
+
+    pub(crate) fn get_known_wifis_with_timings(
+        &self,
+        mut timings: Option<&mut KnownWifiTimings>,
+    ) -> PyResult<Map<String, Value>> {
+        let started = timings.as_ref().map(|_| Instant::now());
+        let migration = self.migrate_known_wifi_secrets_with_timings(timings.as_deref_mut());
+        if let Some((timings, started)) = timings.as_deref_mut().zip(started) {
+            timings.migration = Some(started.elapsed());
+        }
+        migration?;
+        Ok(self.network_manager_wifi_connections(timings))
     }
 
     /// `hasKnownWifiConnection(ssid)`.

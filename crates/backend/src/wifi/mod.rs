@@ -12,6 +12,7 @@
 //! Python exceptions that reach a client keep their class name and text as a
 //! [`PyError`]; methods that can raise in Python return `PyResult`.
 
+pub(crate) mod config_trace;
 mod connect;
 #[cfg(test)]
 pub(crate) mod fake;
@@ -25,8 +26,10 @@ pub mod redact;
 mod scan;
 pub mod types;
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
@@ -111,6 +114,7 @@ pub struct WifiManager {
     health_cache: Mutex<Option<Arc<HealthCacheEntry>>>,
     health_check_lock: Mutex<()>,
     health_check_in_progress: AtomicBool,
+    config_trace_admissions: Mutex<VecDeque<Instant>>,
     scan_lock: Mutex<()>,
     scan_in_progress: AtomicBool,
     repair_in_progress: AtomicBool,
@@ -145,6 +149,7 @@ impl WifiManager {
             health_cache: Mutex::new(None),
             health_check_lock: Mutex::new(()),
             health_check_in_progress: AtomicBool::new(false),
+            config_trace_admissions: Mutex::new(VecDeque::new()),
             scan_lock: Mutex::new(()),
             scan_in_progress: AtomicBool::new(false),
             repair_in_progress: AtomicBool::new(false),
