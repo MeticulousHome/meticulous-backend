@@ -2,6 +2,7 @@
 //! joining, repairing and forgetting networks.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
@@ -10,6 +11,9 @@ use crate::config::{WIFI_MODE_AP, WIFI_MODE_CLIENT, keys};
 use crate::http::{Kind, Reply, Request, Route};
 use crate::py::{PyError, PyResult, contains, subscript};
 use crate::wifi::WifiType;
+use crate::wifi::config_trace::{ConfigTimings, measure};
+
+const CONFIG_TRACE_HEADER: &str = "x-meticulous-wifi-trace";
 
 pub fn routes() -> Vec<Route> {
     let m = "api.wifi";
@@ -63,25 +67,104 @@ pub fn json_body(req: &Request) -> PyResult<Value> {
 }
 
 /// `WiFiConfigHandler.getWifiConfig()`.
-pub fn wifi_config(app: &App) -> PyResult<Value> {
-    let config = json!({
-        "mode": app.config.get(keys::WIFI, keys::WIFI_MODE),
-        "apName": app.config.get(keys::WIFI, keys::WIFI_AP_NAME),
-        "apPassword": app.config.get(keys::WIFI, keys::WIFI_AP_PASSWORD),
+fn wifi_config(app: &App) -> PyResult<Value> {
+    collect_wifi_config(app, None)
+}
+
+fn collect_wifi_config(app: &App, mut timings: Option<&mut ConfigTimings>) -> PyResult<Value> {
+    let config = measure(timings.as_deref_mut().map(|t| &mut t.settings), || {
+        json!({
+            "mode": app.config.get(keys::WIFI, keys::WIFI_MODE),
+            "apName": app.config.get(keys::WIFI, keys::WIFI_AP_NAME),
+            "apPassword": app.config.get(keys::WIFI, keys::WIFI_AP_PASSWORD),
+        })
     });
-    let current = app.wifi.get_current_config()?;
+    let current = measure(timings.as_deref_mut().map(|t| &mut t.device), || {
+        app.wifi.get_current_config()
+    })?;
     let status = current.to_json();
-    let health = app.wifi.get_health_status(Some(current), false, false)?;
+    let health = measure(timings.as_deref_mut().map(|t| &mut t.health), || {
+        app.wifi.get_health_status(Some(current), false, false)
+    })?
+    .to_json();
+    let known = app
+        .wifi
+        .get_known_wifis_with_timings(timings.map(|t| &mut t.known))?;
     Ok(json!({
         "config": config,
         "status": status,
-        "health": health.to_json(),
-        "known_wifis": Value::Object(app.wifi.get_known_wifis()?),
+        "health": health,
+        "known_wifis": Value::Object(known),
     }))
 }
 
+fn config_trace_id(req: &Request) -> Option<&str> {
+    let mut values = req.headers.get_all(CONFIG_TRACE_HEADER).iter();
+    let value = values.next()?.to_str().ok()?;
+    // The Dial sends a random UUIDv4 without dashes. Never log arbitrary header text.
+    let bytes = value.as_bytes();
+    if values.next().is_none()
+        && bytes.len() == 32
+        && bytes[12] == b'4'
+        && matches!(bytes[16], b'8' | b'9' | b'a' | b'b')
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+fn traced_wifi_config(
+    app: &App,
+    trace_id: &str,
+    submitted: Instant,
+    started: Instant,
+) -> PyResult<Value> {
+    let queue_us = started.duration_since(submitted).as_micros();
+    tracing::info!("wifi_config worker_started trace_id={trace_id} queue_us={queue_us}");
+    let mut timings = ConfigTimings::default();
+    let result = collect_wifi_config(app, Some(&mut timings));
+    let worker_us = started.elapsed().as_micros();
+    let micros = |duration: Option<Duration>| duration.map(|value| value.as_micros());
+    tracing::info!(
+        "wifi_config finished trace_id={trace_id} ok={} worker_us={worker_us} settings_us={:?} \
+         device_us={:?} health_us={:?} migration_us={:?} profile_lists={} profile_list_us={} \
+         security_queries={} security_us={} security_max_us={}",
+        result.is_ok(),
+        micros(timings.settings),
+        micros(timings.device),
+        micros(timings.health),
+        micros(timings.known.migration),
+        timings.known.lists,
+        timings.known.list_time.as_micros(),
+        timings.known.security_queries,
+        timings.known.security_time.as_micros(),
+        timings.known.security_max.as_micros(),
+    );
+    result
+}
+
 async fn get_config(app: Arc<App>, req: Request) -> Reply {
-    match blocking(&app, wifi_config).await {
+    let config = if let Some(id) = config_trace_id(&req).filter(|_| app.wifi.admit_config_trace()) {
+        let trace_id = id.to_owned();
+        tracing::info!("wifi_config received trace_id={trace_id}");
+        // Retain the request's subscriber on the worker, even if the HTTP caller leaves.
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let submitted = Instant::now();
+        blocking(&app, move |app| {
+            let started = Instant::now();
+            tracing::dispatcher::with_default(&dispatch, || {
+                traced_wifi_config(app, &trace_id, submitted, started)
+            })
+        })
+        .await
+    } else {
+        blocking(&app, wifi_config).await
+    };
+    match config {
         Ok(config) => Reply::base().json(config),
         Err(error) => uncaught(&req, &error),
     }
