@@ -4,20 +4,163 @@
 //! (`crate::wifi::fake`).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use http::Method;
 use serde_json::{Value, json};
 
 use crate::app::App;
+use crate::bug_report::test_support::capture_logs;
 use crate::config::{WIFI_MODE_AP, WIFI_MODE_CLIENT, keys};
 use crate::env::BackendMode;
 use crate::http::Reply;
 use crate::py::PyError;
-use crate::testing::{app_with, call, json};
+use crate::testing::{app_with, call, call_with_headers, json};
 use crate::wifi::fake::{
     AP_NAME, AP_PASSWORD, Call, HOME_ROUTE, HOSTNAME, MAC, STATION, WifiFixture, scan_entry, wpa2,
 };
 use crate::wifi::types::AP_CONNECTION;
+
+use super::CONFIG_TRACE_HEADER;
+
+/// Queue two Wi-Fi config GETs behind an occupied blocking worker. The fake
+/// NetworkManager offers two Wi-Fi profiles and a wired profile, so each ID
+/// must carry its own wait and two security lookups. The old route returned the
+/// config without this correlation and could not explain a slow clock poll.
+#[test]
+fn config_trace_keeps_concurrent_worker_timings_separate() {
+    const IDS: [&str; 2] = [
+        "4e927064c77647f49e55fbca1ccf1f47",
+        "28d89334b9104221a7a283494ef1ccff",
+    ];
+    const PATH: &str = "/api/v1/wifi/config";
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("one blocking worker");
+    let (_dir, app, fixture) = setup();
+    fixture.connect_home();
+    fixture.network.add_connection("TraceFixtureWifi", "wifi");
+    fixture
+        .network
+        .add_connection("TraceFixtureWired", "ethernet");
+    let logs = capture_logs();
+    runtime.block_on(async {
+        let (entered, occupying) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            entered.send(()).expect("announce the worker is occupied");
+            held.blocking_recv().expect("release the worker");
+        });
+        occupying.await.expect("occupy the worker before the GETs");
+        let left = [(CONFIG_TRACE_HEADER, IDS[0])];
+        let right = [(CONFIG_TRACE_HEADER, IDS[1])];
+        let (first, second, ()) = tokio::join!(
+            call_with_headers(&app, Method::GET, PATH, "", &left),
+            call_with_headers(&app, Method::GET, PATH, "", &right),
+            async {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let messages = logs.messages(tracing::Level::INFO, "api::wifi");
+                release.send(()).expect("unblock queued GETs");
+                assert_eq!(
+                    messages
+                        .iter()
+                        .filter(|line| line.starts_with("wifi_config received "))
+                        .count(),
+                    2
+                );
+                assert!(
+                    !messages
+                        .iter()
+                        .any(|line| line.starts_with("wifi_config worker_started "))
+                );
+            },
+        );
+        blocker.await.expect("blocking worker released");
+        let legacy = get(&app, PATH).await;
+        let malformed = call_with_headers(
+            &app,
+            Method::GET,
+            PATH,
+            "",
+            &[(CONFIG_TRACE_HEADER, "TraceFixtureHeaderPassword")],
+        )
+        .await;
+        for reply in [first, second, legacy, malformed] {
+            assert_eq!(reply.status_code(), 200);
+            let payload = json(&reply);
+            assert_eq!(payload["status"], home_status());
+            assert!(payload["known_wifis"]["TraceFixtureWifi"].is_object());
+        }
+    });
+    let messages = logs.messages(tracing::Level::INFO, "api::wifi");
+    let lines: Vec<_> = messages
+        .iter()
+        .filter(|line| line.starts_with("wifi_config "))
+        .collect();
+    assert_eq!(lines.len(), 6);
+    for id in IDS {
+        let trace: Vec<_> = lines.iter().filter(|line| line.contains(id)).collect();
+        assert_eq!(trace.len(), 3);
+        assert!(trace[0].starts_with("wifi_config received "));
+        assert!(trace[1].starts_with("wifi_config worker_started "));
+        let queue_us: u64 = trace[1]
+            .split_once("queue_us=")
+            .expect("blocking queue duration")
+            .1
+            .parse()
+            .expect("numeric duration");
+        assert!(queue_us >= 20_000, "{trace:?}");
+        assert!(trace[2].starts_with("wifi_config finished "));
+        assert!(trace[2].contains("ok=true"));
+        assert!(trace[2].contains("settings_us=Some("));
+        assert!(trace[2].contains("device_us=Some("));
+        assert!(trace[2].contains("health_us=Some("));
+        assert!(trace[2].contains("profile_lists=1"));
+        assert!(trace[2].contains("security_queries=2"));
+        assert!(trace[2].contains("security_max_us="));
+    }
+    for raw in ["HomeNet", "TraceFixture", AP_PASSWORD, "192.168.1.42", MAC] {
+        assert!(
+            lines.iter().all(|line| !line.contains(raw)),
+            "unexpected fixture data in the trace"
+        );
+    }
+}
+
+/// A caller can send more traces than the journal budget allows. The real GET
+/// still returns Wi-Fi status after 30 IDs are admitted in the rolling minute,
+/// while further IDs from that burst produce no diagnostic lines.
+#[tokio::test]
+async fn config_trace_budget_limits_logs_and_keeps_serving_gets() {
+    let (_dir, app, fixture) = setup();
+    fixture.connect_home();
+    let logs = capture_logs();
+    let mut last_id = String::new();
+    for _ in 0..31 {
+        last_id = uuid::Uuid::new_v4().simple().to_string();
+        let reply = call_with_headers(
+            &app,
+            Method::GET,
+            "/api/v1/wifi/config",
+            "",
+            &[(CONFIG_TRACE_HEADER, &last_id)],
+        )
+        .await;
+        assert_eq!(reply.status_code(), 200);
+        assert_eq!(json(&reply)["status"], home_status());
+    }
+    let messages = logs.messages(tracing::Level::INFO, "api::wifi");
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|line| line.starts_with("wifi_config received "))
+            .count(),
+        30
+    );
+    assert!(!messages.iter().any(|line| line.contains(&last_id)));
+}
 
 /// The Python test builds an `Application` of the real handlers, which on a
 /// machine (not the emulator) are always the ones registered.
