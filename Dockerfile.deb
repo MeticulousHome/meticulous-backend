@@ -63,9 +63,19 @@ RUN if [ -z "$VERSION" ]; then \
 
 WORKDIR /pkg
 
-# Static debian packaging skeleton with version and architecture filled in.
+# Static debian packaging skeleton with version, architecture and the history
+# database revision filled in. The revision is read here, from the source this
+# image is built from, and not passed in: a build argument could name another
+# revision than the binary in the package needs.
 COPY debian/ /pkg/
-RUN envsubst '${VERSION} ${ARCH}' < /pkg/DEBIAN/control > /pkg/DEBIAN/control.tmp \
+COPY packaging/db-revision.sh crates/history/src/migrate/mod.rs /db-revision/
+RUN DB_REVISION="$(bash /db-revision/db-revision.sh /db-revision/mod.rs)" \
+    && if [ -z "$DB_REVISION" ]; then \
+        echo "packaging/db-revision.sh printed no database revision" >&2; \
+        exit 1; \
+    fi \
+    && export DB_REVISION \
+    && envsubst '${VERSION} ${ARCH} ${DB_REVISION}' < /pkg/DEBIAN/control > /pkg/DEBIAN/control.tmp \
     && mv /pkg/DEBIAN/control.tmp /pkg/DEBIAN/control
 
 COPY --from=builder /meticulous-backend /pkg/usr/bin/meticulous-backend

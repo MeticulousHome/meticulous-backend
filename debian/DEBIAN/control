@@ -9,3 +9,4 @@ Description: Meticulous Espresso Machine Backend
 Depends: libc6 (>= 2.36), python3, bluez, dbus, gstreamer1.0-plugins-base, gstreamer1.0-plugins-base-apps
 Section: misc
 Priority: optional
+Meticulous-Db-Revision: ${DB_REVISION}
