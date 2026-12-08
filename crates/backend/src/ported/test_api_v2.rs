@@ -242,3 +242,71 @@ fn community_state_round_trips_and_factory_reset_clears_authorization() {
     assert!(after_reset.authorization_id.is_none());
     assert!(!after_reset.paused);
 }
+
+#[test]
+fn community_state_preserves_legacy_qt_dial_pairing_and_queue_on_upgrade() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("community-upload");
+    std::fs::create_dir_all(&root).expect("create root");
+    let (seed, public_key) = crypto::generate_keypair_strings().expect("keypair");
+    let install_id = Uuid::new_v4();
+    let auth_id = Uuid::new_v4();
+    let key_id = Uuid::new_v4();
+    let queued_id = Uuid::new_v4();
+
+    // Verbatim legacy Qt Dial `state.json` shape (`qt/src/community/model.cpp`):
+    // `id`, `historyKind`, `attemptCount`, `historyPath`, `bodyFile`, and
+    // `enrollment` without `expiresAt`.
+    let legacy_json = json!({
+        "installationId": install_id.to_string(),
+        "privateSeed": seed,
+        "publicKey": public_key,
+        "enrollment": {
+            "challenge": "legacy-challenge",
+            "issuedAt": 1700000000,
+            "machineSerial": "TEST-0001"
+        },
+        "authorizationId": auth_id.to_string(),
+        "keyId": key_id.to_string(),
+        "keyVersion": 2,
+        "paused": false,
+        "historyBaselined": true,
+        "historyCursor": "2026-10-01/08-00-00.shot.json",
+        "pourOverHistoryBaselined": true,
+        "pourOverHistoryCursor": "2026-10-01/09-00-00.pour-over.json",
+        "queue": [
+            {
+                "id": queued_id.to_string(),
+                "sourceShotId": "2026-10-02/07-30-00.pour-over.json",
+                "historyPath": "2026-10-02/07-30-00.pour-over.json",
+                "historyKind": "pour_over",
+                "bodyFile": "queue/legacy.json",
+                "attemptCount": 3,
+                "nextAttemptAt": 1700000123,
+                "lastError": "network"
+            }
+        ],
+        "lastSuccessAt": 1700000000,
+        "lastError": null,
+        "lastRetryAt": null
+    });
+    std::fs::write(
+        root.join(state::STATE_FILE),
+        serde_json::to_vec_pretty(&legacy_json).expect("serialize legacy state"),
+    )
+    .expect("write legacy state");
+
+    let storage = state::Storage::new(root);
+    let loaded = storage
+        .load_state()
+        .expect("legacy state must load cleanly");
+    assert_eq!(loaded.installation_id, install_id);
+    assert_eq!(loaded.authorization_id, Some(auth_id));
+    assert_eq!(loaded.key_id, Some(key_id));
+    assert_eq!(loaded.key_version, Some(2));
+    assert_eq!(loaded.enrollment.as_ref().map(|e| e.expires_at), Some(0));
+    assert_eq!(loaded.queue.len(), 1);
+    assert_eq!(loaded.queue[0].queue_id, queued_id);
+    assert_eq!(loaded.queue[0].brew_type.as_deref(), Some("pour_over"));
+    assert_eq!(loaded.queue[0].attempts, 3);
+}

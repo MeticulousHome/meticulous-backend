@@ -25,6 +25,9 @@ pub const QUEUE_DIR: &str = "queue";
 pub struct EnrollmentState {
     pub challenge: String,
     pub issued_at: i64,
+    /// Legacy Qt Dial `state.json` omitted `expiresAt`; default to 0 so
+    /// in-flight enrollments never fail deserialization on upgrade.
+    #[serde(default)]
     pub expires_at: i64,
     #[serde(default)]
     pub machine_serial: Option<String>,
@@ -33,12 +36,19 @@ pub struct EnrollmentState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueuedShot {
+    /// Legacy Qt Dial `state.json` named this field `id`.
+    #[serde(alias = "id")]
     pub queue_id: Uuid,
     pub source_shot_id: String,
-    #[serde(default)]
+    /// Legacy Qt Dial `state.json` named this field `historyKind`.
+    #[serde(default, alias = "historyKind")]
     pub brew_type: Option<String>,
+    /// Legacy Qt Dial `state.json` named this field `attemptCount`.
+    #[serde(default, alias = "attemptCount")]
     pub attempts: u32,
+    #[serde(default)]
     pub next_attempt_at: i64,
+    #[serde(default)]
     pub last_error: Option<String>,
 }
 
