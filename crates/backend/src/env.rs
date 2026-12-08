@@ -40,6 +40,9 @@ pub struct Paths {
     pub device_uuid_cache: PathBuf,
     pub smoke_validation_state: PathBuf,
     pub smoke_validation_version: PathBuf,
+    /// Which app update prompts were skipped and which results were shown,
+    /// kept across restarts (`app_update`).
+    pub app_update_prompt: PathBuf,
     pub redaction_key: PathBuf,
     /// The Dial's timezone table, generated here on first use from the
     /// image's tzdata (the package's `UI_timezones.json` is not read).
@@ -79,10 +82,15 @@ pub struct SystemPaths {
     pub smoke_publish_command: PathBuf,
     /// Where `DBusMonitor.notify_usb_test` mounts a USB stick.
     pub usb_test_mount: PathBuf,
+    /// What the image's app update installer last recorded (`app_update`).
+    pub app_update_status: PathBuf,
+    /// systemd keeps this file while a shutdown or reboot is scheduled.
+    pub scheduled_shutdown: PathBuf,
 }
 
 impl SystemPaths {
-    /// The machine's paths. `METICULOUS_ISSUE_PATH` is a test hook; with the
+    /// The machine's paths. `METICULOUS_ISSUE_PATH` and
+    /// `APP_UPDATE_STATUS_FILE` are test hooks; with the
     /// hardware faked and no hook the banner goes next to the user data
     /// directory, where `tests/boot/boot_harness.py` puts it (`etc-issue`),
     /// and a factory reset wipes the user directory `CONFIG_PATH` is in
@@ -111,6 +119,11 @@ impl SystemPaths {
             provisioning: "/meticulous-user/provisioning/".into(),
             smoke_publish_command: "/usr/local/bin/meticulous-smoke-report".into(),
             usb_test_mount: "/tmp/test_device".into(),
+            app_update_status: path(
+                "APP_UPDATE_STATUS_FILE",
+                "/run/meticulous-app-update/status.json",
+            ),
+            scheduled_shutdown: "/run/systemd/shutdown/scheduled".into(),
         }
     }
 
@@ -127,6 +140,8 @@ impl SystemPaths {
             provisioning: root.join("meticulous-user/provisioning"),
             smoke_publish_command: root.join("usr/local/bin/meticulous-smoke-report"),
             usb_test_mount: root.join("tmp/test_device"),
+            app_update_status: root.join("run/meticulous-app-update/status.json"),
+            scheduled_shutdown: root.join("run/systemd/shutdown/scheduled"),
         }
     }
 }
@@ -211,6 +226,9 @@ impl Env {
             smoke_validation_state: var("SMOKE_VALIDATION_STATE_FILE")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| config_dir.join("smoke-validation.json")),
+            app_update_prompt: var("APP_UPDATE_PROMPT_FILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| config_dir.join("app-update-prompt.json")),
             config_dir,
             log_dir: path("LOG_PATH", "/meticulous-user/logs"),
             debug_history: path("DEBUG_HISTORY_PATH", "/meticulous-user/history/debug"),
@@ -313,6 +331,7 @@ impl Env {
                 user_db_migrations: user.join(".dbmigrations"),
                 device_uuid_cache: user.join(".device-identity/device-uuid"),
                 smoke_validation_state: user.join("smoke-validation.json"),
+                app_update_prompt: user.join("config/app-update-prompt.json"),
                 smoke_validation_version: root.join("opt/image-build-version"),
                 redaction_key: root.join("root/.redaction_key"),
                 timezone_json: root.join("usr/share/zoneinfo/UI_timezones.json"),

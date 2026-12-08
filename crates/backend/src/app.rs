@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use crate::alarms::AlarmManager;
+use crate::app_update::AppUpdate;
 use crate::backlight::BacklightController;
 use crate::ble::GattServer;
 use crate::bug_report::{BugReports, ReportsConfig};
@@ -72,6 +73,8 @@ pub struct App {
     pub os_update: Arc<OsUpdateStatus>,
     /// `UpdateManager` (`ota.py`).
     pub ota: Arc<UpdateManager>,
+    /// The approval of staged app updates.
+    pub app_update: Arc<AppUpdate>,
     /// `DBusMonitor`.
     pub dbus: Arc<DbusMonitor>,
     pub system_services: Arc<SystemServices>,
@@ -162,10 +165,18 @@ impl App {
         let system = &env.paths.system;
         let os_update = Arc::new(OsUpdateStatus::new(sio.clone()));
         let ota = Arc::new(UpdateManager::new(config.clone(), system));
+        let app_update = AppUpdate::new(
+            system.app_update_status.clone(),
+            env.paths.app_update_prompt.clone(),
+            system.scheduled_shutdown.clone(),
+            notifications.clone(),
+            host.clone(),
+        );
         let dbus = Arc::new(DbusMonitor::new(
             config.clone(),
             notifications.clone(),
             os_update.clone(),
+            app_update.clone(),
             host.clone(),
             system.usb_test_mount.clone(),
         ));
@@ -246,6 +257,7 @@ impl App {
             host,
             os_update,
             ota,
+            app_update,
             dbus,
             system_services,
             ssh,

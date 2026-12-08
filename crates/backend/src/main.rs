@@ -10,6 +10,7 @@
 mod alarms;
 mod api;
 mod app;
+mod app_update;
 mod backlight;
 mod ble;
 mod bug_report;
@@ -211,6 +212,7 @@ async fn start(app: &Arc<app::App>) -> Result<(), String> {
         .init(app.machine.enable_manufacturing(), app.emulated());
     app.system_services.init(app.emulated()).await;
     app.usb.init(app.emulated());
+    app.app_update.init(app);
     app.dbus.enable_usb_test().await;
     events::start_stdin_commands(app.clone());
     // `GATTServer.getServer().start()`; the boot harness patches out BlueZ.
