@@ -258,6 +258,8 @@ fn after_listen(app: &Arc<app::App>) {
         app.wifi.start_in_background();
     }
     tokio::spawn(events::live(app.clone()));
-    tokio::spawn(community::run_worker(app.clone()));
+    if !app.env.hooks.fake_hardware || app.community.has_explicit_api_base() {
+        tokio::spawn(community::run_worker(app.clone()));
+    }
     app.imager.flash_if_required();
 }

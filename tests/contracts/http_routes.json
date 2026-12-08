@@ -648,5 +648,112 @@
     "methods": [
       "post"
     ]
+  },
+  {
+    "path": "/api/v2/brews",
+    "handler": "BrewsV2Handler",
+    "module": "api.v2",
+    "methods": [
+      "get"
+    ]
+  },
+  {
+    "path": "/api/v2/brews/([^/]+)/raw",
+    "handler": "BrewRawV2Handler",
+    "module": "api.v2",
+    "methods": [
+      "get"
+    ]
+  },
+  {
+    "path": "/api/v2/capabilities",
+    "handler": "CapabilitiesV2Handler",
+    "module": "api.v2",
+    "methods": [
+      "get"
+    ]
+  },
+  {
+    "path": "/api/v2/community/disconnect",
+    "handler": "CommunityDisconnectV2Handler",
+    "module": "api.v2",
+    "methods": [
+      "post"
+    ]
+  },
+  {
+    "path": "/api/v2/community/enroll",
+    "handler": "CommunityEnrollV2Handler",
+    "module": "api.v2",
+    "methods": [
+      "post"
+    ]
+  },
+  {
+    "path": "/api/v2/community/pause",
+    "handler": "CommunityPauseV2Handler",
+    "module": "api.v2",
+    "methods": [
+      "post"
+    ]
+  },
+  {
+    "path": "/api/v2/community/status",
+    "handler": "CommunityStatusV2Handler",
+    "module": "api.v2",
+    "methods": [
+      "get"
+    ]
+  },
+  {
+    "path": "/api/v2/community/sync-now",
+    "handler": "CommunitySyncNowV2Handler",
+    "module": "api.v2",
+    "methods": [
+      "post"
+    ]
+  },
+  {
+    "path": "/api/v2/community/test-busy",
+    "handler": "CommunityTestBusyV2Handler",
+    "module": "api.v2",
+    "methods": [
+      "post"
+    ]
+  },
+  {
+    "path": "/api/v2/community/test-sleep",
+    "handler": "CommunityTestSleepV2Handler",
+    "module": "api.v2",
+    "methods": [
+      "post"
+    ]
+  },
+  {
+    "path": "/api/v2/profiles",
+    "handler": "ProfilesV2Handler",
+    "module": "api.v2",
+    "methods": [
+      "get",
+      "post"
+    ]
+  },
+  {
+    "path": "/api/v2/profiles/([0-9a-fA-F-]+)",
+    "handler": "ProfileItemV2Handler",
+    "module": "api.v2",
+    "methods": [
+      "delete",
+      "get",
+      "put"
+    ]
+  },
+  {
+    "path": "/api/v2/profiles/([0-9a-fA-F-]+)/image",
+    "handler": "ProfileImageV2Handler",
+    "module": "api.v2",
+    "methods": [
+      "get"
+    ]
   }
 ]

@@ -53,6 +53,7 @@ struct Runtime {
 
 pub struct CommunityService {
     api_base: String,
+    has_explicit_api_base: bool,
     wake_ws_url: Option<String>,
     storage: Storage,
     http: reqwest::Client,
@@ -82,16 +83,17 @@ impl CommunityService {
         fake_hardware: bool,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Arc<Self> {
-        let api_base = lookup("COMMUNITY_API_BASE")
+        let explicit_api_base = lookup("COMMUNITY_API_BASE")
             .map(|s| s.trim_end_matches('/').to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if emulated || fake_hardware {
-                    "http://127.0.0.1:9".into()
-                } else {
-                    "https://community.meticuloushome.com".into()
-                }
-            });
+            .filter(|s| !s.is_empty());
+        let has_explicit_api_base = explicit_api_base.is_some();
+        let api_base = explicit_api_base.unwrap_or_else(|| {
+            if emulated || fake_hardware {
+                "http://127.0.0.1:9".into()
+            } else {
+                "https://community.meticuloushome.com".into()
+            }
+        });
         let wake_ws_url = lookup("COMMUNITY_WAKE_WS_URL")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -132,6 +134,7 @@ impl CommunityService {
 
         Arc::new(Self {
             api_base,
+            has_explicit_api_base,
             wake_ws_url,
             storage,
             http,
@@ -166,6 +169,10 @@ impl CommunityService {
 
     pub fn request_sync_now(&self) {
         self.wake_now();
+    }
+
+    pub fn has_explicit_api_base(&self) -> bool {
+        self.has_explicit_api_base
     }
 
     pub fn has_wake_ws_url(&self) -> bool {
