@@ -1040,6 +1040,30 @@ mod tests {
         assert!(app.sio.emitted().is_empty());
     }
 
+    /// A prompt the user answered is on no screen any more. When the 03:00
+    /// run then takes the transaction there is nothing to withdraw, and
+    /// sending the emptied notification anyway would be a new notification:
+    /// its sound would play at night (`withdraw` only acts on a prompt that
+    /// is still listed).
+    #[tokio::test]
+    async fn an_answered_prompt_is_not_withdrawn() {
+        let (_dir, app, _runner) = prepared();
+        write_status(&app, &staged(TRANSACTION, RELEASE));
+        app.app_update.evaluate();
+        assert_eq!(answer(&app, PROMPT, Some("Skip")).await, 200);
+        app.sio.clear_emitted();
+        app.sounds.events.lock().clear();
+
+        write_status(
+            &app,
+            &claimed(TRANSACTION, RELEASE, "applying", "timer", None),
+        );
+        app.app_update.evaluate();
+        assert!(app.sio.emitted().is_empty());
+        assert!(app.sounds.events.lock().is_empty());
+        assert!(pending_ids(&app.notifications).is_empty());
+    }
+
     /// When a newer bundle replaces the staged one, the old prompt goes and
     /// the new release gets its own (the ids are per transaction).
     #[tokio::test]

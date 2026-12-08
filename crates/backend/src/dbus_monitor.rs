@@ -995,8 +995,9 @@ mod tests {
     /// clients must see no completed OS update (`OsStatus::Idle`, not
     /// `Complete`) and the user no reboot notice, even from a USB script
     /// that announced a recovery update before it knew the bundle's kind.
-    /// The stage's end also makes the service look at the status: the prompt
-    /// of `app_update` appears. The next RAUC run is an OS update again.
+    /// The installer's event also makes the service look at the status: the
+    /// prompt of `app_update` appears. The next RAUC run is an OS update
+    /// again.
     #[tokio::test]
     async fn a_staged_app_bundle_is_not_a_completed_os_update() {
         use crate::app_update::fixtures::{RELEASE, TRANSACTION, staged, write_status};
@@ -1094,13 +1095,19 @@ mod tests {
             );
 
             // The mark ended with that RAUC run: the next error is an OS
-            // update's.
+            // update's. `UpdateFailed` already left the status at FAILED,
+            // so what counts is that this error is sent to the clients.
+            app.sio.clear_emitted();
             app.dbus
                 .dispatch(&rauc_property("LastError", text("bad bundle")));
-            assert_eq!(
-                app.os_update.to_json(),
-                json!({"progress": 0, "status": "FAILED", "info": ""})
-            );
+            let sent: Vec<_> = app
+                .sio
+                .emitted()
+                .into_iter()
+                .filter(|e| e.event == "OSUpdate")
+                .map(|e| e.data["status"].clone())
+                .collect();
+            assert_eq!(sent, [json!("FAILED")], "{event}");
         }
     }
 
@@ -1141,6 +1148,28 @@ mod tests {
         assert_eq!(
             app.os_update.to_json(),
             json!({"progress": 100, "status": "COMPLETE", "info": ""})
+        );
+    }
+
+    /// The installer sends its event best effort. If the one for a stage is
+    /// lost, RAUC's `Completed` for the same run is the second chance to
+    /// notice what was staged: it makes the approval service read the status
+    /// too, and the prompt appears.
+    #[tokio::test]
+    async fn rauc_completed_also_looks_for_a_staged_app_update() {
+        use crate::app_update::fixtures::{RELEASE, TRANSACTION, staged, write_status};
+
+        let (_dir, app) = app();
+        app.host.replace(Arc::new(FakeRunner::default()));
+        app.app_update.attach(&app);
+        write_status(&app, &staged(TRANSACTION, RELEASE));
+        app.dbus.dispatch(&rauc_completed(0));
+        let shown: Vec<String> = messages(&app).into_iter().map(|m| m.0).collect();
+        assert!(
+            shown
+                .iter()
+                .any(|message| message.starts_with("Update 2026M1603-nightly is ready.")),
+            "{shown:?}"
         );
     }
 
