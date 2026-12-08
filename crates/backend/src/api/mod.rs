@@ -102,7 +102,9 @@ pub fn api_routes(app: &App) -> Vec<Route> {
 pub fn contract_routes(app: &App) -> Vec<Route> {
     let mut wifi = wifi::routes();
     wifi.extend(emulation::routes());
-    with_prefix(app, wifi)
+    let mut routes = with_prefix(app, wifi);
+    routes.extend(v2_routes());
+    routes
 }
 
 fn with_prefix(app: &App, wifi: Vec<Route>) -> Vec<Route> {
