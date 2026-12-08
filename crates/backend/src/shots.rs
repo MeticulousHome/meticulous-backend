@@ -376,6 +376,13 @@ impl ShotManager {
                             pyfmt::repr_f64(started.elapsed().as_secs_f64() * 1000.0)
                         );
                         tracing::info!("Shot ingested with history id: {history_id}");
+                        let _ = app
+                            .brew_events
+                            .send(crate::unified_profiles::BrewCompletedEvent {
+                                id: shot.id.clone(),
+                                brew_type: crate::unified_profiles::BrewType::Espresso,
+                                file: file.clone(),
+                            });
                     }
                     Err(error) => tracing::error!("Failed to insert shot into sqlite: {error}"),
                 }

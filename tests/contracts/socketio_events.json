@@ -10,6 +10,7 @@
   "emits": [
     "OSUpdate",
     "button",
+    "community_status",
     "heater_status",
     "notification",
     "profile",

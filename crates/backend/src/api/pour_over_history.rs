@@ -82,20 +82,47 @@ async fn save(app: Arc<App>, req: Request) -> Reply {
             }));
         }
     };
+    let worker = app.clone();
     let result = tokio::task::spawn_blocking(move || {
-        app.history
+        worker
+            .history
             .db()
             .map_err(Error::Storage)
             .and_then(|db| db.save_pour_over(&session))
     })
     .await;
     match result {
-        Ok(Ok(saved)) => Reply::base()
-            .status(if saved.created { 201 } else { 200 })
-            .json(json!({
-                "status": if saved.created { "created" } else { "existing" },
-                "history": saved.history,
-            })),
+        Ok(Ok(saved)) => {
+            if saved.created {
+                let id = saved
+                    .history
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let file = saved
+                    .history
+                    .get("file")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                if !id.is_empty() {
+                    let _ = app
+                        .brew_events
+                        .send(crate::unified_profiles::BrewCompletedEvent {
+                            id,
+                            brew_type: crate::unified_profiles::BrewType::PourOver,
+                            file,
+                        });
+                }
+            }
+            Reply::base()
+                .status(if saved.created { 201 } else { 200 })
+                .json(json!({
+                    "status": if saved.created { "created" } else { "existing" },
+                    "history": saved.history,
+                }))
+        }
         Ok(Err(Error::PourOverTooLarge(_))) => error(413, "Pour Over record is too large"),
         Ok(Err(Error::PourOverConflict)) => {
             error(409, "A different Pour Over record already uses this id")

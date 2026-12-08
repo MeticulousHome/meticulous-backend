@@ -1,0 +1,123 @@
+//! Awake-only real-time WebSocket doorbell for instant Community profile push.
+//!
+//! Architectural invariant:
+//! - Connects ONLY when `COMMUNITY_WAKE_WS_URL` is configured AND the machine
+//!   is connected, unpaused, and awake.
+//! - On any wake frame, nudges `CommunityService::request_sync_now()` so the
+//!   durable delivery queue drains in < 1 second regardless of the idle poll
+//!   interval.
+//! - Closes cleanly with a WebSocket Close frame as soon as the machine enters
+//!   sleep, pauses uploads, or disconnects (zero frames while sleeping).
+//! - Reconnects automatically on wake and triggers a catch-up sync.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::{SinkExt, StreamExt};
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+use crate::app::App;
+
+const INITIAL_BACKOFF_MS: u64 = 250;
+const MAX_BACKOFF_MS: u64 = 30_000;
+
+pub async fn run_doorbell(app: Arc<App>) {
+    if !app.community.has_wake_ws_url() {
+        return;
+    }
+
+    let state_changed = app.community.doorbell_notify();
+    let mut backoff_ms = INITIAL_BACKOFF_MS;
+
+    loop {
+        let Some((ws_url, token, auth_id)) = app.community.doorbell_credentials(&app).await else {
+            backoff_ms = INITIAL_BACKOFF_MS;
+            state_changed.notified().await;
+            continue;
+        };
+
+        let mut req = match ws_url.as_str().into_client_request() {
+            Ok(req) => req,
+            Err(err) => {
+                tracing::warn!("Invalid COMMUNITY_WAKE_WS_URL '{ws_url}': {err}");
+                state_changed.notified().await;
+                continue;
+            }
+        };
+        if let Ok(val) = HeaderValue::from_str(&format!("Bearer {token}")) {
+            req.headers_mut().insert("Authorization", val);
+        }
+        if let Ok(val) = HeaderValue::from_str(&auth_id.to_string()) {
+            req.headers_mut()
+                .insert("X-Meticulous-Authorization-Id", val);
+        }
+
+        let connect_result = tokio::select! {
+            res = connect_async(req) => Some(res),
+            () = state_changed.notified() => None,
+        };
+
+        let Some(res) = connect_result else {
+            continue;
+        };
+
+        let (mut ws, _) = match res {
+            Ok(pair) => {
+                backoff_ms = INITIAL_BACKOFF_MS;
+                tracing::info!("Community wake doorbell connected to {ws_url}");
+                pair
+            }
+            Err(err) => {
+                tracing::debug!("Community wake doorbell connect failed: {err}");
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    () = state_changed.notified() => {}
+                }
+                backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
+                continue;
+            }
+        };
+
+        loop {
+            tokio::select! {
+                () = state_changed.notified() => {
+                    if !app.community.should_doorbell_stay_open(&app) {
+                        tracing::info!("Community wake doorbell closing (sleep/pause/disconnect)");
+                        let _ = ws.send(Message::Close(None)).await;
+                        let _ = ws.close(None).await;
+                        break;
+                    }
+                }
+                frame = ws.next() => {
+                    match frame {
+                        Some(Ok(Message::Text(_) | Message::Binary(_))) => {
+                            tracing::debug!("Community wake doorbell received wake frame");
+                            app.community.request_sync_now();
+                        }
+                        Some(Ok(Message::Ping(data))) => {
+                            if ws.send(Message::Pong(data)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Pong(_))) => {}
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                            break;
+                        }
+                        Some(Ok(Message::Frame(_))) => {}
+                    }
+                }
+            }
+        }
+
+        if app.community.should_doorbell_stay_open(&app) {
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                () = state_changed.notified() => {}
+            }
+            backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
+        }
+    }
+}

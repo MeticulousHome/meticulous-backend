@@ -83,6 +83,7 @@ pub struct SoundPlayer {
     user_sounds: PathBuf,
     fake_hardware: bool,
     state: Mutex<State>,
+    #[cfg(target_os = "linux")]
     audio_pin: Mutex<Option<gpiocdev::Request>>,
     /// Every event asked for, played or not: what the Python suite records
     /// in place of `SoundPlayer.play_event_sound`.
@@ -105,6 +106,7 @@ impl SoundPlayer {
             user_sounds,
             fake_hardware,
             state: Mutex::new(State::default()),
+            #[cfg(target_os = "linux")]
             audio_pin: Mutex::new(None),
             #[cfg(test)]
             events: Mutex::new(Vec::new()),
@@ -114,6 +116,7 @@ impl SoundPlayer {
     /// `SoundPlayer.init`: enable the amplifier, find the themes, set the
     /// volume and the configured theme, play the startup sound.
     pub fn init(&self, emulation: bool, play_startup_sound: bool) {
+        #[cfg(target_os = "linux")]
         if !emulation && !self.fake_hardware {
             match gpiocdev::Request::builder()
                 .on_chip(AUDIO_ENABLE_GPIO_CHIP)
@@ -126,6 +129,8 @@ impl SoundPlayer {
                 Err(error) => tracing::error!("Failed to set GPIO pin: {error}"),
             }
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (emulation, self.fake_hardware);
 
         let mut themes = Themes::new();
         for (name, theme) in scan_folder(&self.user_sounds)
