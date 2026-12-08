@@ -1,11 +1,11 @@
 //! `Machine._read_data`: every line from the ESP32, in the Python's order of
 //! checks and effects.
 
+use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
-use serialport::SerialPort;
 
 use esp::{ButtonEvent, ClassifiedLine, EspLine, MachineStatus};
 
@@ -21,7 +21,7 @@ use super::{
 
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
 
-pub(super) fn run(app: Arc<App>, port: Box<dyn SerialPort>) {
+pub(super) fn run(app: Arc<App>, port: Box<dyn Read + Send>) {
     let machine = &app.machine;
     let mut reader = LineReader::new(port);
     {

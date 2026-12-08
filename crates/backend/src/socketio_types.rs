@@ -31,6 +31,7 @@ pub fn payload_type(event: &str) -> Option<Ts> {
     Some(match event {
         "OSUpdate" => OsUpdateStatus::sio_type(),
         "button" => esp::ButtonEventData::sio_type(),
+        "community_status" => crate::community::state::CommunityStatus::sio_type(),
         "heater_status" => esp::HeaterTimeoutInfo::sio_heater_status_type(),
         "notification" => Notification::sio_type(),
         "profile" => profiles::profile_event_type(),
@@ -345,6 +346,48 @@ mod tests {
         machine_payloads(&app, &mut samples);
         service_payloads(&app, &mut samples);
         report_payloads(&mut samples).await;
+        samples.push((
+            "community_status".into(),
+            json!({
+                "state": "not_connected",
+                "connected": false,
+                "paused": false,
+                "pendingCount": 0,
+                "profileSyncEnabled": false,
+                "lastSuccessAt": null,
+                "lastError": null,
+                "lastRetryAt": null,
+                "enrollmentExpiresAt": 1786700600,
+            }),
+        ));
+        samples.push((
+            "community_status".into(),
+            json!({
+                "state": "connected",
+                "connected": true,
+                "paused": false,
+                "pendingCount": 1,
+                "profileSyncEnabled": true,
+                "lastSuccessAt": 1786700000,
+                "lastError": null,
+                "lastRetryAt": null,
+                "enrollmentExpiresAt": null,
+            }),
+        ));
+        samples.push((
+            "community_status".into(),
+            json!({
+                "state": "upload_paused",
+                "connected": true,
+                "paused": true,
+                "pendingCount": 2,
+                "profileSyncEnabled": false,
+                "lastSuccessAt": 1786700000,
+                "lastError": "upload_network",
+                "lastRetryAt": 1786700010,
+                "enrollmentExpiresAt": null,
+            }),
+        ));
 
         let mut problems = BTreeSet::new();
         for (event, _) in &samples {

@@ -15,6 +15,7 @@ mod ble;
 mod bug_report;
 mod bundled;
 mod clock;
+mod community;
 mod config;
 mod contract;
 mod dbus_monitor;
@@ -60,6 +61,7 @@ mod system_services;
 #[cfg(test)]
 mod testing;
 mod timezone;
+mod unified_profiles;
 mod usb;
 mod wifi;
 mod zeroconf;
@@ -256,5 +258,6 @@ fn after_listen(app: &Arc<app::App>) {
         app.wifi.start_in_background();
     }
     tokio::spawn(events::live(app.clone()));
+    tokio::spawn(community::run_worker(app.clone()));
     app.imager.flash_if_required();
 }

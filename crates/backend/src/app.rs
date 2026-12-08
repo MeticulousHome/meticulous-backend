@@ -90,6 +90,10 @@ pub struct App {
     pub timezone: Arc<TimezoneManager>,
     pub wifi: Arc<WifiManager>,
     pub gatt: Arc<GattServer>,
+    pub profile_events:
+        tokio::sync::broadcast::Sender<crate::unified_profiles::ProfileMutationEvent>,
+    pub brew_events: tokio::sync::broadcast::Sender<crate::unified_profiles::BrewCompletedEvent>,
+    pub community: Arc<crate::community::CommunityService>,
 }
 
 impl App {
@@ -150,12 +154,15 @@ impl App {
             env.paths.history.clone(),
             env.paths.user_db_migrations.clone(),
         ));
+        let (profile_events, _) = tokio::sync::broadcast::channel(128);
+        let (brew_events, _) = tokio::sync::broadcast::channel(128);
         let profiles = ProfileManager::new(
             env.paths.profiles.clone(),
             env.paths.images.clone(),
             env.paths.default_images.clone(),
             config.clone(),
             sio.clone(),
+            profile_events.clone(),
         );
         let simple_profile = SimpleProfile::new(env.paths.simple_profile.clone());
         let env_paths_pour_over = env.paths.pour_over_profiles.clone();
@@ -223,6 +230,12 @@ impl App {
         };
         let reports = BugReports::new(ReportsConfig::from_lookup(&env.paths, lookup));
         let shot_sharing = ShotDataSharing::new(SharingTarget::from_lookup(lookup));
+        let community = crate::community::CommunityService::new(
+            env.paths.config_dir.clone(),
+            env.emulated(),
+            env.hooks.fake_hardware,
+            lookup,
+        );
         Arc::new(App {
             env,
             log,
@@ -258,6 +271,9 @@ impl App {
             timezone,
             wifi,
             gatt,
+            profile_events,
+            brew_events,
+            community,
         })
     }
 

@@ -17,6 +17,7 @@ pub mod settings;
 pub mod smoke_validation;
 pub mod sounds;
 pub mod update;
+pub mod v2;
 pub mod web_ui;
 pub mod wifi;
 
@@ -129,15 +130,33 @@ fn with_prefix(app: &App, wifi: Vec<Route>) -> Vec<Route> {
     routes
 }
 
-/// `API.get_routes()` plus `WEB_UI_HANDLER`, in the order tornado tries them:
-/// the API routes sorted by pattern, then the web UI.
+/// Unified `/api/v2/*` routes for espresso + Pour Over profiles and brews.
+pub fn v2_routes() -> Vec<Route> {
+    let mut routes = v2::routes();
+    for route in &mut routes {
+        route.pattern = format!("/api/v2{}", route.pattern);
+        route.regex = regex::Regex::new(&format!("^{}$", route.pattern))
+            .unwrap_or_else(|e| panic!("bad route {}: {e}", route.pattern));
+    }
+    routes.sort_by(|a, b| a.pattern.cmp(&b.pattern));
+    routes
+}
+
+/// `API.get_routes()` plus `/api/v2` plus `WEB_UI_HANDLER`, in the order
+/// tornado tries them: the API routes sorted by pattern, then the web UI.
 pub fn router(app: &App) -> Router {
     let mut routes = api_routes(app);
+    let v2 = v2_routes();
     tracing::info!("API Routes registered:");
     tracing::info!("  /api/v1");
     for route in &routes {
         tracing::info!("    {}", route.pattern);
     }
+    tracing::info!("  /api/v2");
+    for route in &v2 {
+        tracing::info!("    {}", route.pattern);
+    }
+    routes.extend(v2);
     routes.extend(web_ui::routes(app));
     Router::new(routes)
 }

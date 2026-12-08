@@ -182,10 +182,23 @@ impl EmulatorControl {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn pty_slave_path(slave: &OwnedFd) -> Result<PathBuf, String> {
+    let mut path = PathBuf::new();
+    nix::fcntl::fcntl(slave, nix::fcntl::FcntlArg::F_GETPATH(&mut path))
+        .map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn pty_slave_path(slave: &OwnedFd) -> Result<PathBuf, String> {
+    nix::unistd::ttyname(slave).map_err(|e| e.to_string())
+}
+
 /// Open the pty, start replaying, and return the device the backend opens.
 pub fn start(speed_percent: u32) -> Result<(PathBuf, Arc<EmulatorControl>), String> {
     let pty = nix::pty::openpty(None, None).map_err(|e| e.to_string())?;
-    let device = nix::unistd::ttyname(&pty.slave).map_err(|e| e.to_string())?;
+    let device = pty_slave_path(&pty.slave)?;
     let control = Arc::new(EmulatorControl::default());
     let recordings = recordings()?;
     let thread_control = control.clone();

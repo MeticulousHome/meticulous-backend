@@ -23,6 +23,19 @@ export interface ButtonPayload {
 
 export type ButtonEventType = "ENCODER_CLOCKWISE" | "ENCODER_COUNTERCLOCKWISE" | "ENCODER_PUSH" | "ENCODER_DOUBLE" | "ENCODER_LONG" | "TARE" | "TARE_DOUBLE" | "TARE_LONG" | "TARE_SUPER_LONG" | "CONTEXT" | "ENCODER_PRESSED" | "ENCODER_RELEASED" | "TARE_PRESSED" | "TARE_RELEASED" | "CONTEXT_PRESSED" | "CONTEXT_RELEASED" | "UNKNOWN";
 
+/** The `community_status` event emitted when Community pairing, pause, queue, or profile-sync state changes. */
+export interface CommunityStatusPayload {
+  state: "not_connected" | "connected" | "upload_paused";
+  connected: boolean;
+  paused: boolean;
+  pendingCount: number;
+  profileSyncEnabled: boolean;
+  lastSuccessAt: number | null;
+  lastError: string | null;
+  lastRetryAt: number | null;
+  enrollmentExpiresAt: number | null;
+}
+
 /**
  * The `heater_status` event: the preheat time remaining; null for a value that is not
  * finite (Python wrote the invalid JSON tokens `NaN` and `Infinity`).
@@ -209,6 +222,7 @@ export interface UploadReportPayload {
 export interface SocketIoPayloads {
   OSUpdate: OSUpdatePayload;
   button: ButtonPayload;
+  community_status: CommunityStatusPayload;
   heater_status: HeaterStatusPayload;
   notification: NotificationPayload;
   profile: ProfilePayload;
