@@ -42,6 +42,7 @@ mod ota;
 #[cfg(test)]
 mod ported;
 mod pour_over;
+mod pour_over_session;
 mod profiles;
 mod py;
 mod qr;

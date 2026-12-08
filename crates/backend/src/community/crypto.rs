@@ -18,6 +18,7 @@ pub const PATH_PROFILE_SYNC: &str = "/api/machine-uploads/v1/profile-sync";
 pub const PATH_PROFILE_SYNC_CHANGES: &str = "/api/machine-uploads/v1/profile-sync/changes";
 pub const PATH_PROFILE_SYNC_DELIVERY_PREFIX: &str =
     "/api/machine-uploads/v1/profile-sync/deliveries/";
+pub const PATH_EQUIPMENT_CONTEXT: &str = "/api/machine-uploads/v1/equipment-context";
 
 pub const HEADER_INSTALLATION_ID: &str = "x-meticulous-installation-id";
 pub const HEADER_KEY_ID: &str = "x-meticulous-key-id";

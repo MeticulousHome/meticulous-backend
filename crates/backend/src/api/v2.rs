@@ -91,6 +91,42 @@ pub fn routes() -> Vec<Route> {
         .get(get_profile_image),
         Route::new("/brews", Kind::Base, m, "BrewsV2Handler").get(list_brews),
         Route::new("/brews/([^/]+)/raw", Kind::Base, m, "BrewRawV2Handler").get(get_brew_raw),
+        Route::new(
+            "/pour-over/equipment",
+            Kind::Base,
+            m,
+            "PourOverEquipmentV2Handler",
+        )
+        .get(pour_over_equipment),
+        Route::new(
+            "/pour-over/session",
+            Kind::Base,
+            m,
+            "PourOverSessionV2Handler",
+        )
+        .get(pour_over_session_get)
+        .put(pour_over_session_update),
+        Route::new(
+            "/pour-over/session/start",
+            Kind::Base,
+            m,
+            "PourOverSessionStartV2Handler",
+        )
+        .post(pour_over_session_start),
+        Route::new(
+            "/pour-over/session/finish",
+            Kind::Base,
+            m,
+            "PourOverSessionFinishV2Handler",
+        )
+        .post(pour_over_session_finish),
+        Route::new(
+            "/pour-over/session/abort",
+            Kind::Base,
+            m,
+            "PourOverSessionAbortV2Handler",
+        )
+        .post(pour_over_session_abort),
     ]
 }
 
@@ -144,6 +180,7 @@ async fn capabilities(app: Arc<App>, _req: Request) -> Reply {
         "profiles_v2": true,
         "brews_v2": true,
         "community_sync": true,
+        "pour_over_session_v2": true,
     }))
 }
 
@@ -389,4 +426,51 @@ async fn get_brew_raw(app: Arc<App>, req: Request) -> Reply {
         Ok(Ok(None)) => error(404, "Brew not found"),
         _ => Reply::error(Kind::Base, 500, &req),
     }
+}
+
+async fn pour_over_equipment(app: Arc<App>, _req: Request) -> Reply {
+    Reply::base().json(json!(app.pour_over_session.equipment()))
+}
+
+async fn pour_over_session_get(app: Arc<App>, _req: Request) -> Reply {
+    Reply::base().json(json!(app.pour_over_session.snapshot()))
+}
+
+async fn pour_over_session_start(app: Arc<App>, req: Request) -> Reply {
+    let body: crate::pour_over_session::StartSessionRequest = if req.body.is_empty() {
+        serde_json::from_str("{}").expect("default start request")
+    } else {
+        match serde_json::from_slice(&req.body) {
+            Ok(parsed) => parsed,
+            Err(err) => return error(400, format!("Invalid start payload: {err}")),
+        }
+    };
+    match app.pour_over_session.start_session(&app, body) {
+        Ok(state) => Reply::base().json(json!(state)),
+        Err(msg) => error(400, msg),
+    }
+}
+
+async fn pour_over_session_update(app: Arc<App>, req: Request) -> Reply {
+    let body: crate::pour_over_session::UpdateSessionRequest =
+        match serde_json::from_slice(&req.body) {
+            Ok(parsed) => parsed,
+            Err(err) => return error(400, format!("Invalid update payload: {err}")),
+        };
+    match app.pour_over_session.update_session(&app, body) {
+        Ok(state) => Reply::base().json(json!(state)),
+        Err(msg) => error(409, msg),
+    }
+}
+
+async fn pour_over_session_finish(app: Arc<App>, _req: Request) -> Reply {
+    match app.pour_over_session.finish_session(&app) {
+        Ok(state) => Reply::base().json(json!(state)),
+        Err(msg) => error(409, msg),
+    }
+}
+
+async fn pour_over_session_abort(app: Arc<App>, _req: Request) -> Reply {
+    let state = app.pour_over_session.abort_session(&app);
+    Reply::base().json(json!(state))
 }

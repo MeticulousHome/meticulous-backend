@@ -60,6 +60,7 @@ pub struct App {
     pub profiles: ProfileManager,
     pub simple_profile: SimpleProfile,
     pub pour_over: PourOverProfileManager,
+    pub pour_over_session: crate::pour_over_session::PourOverSessionManager,
     pub history: crate::shot_database::History,
     pub shot_sharing: ShotDataSharing,
     pub reports: BugReports,
@@ -230,6 +231,8 @@ impl App {
         };
         let reports = BugReports::new(ReportsConfig::from_lookup(&env.paths, lookup));
         let shot_sharing = ShotDataSharing::new(SharingTarget::from_lookup(lookup));
+        let pour_over_session =
+            crate::pour_over_session::PourOverSessionManager::new(env.paths.config_dir.clone());
         let community = crate::community::CommunityService::new(
             env.paths.config_dir.clone(),
             env.emulated(),
@@ -252,6 +255,7 @@ impl App {
             profiles,
             simple_profile,
             pour_over: PourOverProfileManager::new(env_paths_pour_over),
+            pour_over_session,
             history,
             shot_sharing,
             reports,

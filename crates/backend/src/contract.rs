@@ -26,12 +26,13 @@ pub const LISTENS: [&str; 6] = [
 ];
 
 /// Every event the server emits.
-pub const EMITS: [&str; 12] = [
+pub const EMITS: [&str; 13] = [
     "OSUpdate",
     "button",
     "community_status",
     "heater_status",
     "notification",
+    "pour_over",
     "profile",
     "profileHover",
     "report_progress",
