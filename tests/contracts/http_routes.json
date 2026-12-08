@@ -730,6 +730,47 @@
     ]
   },
   {
+    "path": "/api/v2/pour-over/equipment",
+    "handler": "PourOverEquipmentV2Handler",
+    "module": "api.v2",
+    "methods": [
+      "get"
+    ]
+  },
+  {
+    "path": "/api/v2/pour-over/session",
+    "handler": "PourOverSessionV2Handler",
+    "module": "api.v2",
+    "methods": [
+      "get",
+      "put"
+    ]
+  },
+  {
+    "path": "/api/v2/pour-over/session/abort",
+    "handler": "PourOverSessionAbortV2Handler",
+    "module": "api.v2",
+    "methods": [
+      "post"
+    ]
+  },
+  {
+    "path": "/api/v2/pour-over/session/finish",
+    "handler": "PourOverSessionFinishV2Handler",
+    "module": "api.v2",
+    "methods": [
+      "post"
+    ]
+  },
+  {
+    "path": "/api/v2/pour-over/session/start",
+    "handler": "PourOverSessionStartV2Handler",
+    "module": "api.v2",
+    "methods": [
+      "post"
+    ]
+  },
+  {
     "path": "/api/v2/profiles",
     "handler": "ProfilesV2Handler",
     "module": "api.v2",

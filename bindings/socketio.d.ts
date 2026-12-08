@@ -58,6 +58,63 @@ export interface NotificationMessage {
   timestamp: string;
 }
 
+/** The `pour_over` event emitted during an active backend-owned Pour Over session. */
+export interface PourOverLiveState {
+  active: boolean;
+  runId: string | null;
+  mode: string;
+  profileId: string | null;
+  profileName: string;
+  stage: string;
+  doseG: number;
+  baseDoseG: number;
+  temperatureC: number;
+  targetWaterG: number | null;
+  targetDurationMs: number | null;
+  brewerId: string | null;
+  brewerLabel: string | null;
+  brewerWeightG: number;
+  brewerIsEstimate: boolean;
+  vesselId: string | null;
+  vesselName: string | null;
+  serverWeightG: number | null;
+  elapsedMs: number;
+  weightG: number;
+  flowGps: number;
+  stable: boolean;
+  activePourNumber: number | null;
+  activeTarget: PourOverTarget | null;
+  pourTargets: PourOverTarget[];
+  pours: PourOverCompletedPour[];
+  beverageG: number | null;
+  retainedG: number | null;
+  waterPouredG: number;
+  savedFile: string | null;
+}
+
+/** Target pour stage in a live Pour Over session. */
+export interface PourOverTarget {
+  number: number;
+  startTimeMs: number;
+  waterG: number;
+  stopWeightG: number;
+  flowGps: number | null;
+  flowRangeGps: number[] | null;
+  pattern: string | null;
+}
+
+/** A completed pour recorded in a live Pour Over session. */
+export interface PourOverCompletedPour {
+  number: number;
+  startTimeMs: number;
+  endTimeMs: number;
+  startWeightG: number;
+  endWeightG: number;
+  waterG: number;
+  averageFlowGps: number;
+  peakFlowGps: number;
+}
+
 /**
  * The `profile` event: a profile was created, updated, deleted or loaded, or the whole
  * list changed (`full_reload`).
@@ -225,6 +282,7 @@ export interface SocketIoPayloads {
   community_status: CommunityStatusPayload;
   heater_status: HeaterStatusPayload;
   notification: NotificationPayload;
+  pour_over: PourOverLiveState;
   profile: ProfilePayload;
   profileHover: ProfileHoverPayload;
   report_progress: ReportProgressPayload;

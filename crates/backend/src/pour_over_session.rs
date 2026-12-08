@@ -1,0 +1,1547 @@
+//! Backend-owned live Pour Over session engine, equipment-weight cache,
+//! proportional dose scaler, motion-aware pour detector, and `pour_over`
+//! Socket.IO stream.
+//!
+//! Keeping this state machine in `meticulous-backend` lets the Qt Dial and the
+//! Phone/Tablet Companion App act as thin, frame-synchronized clients of one
+//! brew session (mirroring how Espresso already works) with zero duplicate
+//! brew saves.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tstype::{Ts, field};
+use uuid::Uuid;
+
+use crate::app::App;
+use crate::unified_profiles::{BrewCompletedEvent, BrewType};
+
+// ---- PourDetector constants (exact parity with Dial PourDetector.js) -------
+const START_FLOW_GPS: f64 = 0.65;
+const STOP_FLOW_GPS: f64 = 0.28;
+const START_CONFIRM_MS: f64 = 1000.0;
+const START_MIN_RETAINED_G: f64 = 2.0;
+const START_RETURN_TOLERANCE_G: f64 = 0.7;
+const START_MAX_NEGATIVE_TRAVEL_G: f64 = 1.0;
+const START_CANDIDATE_TIMEOUT_MS: f64 = 4000.0;
+const START_MIN_RISING_SAMPLES: u32 = 3;
+const STOP_HOLD_MS: f64 = 950.0;
+const MIN_RETAINED_POUR_G: f64 = 1.5;
+const MAX_REPORTED_POUR_FLOW_GPS: f64 = 15.0;
+
+// ---- BrewWeightFilter constants (exact parity with Dial BrewWeightFilter.js)
+const BREWER_REMOVAL_CONFIRM_MS: f64 = 3000.0;
+const BREWER_REMOVAL_STABLE_MS: f64 = 700.0;
+const BREWER_REMOVAL_STABLE_RANGE_G: f64 = 1.5;
+const MAX_PLAUSIBLE_WATER_RISE_GPS: f64 = 15.0;
+const MAX_FILTER_INTERVAL_MS: f64 = 250.0;
+
+// ---- Session constants -----------------------------------------------------
+const SAMPLE_INTERVAL_MS: f64 = 200.0;
+const MAX_BREW_DURATION_MS: f64 = 10.0 * 60.0 * 1000.0;
+const MAX_POURS: usize = 5;
+const VESSEL_MATCH_TOLERANCE_G: f64 = 5.0;
+const RIG_STABLE_WINDOW_MS: f64 = 700.0;
+const RIG_STABLE_RANGE_G: f64 = 1.0;
+const MIN_RIG_WEIGHT_G: f64 = 20.0;
+const DEFAULT_FREE_POUR_DOSE_G: f64 = 15.0;
+const DEFAULT_FREE_POUR_TEMP_C: f64 = 93.0;
+const EQUIPMENT_CACHE_FILE: &str = "equipment.json";
+
+fn round_tenth(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn unix_now_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
+}
+
+fn iso_now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+// ---- Synced Equipment Cache ------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedBrewer {
+    pub id: String,
+    #[serde(default)]
+    pub variant_id: Option<String>,
+    pub label: String,
+    pub weight_g: f64,
+    #[serde(default)]
+    pub wet_filter_offset_g: f64,
+    #[serde(default)]
+    pub effective_weight_g: f64,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default = "default_weight_source")]
+    pub weight_source: String,
+    #[serde(default)]
+    pub is_estimate: bool,
+}
+
+fn default_weight_source() -> String {
+    "measured".into()
+}
+
+impl SyncedBrewer {
+    pub fn effective_weight(&self) -> f64 {
+        if self.effective_weight_g > 0.0 {
+            round_tenth(self.effective_weight_g)
+        } else {
+            round_tenth((self.weight_g + self.wet_filter_offset_g).max(0.0))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedVessel {
+    pub id: String,
+    pub name: String,
+    pub weight_g: f64,
+    #[serde(default = "default_sample_count")]
+    pub sample_count: u32,
+    #[serde(default)]
+    pub auto_learned: bool,
+}
+
+fn default_sample_count() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PourOverEquipmentContext {
+    #[serde(default)]
+    pub brewers: Vec<SyncedBrewer>,
+    #[serde(default)]
+    pub vessels: Vec<SyncedVessel>,
+    #[serde(default)]
+    pub default_brewer_id: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+impl PourOverEquipmentContext {
+    pub fn resolve_brewer(&self, requested_id: Option<&str>) -> Option<&SyncedBrewer> {
+        if let Some(id) = requested_id
+            && let Some(found) = self
+                .brewers
+                .iter()
+                .find(|b| b.id == id || b.variant_id.as_deref() == Some(id))
+        {
+            return Some(found);
+        }
+        if let Some(default_id) = self.default_brewer_id.as_deref()
+            && let Some(found) = self.brewers.iter().find(|b| b.id == default_id)
+        {
+            return Some(found);
+        }
+        self.brewers
+            .iter()
+            .find(|b| b.is_default)
+            .or_else(|| self.brewers.first())
+    }
+
+    pub fn match_vessel(&self, observed_server_g: f64) -> Option<&SyncedVessel> {
+        if !observed_server_g.is_finite() || observed_server_g <= 0.0 {
+            return None;
+        }
+        let mut best: Option<(&SyncedVessel, f64)> = None;
+        for vessel in &self.vessels {
+            let diff = (vessel.weight_g - observed_server_g).abs();
+            if diff <= VESSEL_MATCH_TOLERANCE_G
+                && best.is_none_or(|(_, best_diff)| diff < best_diff)
+            {
+                best = Some((vessel, diff));
+            }
+        }
+        best.map(|(v, _)| v)
+    }
+}
+
+// ---- Pour Targets & Proportional Dose Scaling ------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PourTarget {
+    pub number: usize,
+    pub start_time_ms: f64,
+    pub water_g: f64,
+    pub stop_weight_g: f64,
+    #[serde(default)]
+    pub flow_gps: Option<f64>,
+    #[serde(default)]
+    pub flow_range_gps: Option<[f64; 2]>,
+    #[serde(default)]
+    pub pattern: Option<String>,
+}
+
+pub fn scale_pour_targets(
+    base_dose_g: f64,
+    base_targets: &[PourTarget],
+    new_dose_g: f64,
+) -> (f64, Vec<PourTarget>) {
+    let base_dose = base_dose_g.max(1.0);
+    let clamped_dose = round_tenth(new_dose_g.clamp(5.0, 60.0));
+    let k = clamped_dose / base_dose;
+    if base_targets.is_empty() {
+        return (clamped_dose, Vec::new());
+    }
+    let base_total = base_targets.last().map_or(0.0, |t| t.stop_weight_g);
+    let scaled_total = (base_total * k).round().max(1.0);
+
+    let mut scaled = Vec::with_capacity(base_targets.len());
+    let mut prev_base_stop = 0.0;
+    let mut prev_scaled_stop = 0.0;
+    let mut cumulative_delay_ms = 0.0;
+
+    for (idx, t) in base_targets.iter().enumerate() {
+        let is_last = idx + 1 == base_targets.len();
+        let base_water = (t.stop_weight_g - prev_base_stop).max(0.0);
+        let scaled_stop = if is_last {
+            scaled_total
+        } else {
+            (t.stop_weight_g * k).round().max(prev_scaled_stop + 1.0)
+        };
+        let scaled_water = (scaled_stop - prev_scaled_stop).max(0.0);
+        let effective_flow = t.flow_gps.filter(|&f| f > 0.0).unwrap_or(4.0);
+        let base_dur_ms = (base_water / effective_flow) * 1000.0;
+        let scaled_dur_ms = (scaled_water / effective_flow) * 1000.0;
+        let start_time_ms = if idx == 0 {
+            t.start_time_ms.round()
+        } else {
+            (t.start_time_ms + cumulative_delay_ms).round()
+        };
+
+        scaled.push(PourTarget {
+            number: t.number,
+            start_time_ms,
+            water_g: scaled_water,
+            stop_weight_g: scaled_stop,
+            flow_gps: t.flow_gps,
+            flow_range_gps: t.flow_range_gps,
+            pattern: t.pattern.clone(),
+        });
+
+        if scaled_dur_ms > base_dur_ms + 500.0 {
+            cumulative_delay_ms += ((scaled_dur_ms - base_dur_ms) / 1000.0).round() * 1000.0;
+        }
+        prev_base_stop = t.stop_weight_g;
+        prev_scaled_stop = scaled_stop;
+    }
+
+    (clamped_dose, scaled)
+}
+
+fn parse_profile_targets(profile: &Value) -> (f64, f64, Option<f64>, Vec<PourTarget>) {
+    let recipe = profile.get("recipe");
+    let dose_g = recipe
+        .and_then(|r| r.get("coffee_dose_g"))
+        .and_then(Value::as_f64)
+        .filter(|&v| v > 0.0)
+        .unwrap_or(DEFAULT_FREE_POUR_DOSE_G);
+    let temp_c = recipe
+        .and_then(|r| r.get("water_temperature_c"))
+        .and_then(Value::as_f64)
+        .filter(|&v| v > 0.0)
+        .unwrap_or(DEFAULT_FREE_POUR_TEMP_C);
+    let target_duration_ms = recipe
+        .and_then(|r| r.get("target_total_time_s"))
+        .and_then(Value::as_f64)
+        .filter(|&v| v > 0.0)
+        .map(|s| s * 1000.0);
+
+    let mut targets = Vec::new();
+    let mut cumulative = 0.0;
+    if let Some(stages) = profile.get("stages").and_then(Value::as_array) {
+        for stage in stages {
+            let Some(pour) = stage.get("pour").and_then(Value::as_object) else {
+                continue;
+            };
+            let start_s = stage
+                .get("starts_at_s")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let water_g = pour.get("water_g").and_then(Value::as_f64).unwrap_or(0.0);
+            let stop_g = pour
+                .get("target_cumulative_water_g")
+                .and_then(Value::as_f64)
+                .unwrap_or(cumulative + water_g);
+            cumulative = stop_g;
+            let flow_gps = pour.get("flow_rate_g_s").and_then(Value::as_f64);
+            let flow_range_gps = pour
+                .get("flow_range_g_s")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    if arr.len() == 2 {
+                        Some([arr[0].as_f64()?, arr[1].as_f64()?])
+                    } else {
+                        None
+                    }
+                });
+            let pattern = pour
+                .get("pattern")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            targets.push(PourTarget {
+                number: targets.len() + 1,
+                start_time_ms: (start_s * 1000.0).round(),
+                water_g: round_tenth(water_g),
+                stop_weight_g: round_tenth(stop_g),
+                flow_gps,
+                flow_range_gps,
+                pattern,
+            });
+        }
+    }
+    (dose_g, temp_c, target_duration_ms, targets)
+}
+
+// ---- PourDetector (motion-aware hysteresis) --------------------------------
+
+#[derive(Debug, Clone, Copy)]
+pub struct DetectorSample {
+    pub time_ms: f64,
+    pub weight_g: f64,
+    pub flow_gps: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum DetectorEvent {
+    PourStart(DetectorSample),
+    PourEnd(DetectorSample),
+}
+
+#[derive(Debug, Clone)]
+struct StartCandidate {
+    sample: DetectorSample,
+    baseline_weight_g: f64,
+    negative_travel_g: f64,
+    rising_samples: u32,
+}
+
+#[derive(Debug, Default)]
+pub struct PourDetector {
+    pouring: bool,
+    start_candidate: Option<StartCandidate>,
+    stop_candidate: Option<DetectorSample>,
+    previous: Option<DetectorSample>,
+}
+
+impl PourDetector {
+    pub fn reset(&mut self) {
+        self.pouring = false;
+        self.start_candidate = None;
+        self.stop_candidate = None;
+        self.previous = None;
+    }
+
+    pub fn process(&mut self, sample: DetectorSample) -> Option<DetectorEvent> {
+        let previous = self.previous;
+        let mut derived_flow = 0.0;
+        let mut weight_delta = 0.0;
+        let mut elapsed_s = 0.0;
+        if let Some(prev) = previous {
+            elapsed_s = (sample.time_ms - prev.time_ms) / 1000.0;
+            if elapsed_s > 0.0 {
+                weight_delta = sample.weight_g - prev.weight_g;
+                derived_flow = weight_delta / elapsed_s;
+            }
+        }
+        self.previous = Some(sample);
+
+        if !self.pouring {
+            let prev = previous?;
+            if elapsed_s <= 0.0 {
+                return None;
+            }
+            if self.start_candidate.is_none() {
+                if derived_flow >= START_FLOW_GPS {
+                    self.start_candidate = Some(StartCandidate {
+                        sample: prev,
+                        baseline_weight_g: prev.weight_g,
+                        negative_travel_g: 0.0,
+                        rising_samples: 1,
+                    });
+                }
+                return None;
+            }
+
+            let cand = self.start_candidate.as_mut()?;
+            if weight_delta < 0.0 {
+                cand.negative_travel_g += -weight_delta;
+            } else if derived_flow >= START_FLOW_GPS {
+                cand.rising_samples += 1;
+            }
+            if cand.negative_travel_g > START_MAX_NEGATIVE_TRAVEL_G {
+                self.start_candidate = None;
+                return None;
+            }
+            let age_ms = sample.time_ms - cand.sample.time_ms;
+            let retained_g = sample.weight_g - cand.baseline_weight_g;
+            if age_ms >= 300.0 && retained_g <= START_RETURN_TOLERANCE_G && derived_flow <= 0.0 {
+                self.start_candidate = None;
+                return None;
+            }
+            if age_ms >= START_CANDIDATE_TIMEOUT_MS && retained_g < START_MIN_RETAINED_G {
+                self.start_candidate = None;
+                return None;
+            }
+            let avg_rise_gps = if age_ms > 0.0 {
+                retained_g / (age_ms / 1000.0)
+            } else {
+                0.0
+            };
+            if age_ms >= START_CONFIRM_MS
+                && retained_g >= START_MIN_RETAINED_G
+                && cand.rising_samples >= START_MIN_RISING_SAMPLES
+                && avg_rise_gps >= START_FLOW_GPS
+                && avg_rise_gps.is_finite()
+            {
+                let started = cand.sample;
+                self.pouring = true;
+                self.start_candidate = None;
+                self.stop_candidate = None;
+                return Some(DetectorEvent::PourStart(started));
+            }
+            return None;
+        }
+
+        let effective_flow = sample.flow_gps.max(derived_flow);
+        if effective_flow <= STOP_FLOW_GPS {
+            let stop = *self.stop_candidate.get_or_insert(sample);
+            if sample.time_ms - stop.time_ms >= STOP_HOLD_MS {
+                self.pouring = false;
+                self.stop_candidate = None;
+                return Some(DetectorEvent::PourEnd(stop));
+            }
+        } else {
+            self.stop_candidate = None;
+        }
+        None
+    }
+}
+
+pub fn resolved_pour_end_weight(
+    start_weight_g: f64,
+    peak_weight_g: f64,
+    settled_weight_g: Option<f64>,
+) -> Option<f64> {
+    match settled_weight_g {
+        None => Some(start_weight_g.max(peak_weight_g)),
+        Some(settled) if settled - start_weight_g < MIN_RETAINED_POUR_G => None,
+        Some(settled) => Some(start_weight_g.max(settled)),
+    }
+}
+
+pub fn plausible_peak_flow(flow_gps: f64) -> f64 {
+    if flow_gps.is_finite() && (0.0..=MAX_REPORTED_POUR_FLOW_GPS).contains(&flow_gps) {
+        flow_gps
+    } else {
+        0.0
+    }
+}
+
+// ---- BrewWeightFilter ------------------------------------------------------
+
+pub fn brewer_removal_threshold(setup_weight_g: f64) -> f64 {
+    (setup_weight_g.max(0.0) * 0.55).max(28.0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BrewWeightClass {
+    Plausible(f64),
+    ServerMissing(f64),
+    SetupStillOnScale(f64),
+}
+
+pub fn classify_brew_weight_candidate(
+    scale_weight_g: f64,
+    setup_weight_g: f64,
+    water_weight_g: f64,
+) -> BrewWeightClass {
+    let beverage_g = round_tenth(scale_weight_g + setup_weight_g);
+    if beverage_g > water_weight_g + 8.0 {
+        BrewWeightClass::SetupStillOnScale(beverage_g)
+    } else if beverage_g < (water_weight_g * 0.2).max(8.0) {
+        BrewWeightClass::ServerMissing(beverage_g)
+    } else {
+        BrewWeightClass::Plausible(beverage_g)
+    }
+}
+
+pub fn update_plausible_peak_weight(
+    previous_peak_g: f64,
+    sample_weight_g: f64,
+    elapsed_ms: f64,
+) -> f64 {
+    if sample_weight_g <= previous_peak_g {
+        return previous_peak_g;
+    }
+    let bounded_ms = elapsed_ms.clamp(0.0, MAX_FILTER_INTERVAL_MS);
+    let allowed_rise = (MAX_PLAUSIBLE_WATER_RISE_GPS * bounded_ms) / 1000.0;
+    sample_weight_g.min(previous_peak_g + allowed_rise)
+}
+
+#[derive(Debug, Default)]
+struct BrewerRemovalConfirmation {
+    started_at_ms: Option<f64>,
+    stable_since_ms: Option<f64>,
+    stable_min_g: f64,
+    stable_max_g: f64,
+}
+
+impl BrewerRemovalConfirmation {
+    fn reset(&mut self) {
+        self.started_at_ms = None;
+        self.stable_since_ms = None;
+        self.stable_min_g = 0.0;
+        self.stable_max_g = 0.0;
+    }
+
+    fn update(&mut self, below_threshold: bool, now_ms: f64, weight_g: f64) -> bool {
+        if !below_threshold {
+            self.reset();
+            return false;
+        }
+        let started = match self.started_at_ms {
+            None => {
+                self.started_at_ms = Some(now_ms);
+                self.stable_since_ms = Some(now_ms);
+                self.stable_min_g = weight_g;
+                self.stable_max_g = weight_g;
+                return false;
+            }
+            Some(s) => s,
+        };
+        self.stable_min_g = self.stable_min_g.min(weight_g);
+        self.stable_max_g = self.stable_max_g.max(weight_g);
+        if self.stable_max_g - self.stable_min_g > BREWER_REMOVAL_STABLE_RANGE_G {
+            self.stable_since_ms = Some(now_ms);
+            self.stable_min_g = weight_g;
+            self.stable_max_g = weight_g;
+        }
+        let held_ms = (now_ms - started).max(0.0);
+        let stable_ms = (now_ms - self.stable_since_ms.unwrap_or(now_ms)).max(0.0);
+        if held_ms >= BREWER_REMOVAL_CONFIRM_MS && stable_ms >= BREWER_REMOVAL_STABLE_MS {
+            self.started_at_ms = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct StabilityWindow {
+    since_ms: Option<f64>,
+    min_g: f64,
+    max_g: f64,
+}
+
+impl StabilityWindow {
+    fn reset(&mut self) {
+        self.since_ms = None;
+        self.min_g = 0.0;
+        self.max_g = 0.0;
+    }
+
+    fn update(&mut self, now_ms: f64, weight_g: f64, range_g: f64, hold_ms: f64) -> bool {
+        match self.since_ms {
+            None => {
+                self.since_ms = Some(now_ms);
+                self.min_g = weight_g;
+                self.max_g = weight_g;
+                false
+            }
+            Some(since) => {
+                self.min_g = self.min_g.min(weight_g);
+                self.max_g = self.max_g.max(weight_g);
+                if self.max_g - self.min_g > range_g {
+                    self.since_ms = Some(now_ms);
+                    self.min_g = weight_g;
+                    self.max_g = weight_g;
+                    false
+                } else {
+                    (now_ms - since) >= hold_ms
+                }
+            }
+        }
+    }
+}
+
+// ---- Live Session State & Socket.IO Payload --------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletedPour {
+    pub number: usize,
+    pub start_time_ms: f64,
+    pub end_time_ms: f64,
+    pub start_weight_g: f64,
+    pub end_weight_g: f64,
+    pub water_g: f64,
+    pub average_flow_gps: f64,
+    pub peak_flow_gps: f64,
+}
+
+#[derive(Debug, Clone)]
+struct ActivePour {
+    number: usize,
+    start_time_ms: f64,
+    start_weight_g: f64,
+    baseline_water_g: f64,
+    peak_weight_g: f64,
+    peak_flow_gps: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordedSample {
+    t: f64,
+    w: f64,
+    f: f64,
+    p: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartSessionRequest {
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub dose_g: Option<f64>,
+    #[serde(default)]
+    pub temperature_c: Option<f64>,
+    #[serde(default)]
+    pub brewer_id: Option<String>,
+    #[serde(default)]
+    pub brewer_weight_g: Option<f64>,
+    #[serde(default)]
+    pub auto_tare_on_rig: Option<bool>,
+}
+
+fn default_mode() -> String {
+    "free_pour".into()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSessionRequest {
+    #[serde(default)]
+    pub dose_g: Option<f64>,
+    #[serde(default)]
+    pub temperature_c: Option<f64>,
+    #[serde(default)]
+    pub brewer_id: Option<String>,
+    #[serde(default)]
+    pub brewer_weight_g: Option<f64>,
+    #[serde(default)]
+    pub brewer_label: Option<String>,
+    #[serde(default)]
+    pub server_weight_g: Option<f64>,
+    #[serde(default)]
+    pub vessel_name: Option<String>,
+    #[serde(default)]
+    pub tare_now: Option<bool>,
+}
+
+/// Typed `pour_over` Socket.IO event payload consumed by both the Dial and the
+/// Phone/Tablet Companion App.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PourOverLiveState {
+    pub active: bool,
+    pub run_id: Option<String>,
+    pub mode: String,
+    pub profile_id: Option<String>,
+    pub profile_name: String,
+    pub stage: String,
+    pub dose_g: f64,
+    pub base_dose_g: f64,
+    pub temperature_c: f64,
+    pub target_water_g: Option<f64>,
+    pub target_duration_ms: Option<f64>,
+    pub brewer_id: Option<String>,
+    pub brewer_label: Option<String>,
+    pub brewer_weight_g: f64,
+    pub brewer_is_estimate: bool,
+    pub vessel_id: Option<String>,
+    pub vessel_name: Option<String>,
+    pub server_weight_g: Option<f64>,
+    pub elapsed_ms: f64,
+    pub weight_g: f64,
+    pub flow_gps: f64,
+    pub stable: bool,
+    pub active_pour_number: Option<usize>,
+    pub active_target: Option<PourTarget>,
+    pub pour_targets: Vec<PourTarget>,
+    pub pours: Vec<CompletedPour>,
+    pub beverage_g: Option<f64>,
+    pub retained_g: Option<f64>,
+    pub water_poured_g: f64,
+    pub saved_file: Option<String>,
+}
+
+impl PourOverLiveState {
+    pub fn idle() -> Self {
+        Self {
+            active: false,
+            run_id: None,
+            mode: "free_pour".into(),
+            profile_id: None,
+            profile_name: "Free Pour".into(),
+            stage: "idle".into(),
+            dose_g: DEFAULT_FREE_POUR_DOSE_G,
+            base_dose_g: DEFAULT_FREE_POUR_DOSE_G,
+            temperature_c: DEFAULT_FREE_POUR_TEMP_C,
+            target_water_g: None,
+            target_duration_ms: None,
+            brewer_id: None,
+            brewer_label: None,
+            brewer_weight_g: 0.0,
+            brewer_is_estimate: false,
+            vessel_id: None,
+            vessel_name: None,
+            server_weight_g: None,
+            elapsed_ms: 0.0,
+            weight_g: 0.0,
+            flow_gps: 0.0,
+            stable: false,
+            active_pour_number: None,
+            active_target: None,
+            pour_targets: Vec::new(),
+            pours: Vec::new(),
+            beverage_g: None,
+            retained_g: None,
+            water_poured_g: 0.0,
+            saved_file: None,
+        }
+    }
+
+    pub fn sio_type() -> Ts {
+        let pour_target_ty = Ts::named(
+            "PourOverTarget",
+            "Target pour stage in a live Pour Over session.",
+            Ts::object([
+                field("number", Ts::Number),
+                field("startTimeMs", Ts::Number),
+                field("waterG", Ts::Number),
+                field("stopWeightG", Ts::Number),
+                field("flowGps", Ts::nullable(Ts::Number)),
+                field("flowRangeGps", Ts::nullable(Ts::array(Ts::Number))),
+                field("pattern", Ts::nullable(Ts::String)),
+            ]),
+        );
+        let completed_pour_ty = Ts::named(
+            "PourOverCompletedPour",
+            "A completed pour recorded in a live Pour Over session.",
+            Ts::object([
+                field("number", Ts::Number),
+                field("startTimeMs", Ts::Number),
+                field("endTimeMs", Ts::Number),
+                field("startWeightG", Ts::Number),
+                field("endWeightG", Ts::Number),
+                field("waterG", Ts::Number),
+                field("averageFlowGps", Ts::Number),
+                field("peakFlowGps", Ts::Number),
+            ]),
+        );
+        Ts::named(
+            "PourOverLiveState",
+            "The `pour_over` event emitted during an active backend-owned Pour Over session.",
+            Ts::object([
+                field("active", Ts::Boolean),
+                field("runId", Ts::nullable(Ts::String)),
+                field("mode", Ts::String),
+                field("profileId", Ts::nullable(Ts::String)),
+                field("profileName", Ts::String),
+                field("stage", Ts::String),
+                field("doseG", Ts::Number),
+                field("baseDoseG", Ts::Number),
+                field("temperatureC", Ts::Number),
+                field("targetWaterG", Ts::nullable(Ts::Number)),
+                field("targetDurationMs", Ts::nullable(Ts::Number)),
+                field("brewerId", Ts::nullable(Ts::String)),
+                field("brewerLabel", Ts::nullable(Ts::String)),
+                field("brewerWeightG", Ts::Number),
+                field("brewerIsEstimate", Ts::Boolean),
+                field("vesselId", Ts::nullable(Ts::String)),
+                field("vesselName", Ts::nullable(Ts::String)),
+                field("serverWeightG", Ts::nullable(Ts::Number)),
+                field("elapsedMs", Ts::Number),
+                field("weightG", Ts::Number),
+                field("flowGps", Ts::Number),
+                field("stable", Ts::Boolean),
+                field("activePourNumber", Ts::nullable(Ts::Number)),
+                field("activeTarget", Ts::nullable(pour_target_ty.clone())),
+                field("pourTargets", Ts::array(pour_target_ty)),
+                field("pours", Ts::array(completed_pour_ty)),
+                field("beverageG", Ts::nullable(Ts::Number)),
+                field("retainedG", Ts::nullable(Ts::Number)),
+                field("waterPouredG", Ts::Number),
+                field("savedFile", Ts::nullable(Ts::String)),
+            ]),
+        )
+    }
+}
+
+struct LiveSession {
+    run_id: String,
+    mode: String,
+    profile_id: Option<String>,
+    profile_name: String,
+    stage: String,
+    base_dose_g: f64,
+    dose_g: f64,
+    temperature_c: f64,
+    base_targets: Vec<PourTarget>,
+    pour_targets: Vec<PourTarget>,
+    target_duration_ms: Option<f64>,
+    brewer_id: Option<String>,
+    brewer_label: Option<String>,
+    brewer_weight_g: f64,
+    brewer_is_estimate: bool,
+    vessel_id: Option<String>,
+    vessel_name: Option<String>,
+    server_weight_g: Option<f64>,
+    auto_tare_on_rig: bool,
+    started_at_iso: String,
+    brew_start_ms: Option<f64>,
+    elapsed_ms: f64,
+    weight_g: f64,
+    flow_gps: f64,
+    stable: bool,
+    peak_water_g: f64,
+    last_peak_filter_ms: Option<f64>,
+    last_sample_ms: f64,
+    detector: PourDetector,
+    removal: BrewerRemovalConfirmation,
+    stability: StabilityWindow,
+    active_pour: Option<ActivePour>,
+    pours: Vec<CompletedPour>,
+    samples: Vec<RecordedSample>,
+    beverage_g: Option<f64>,
+    retained_g: Option<f64>,
+    saved_file: Option<String>,
+    saved: bool,
+}
+
+impl LiveSession {
+    fn setup_weight_g(&self) -> f64 {
+        round_tenth((self.brewer_weight_g + self.dose_g).max(0.0))
+    }
+
+    fn target_water_g(&self) -> Option<f64> {
+        self.pour_targets.last().map(|t| t.stop_weight_g)
+    }
+
+    fn active_target(&self) -> Option<PourTarget> {
+        if self.pour_targets.is_empty() {
+            return None;
+        }
+        let idx = if let Some(ref ap) = self.active_pour {
+            ap.number.saturating_sub(1)
+        } else {
+            self.pours.len()
+        };
+        self.pour_targets.get(idx).cloned()
+    }
+
+    fn snapshot(&self) -> PourOverLiveState {
+        PourOverLiveState {
+            active: self.stage != "idle",
+            run_id: Some(self.run_id.clone()),
+            mode: self.mode.clone(),
+            profile_id: self.profile_id.clone(),
+            profile_name: self.profile_name.clone(),
+            stage: self.stage.clone(),
+            dose_g: self.dose_g,
+            base_dose_g: self.base_dose_g,
+            temperature_c: self.temperature_c,
+            target_water_g: self.target_water_g(),
+            target_duration_ms: self.target_duration_ms,
+            brewer_id: self.brewer_id.clone(),
+            brewer_label: self.brewer_label.clone(),
+            brewer_weight_g: self.brewer_weight_g,
+            brewer_is_estimate: self.brewer_is_estimate,
+            vessel_id: self.vessel_id.clone(),
+            vessel_name: self.vessel_name.clone(),
+            server_weight_g: self.server_weight_g,
+            elapsed_ms: self.elapsed_ms.round(),
+            weight_g: round_tenth(self.weight_g),
+            flow_gps: round_tenth(self.flow_gps),
+            stable: self.stable,
+            active_pour_number: self.active_pour.as_ref().map(|p| p.number),
+            active_target: self.active_target(),
+            pour_targets: self.pour_targets.clone(),
+            pours: self.pours.clone(),
+            beverage_g: self.beverage_g,
+            retained_g: self.retained_g,
+            water_poured_g: round_tenth(self.peak_water_g),
+            saved_file: self.saved_file.clone(),
+        }
+    }
+
+    fn to_history_record(&self, status: &str) -> Value {
+        let completed_at = iso_now();
+        let started_at = if self.started_at_iso.is_empty() {
+            completed_at.clone()
+        } else {
+            self.started_at_iso.clone()
+        };
+        let mut samples = self.samples.clone();
+        if samples.is_empty() {
+            samples.push(RecordedSample {
+                t: 0.0,
+                w: round_tenth(self.peak_water_g),
+                f: 0.0,
+                p: 0,
+            });
+        }
+        let recipe_targets: Vec<Value> = self
+            .pour_targets
+            .iter()
+            .map(|t| {
+                json!({
+                    "number": t.number,
+                    "startTimeMs": t.start_time_ms,
+                    "stopWeightG": t.stop_weight_g,
+                    "flowGps": t.flow_gps,
+                    "flowRangeGps": t.flow_range_gps,
+                })
+            })
+            .collect();
+        json!({
+            "schemaVersion": 4,
+            "id": self.run_id,
+            "brewType": "pour_over",
+            "mode": self.mode,
+            "name": self.profile_name,
+            "source": "dial",
+            "startedAt": started_at,
+            "completedAt": completed_at,
+            "recipe": {
+                "profileId": self.profile_id,
+                "profileName": self.profile_name,
+                "doseG": self.dose_g,
+                "temperatureC": self.temperature_c,
+                "targetWaterG": self.target_water_g(),
+                "targetDurationMs": self.target_duration_ms,
+                "pourTargets": recipe_targets,
+            },
+            "measurements": {
+                "emptyServerG": self.server_weight_g,
+                "serverBaselineG": self.server_weight_g.unwrap_or(0.0),
+                "brewerG": self.brewer_weight_g,
+                "setupG": self.setup_weight_g(),
+                "doseG": self.dose_g,
+                "waterTemperatureC": self.temperature_c,
+                "waterPouredG": round_tenth(self.peak_water_g),
+                "beverageG": self.beverage_g,
+                "retainedG": self.retained_g,
+                "durationMs": self.elapsed_ms.round(),
+                "status": status,
+            },
+            "pours": self.pours,
+            "samples": samples,
+            "completion": if status == "measured" { "brewer_removed" } else { "manual_finish" },
+            "sync": {
+                "status": "pending",
+                "attempts": 0,
+                "uploadedAt": null,
+            }
+        })
+    }
+}
+
+struct State {
+    equipment: PourOverEquipmentContext,
+    session: Option<LiveSession>,
+}
+
+pub struct PourOverSessionManager {
+    equipment_path: PathBuf,
+    state: Mutex<State>,
+}
+
+impl PourOverSessionManager {
+    pub fn new(config_dir: PathBuf) -> Self {
+        let equipment_path = config_dir
+            .join("community-upload")
+            .join(EQUIPMENT_CACHE_FILE);
+        let equipment = load_equipment_cache(&equipment_path).unwrap_or_default();
+        Self {
+            equipment_path,
+            state: Mutex::new(State {
+                equipment,
+                session: None,
+            }),
+        }
+    }
+
+    pub fn equipment(&self) -> PourOverEquipmentContext {
+        self.state.lock().equipment.clone()
+    }
+
+    pub fn update_equipment(&self, context: PourOverEquipmentContext) {
+        let _ = save_equipment_cache(&self.equipment_path, &context);
+        self.state.lock().equipment = context;
+    }
+
+    pub fn snapshot(&self) -> PourOverLiveState {
+        let guard = self.state.lock();
+        guard
+            .session
+            .as_ref()
+            .map(LiveSession::snapshot)
+            .unwrap_or_else(PourOverLiveState::idle)
+    }
+
+    pub fn has_active_session(&self) -> bool {
+        self.state
+            .lock()
+            .session
+            .as_ref()
+            .is_some_and(|s| s.stage != "idle")
+    }
+
+    pub fn emit_active_to(&self, app: &App, sid: &str) {
+        let snap = self.snapshot();
+        if snap.active {
+            app.sio.emit_to(sid, "pour_over", &json!(snap));
+        }
+    }
+
+    pub fn start_session(
+        &self,
+        app: &App,
+        req: StartSessionRequest,
+    ) -> Result<PourOverLiveState, String> {
+        let (mode, profile_id, profile_name, base_dose_g, default_temp_c, target_dur, base_targets) =
+            if req.mode == "profile" {
+                let pid = req
+                    .profile_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| "profileId is required for profile mode".to_string())?;
+                let profile = app
+                    .pour_over
+                    .get_profile(pid, false)
+                    .map_err(|e| format!("Pour Over profile error: {}", e.class_name()))?
+                    .ok_or_else(|| "Pour Over profile not found".to_string())?;
+                let name = profile
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Pour Over")
+                    .to_string();
+                let (dose, temp, dur, targets) = parse_profile_targets(&profile);
+                (
+                    "profile".to_string(),
+                    Some(pid.to_string()),
+                    name,
+                    dose,
+                    temp,
+                    dur,
+                    targets,
+                )
+            } else {
+                (
+                    "free_pour".to_string(),
+                    None,
+                    "Free Pour".to_string(),
+                    DEFAULT_FREE_POUR_DOSE_G,
+                    DEFAULT_FREE_POUR_TEMP_C,
+                    None,
+                    Vec::new(),
+                )
+            };
+
+        let requested_dose = req.dose_g.unwrap_or(base_dose_g);
+        let (dose_g, pour_targets) = scale_pour_targets(base_dose_g, &base_targets, requested_dose);
+        let temperature_c = round_tenth(req.temperature_c.unwrap_or(default_temp_c));
+        let auto_tare = req.auto_tare_on_rig.unwrap_or(true);
+
+        let snap = {
+            let mut guard = self.state.lock();
+            let resolved_brewer = guard
+                .equipment
+                .resolve_brewer(req.brewer_id.as_deref())
+                .cloned();
+            let (brewer_id, brewer_label, brewer_weight_g, brewer_is_estimate) =
+                match (req.brewer_weight_g, resolved_brewer) {
+                    (Some(explicit_g), Some(b)) => (
+                        Some(b.id),
+                        Some(b.label),
+                        round_tenth(explicit_g.max(0.0)),
+                        false,
+                    ),
+                    (Some(explicit_g), None) => (
+                        req.brewer_id,
+                        Some("Brewer".into()),
+                        round_tenth(explicit_g.max(0.0)),
+                        false,
+                    ),
+                    (None, Some(b)) => {
+                        let eff = b.effective_weight();
+                        (Some(b.id), Some(b.label), eff, b.is_estimate)
+                    }
+                    (None, None) => (None, None, 0.0, false),
+                };
+
+            let stage = if auto_tare && brewer_weight_g > 0.0 {
+                "waiting_for_rig".to_string()
+            } else {
+                "ready".to_string()
+            };
+
+            let session = LiveSession {
+                run_id: Uuid::new_v4().to_string(),
+                mode,
+                profile_id,
+                profile_name,
+                stage,
+                base_dose_g,
+                dose_g,
+                temperature_c,
+                base_targets: base_targets.clone(),
+                pour_targets,
+                target_duration_ms: target_dur,
+                brewer_id,
+                brewer_label,
+                brewer_weight_g,
+                brewer_is_estimate,
+                vessel_id: None,
+                vessel_name: None,
+                server_weight_g: None,
+                auto_tare_on_rig: auto_tare,
+                started_at_iso: String::new(),
+                brew_start_ms: None,
+                elapsed_ms: 0.0,
+                weight_g: 0.0,
+                flow_gps: 0.0,
+                stable: false,
+                peak_water_g: 0.0,
+                last_peak_filter_ms: None,
+                last_sample_ms: 0.0,
+                detector: PourDetector::default(),
+                removal: BrewerRemovalConfirmation::default(),
+                stability: StabilityWindow::default(),
+                active_pour: None,
+                pours: Vec::new(),
+                samples: Vec::new(),
+                beverage_g: None,
+                retained_g: None,
+                saved_file: None,
+                saved: false,
+            };
+            let snap = session.snapshot();
+            guard.session = Some(session);
+            snap
+        };
+
+        app.sio.emit("pour_over", &json!(snap));
+        Ok(snap)
+    }
+
+    pub fn update_session(
+        &self,
+        app: &App,
+        req: UpdateSessionRequest,
+    ) -> Result<PourOverLiveState, String> {
+        let mut do_tare = false;
+        let snap = {
+            let mut guard = self.state.lock();
+            let equipment_snapshot = guard.equipment.clone();
+            let Some(session) = guard.session.as_mut() else {
+                return Err("No active Pour Over session".into());
+            };
+            if session.brew_start_ms.is_some() && (req.dose_g.is_some() || req.brewer_id.is_some())
+            {
+                return Err("Cannot change dose or brewer after pouring has started".into());
+            }
+
+            if let Some(new_dose) = req.dose_g {
+                let (dose, targets) =
+                    scale_pour_targets(session.base_dose_g, &session.base_targets, new_dose);
+                session.dose_g = dose;
+                session.pour_targets = targets;
+            }
+            if let Some(temp) = req.temperature_c
+                && temp.is_finite()
+                && (50.0..=100.0).contains(&temp)
+            {
+                session.temperature_c = round_tenth(temp);
+            }
+            if let Some(ref bid) = req.brewer_id
+                && let Some(found) = equipment_snapshot.resolve_brewer(Some(bid))
+            {
+                session.brewer_id = Some(found.id.clone());
+                session.brewer_label = Some(found.label.clone());
+                session.brewer_weight_g = found.effective_weight();
+                session.brewer_is_estimate = found.is_estimate;
+            }
+            if let Some(bw) = req.brewer_weight_g
+                && bw.is_finite()
+                && (0.0..=2500.0).contains(&bw)
+            {
+                session.brewer_weight_g = round_tenth(bw);
+                session.brewer_is_estimate = false;
+                if let Some(label) = req.brewer_label.clone() {
+                    session.brewer_label = Some(label);
+                }
+            }
+            if let Some(sw) = req.server_weight_g
+                && sw.is_finite()
+                && (0.0..=3000.0).contains(&sw)
+            {
+                session.server_weight_g = Some(round_tenth(sw));
+                if let Some(vessel) = equipment_snapshot.match_vessel(sw) {
+                    session.vessel_id = Some(vessel.id.clone());
+                    session.vessel_name = Some(vessel.name.clone());
+                } else if let Some(name) = req.vessel_name {
+                    session.vessel_name = Some(name);
+                }
+            }
+            if req.tare_now == Some(true) {
+                do_tare = true;
+                session.stage = "ready".into();
+                session.detector.reset();
+                session.stability.reset();
+            }
+            session.snapshot()
+        };
+
+        if do_tare {
+            app.machine.action(app, "tare");
+        }
+        app.sio.emit("pour_over", &json!(snap));
+        Ok(snap)
+    }
+
+    pub fn finish_session(&self, app: &App) -> Result<PourOverLiveState, String> {
+        let record_to_save = {
+            let mut guard = self.state.lock();
+            let Some(session) = guard.session.as_mut() else {
+                return Err("No active Pour Over session".into());
+            };
+            if session.stage == "result" {
+                return Ok(session.snapshot());
+            }
+            session.stage = "result".into();
+            if !session.saved {
+                session.saved = true;
+                Some(session.to_history_record("skipped"))
+            } else {
+                None
+            }
+        };
+
+        if let Some(record) = record_to_save {
+            self.persist_record(app, record);
+        }
+        let snap = self.snapshot();
+        app.sio.emit("pour_over", &json!(snap));
+        Ok(snap)
+    }
+
+    pub fn abort_session(&self, app: &App) -> PourOverLiveState {
+        self.state.lock().session = None;
+        let idle = PourOverLiveState::idle();
+        app.sio.emit("pour_over", &json!(idle));
+        idle
+    }
+
+    /// Feed a live scale frame (`weight_g`, `flow_gps`) into the active Pour Over
+    /// session. Called directly from `events::live()` on every ESP32 frame.
+    pub fn tick_scale_frame(&self, app: &App, now_ms: Option<f64>, weight_g: f64, flow_gps: f64) {
+        let now = now_ms.unwrap_or_else(unix_now_ms);
+        let mut trigger_tare = false;
+        let mut record_to_save: Option<Value> = None;
+
+        let snap_opt = {
+            let mut guard = self.state.lock();
+            let equipment_snapshot = guard.equipment.clone();
+            let Some(session) = guard.session.as_mut() else {
+                return;
+            };
+            if session.stage == "idle" || session.stage == "result" {
+                return;
+            }
+
+            session.weight_g = weight_g;
+            session.flow_gps = flow_gps;
+
+            // Phase 0: 0-click auto-tare when prepped rig settles on scale.
+            if session.stage == "waiting_for_rig" {
+                if weight_g >= MIN_RIG_WEIGHT_G {
+                    let is_stable = session.stability.update(
+                        now,
+                        weight_g,
+                        RIG_STABLE_RANGE_G,
+                        RIG_STABLE_WINDOW_MS,
+                    );
+                    session.stable = is_stable;
+                    if is_stable {
+                        let server_g = round_tenth(
+                            (weight_g - session.brewer_weight_g - session.dose_g).max(0.0),
+                        );
+                        session.server_weight_g = Some(server_g);
+                        if let Some(vessel) = equipment_snapshot.match_vessel(server_g) {
+                            session.vessel_id = Some(vessel.id.clone());
+                            session.vessel_name = Some(vessel.name.clone());
+                        }
+                        session.stage = "ready".into();
+                        session.stability.reset();
+                        session.detector.reset();
+                        trigger_tare = true;
+                    }
+                } else {
+                    session.stability.reset();
+                    session.stable = false;
+                }
+                Some(session.snapshot())
+            } else if session.stage == "measuring" || session.stage == "replace_server" {
+                let is_stable = session.stability.update(
+                    now,
+                    weight_g,
+                    BREWER_REMOVAL_STABLE_RANGE_G,
+                    BREWER_REMOVAL_STABLE_MS,
+                );
+                session.stable = is_stable;
+                if is_stable {
+                    match classify_brew_weight_candidate(
+                        weight_g,
+                        session.setup_weight_g(),
+                        session.peak_water_g,
+                    ) {
+                        BrewWeightClass::Plausible(bev) => {
+                            session.beverage_g = Some(bev);
+                            session.retained_g =
+                                Some(round_tenth((session.peak_water_g - bev).max(0.0)));
+                            session.stage = "result".into();
+                            if !session.saved {
+                                session.saved = true;
+                                record_to_save = Some(session.to_history_record("measured"));
+                            }
+                        }
+                        BrewWeightClass::ServerMissing(_) => {
+                            session.stage = "replace_server".into();
+                        }
+                        BrewWeightClass::SetupStillOnScale(_) => {
+                            session.stage = "waiting".into();
+                            session.removal.reset();
+                        }
+                    }
+                }
+                Some(session.snapshot())
+            } else {
+                // Active brewing stages: ready | pouring | waiting | drawdown
+                if let Some(start_ms) = session.brew_start_ms {
+                    session.elapsed_ms = (now - start_ms).clamp(0.0, MAX_BREW_DURATION_MS);
+                    let dt = session
+                        .last_peak_filter_ms
+                        .map_or(0.0, |prev| (now - prev).max(0.0));
+                    session.peak_water_g =
+                        update_plausible_peak_weight(session.peak_water_g, weight_g, dt);
+                    session.last_peak_filter_ms = Some(now);
+
+                    if session.elapsed_ms - session.last_sample_ms >= SAMPLE_INTERVAL_MS {
+                        session.last_sample_ms = session.elapsed_ms;
+                        session.samples.push(RecordedSample {
+                            t: session.elapsed_ms.round(),
+                            w: round_tenth(weight_g.max(0.0)),
+                            f: round_tenth(plausible_peak_flow(flow_gps)),
+                            p: session.active_pour.as_ref().map_or(0, |ap| ap.number),
+                        });
+                    }
+
+                    // Check brewer removal once at least one pour happened.
+                    if !session.pours.is_empty() && session.active_pour.is_none() {
+                        let threshold = brewer_removal_threshold(session.setup_weight_g());
+                        let below = weight_g <= session.peak_water_g - threshold;
+                        if session.removal.update(below, now, weight_g) {
+                            session.stage = "measuring".into();
+                            session.stability.reset();
+                        }
+                    }
+                }
+
+                if session.stage == "ready"
+                    || session.stage == "pouring"
+                    || session.stage == "waiting"
+                    || session.stage == "drawdown"
+                {
+                    let sample = DetectorSample {
+                        time_ms: now,
+                        weight_g,
+                        flow_gps,
+                    };
+                    match session.detector.process(sample) {
+                        Some(DetectorEvent::PourStart(start_sample)) => {
+                            let water_before = session.peak_water_g;
+                            if session.brew_start_ms.is_none() {
+                                session.brew_start_ms = Some(start_sample.time_ms);
+                                session.started_at_iso = iso_now();
+                                session.peak_water_g = weight_g.max(0.0);
+                                session.last_peak_filter_ms = Some(now);
+                                session.removal.reset();
+                            }
+                            let brew_start = session.brew_start_ms.unwrap_or(now);
+                            let next_num = (session.pours.len() + 1).min(MAX_POURS);
+                            session.active_pour = Some(ActivePour {
+                                number: next_num,
+                                start_time_ms: (start_sample.time_ms - brew_start).max(0.0),
+                                start_weight_g: start_sample.weight_g.max(0.0),
+                                baseline_water_g: water_before,
+                                peak_weight_g: start_sample.weight_g.max(weight_g),
+                                peak_flow_gps: plausible_peak_flow(start_sample.flow_gps)
+                                    .max(plausible_peak_flow(flow_gps)),
+                            });
+                            session.stage = "pouring".into();
+                        }
+                        Some(DetectorEvent::PourEnd(end_sample)) => {
+                            if let Some(ap) = session.active_pour.take() {
+                                let brew_start = session.brew_start_ms.unwrap_or(now);
+                                let end_time_ms =
+                                    (end_sample.time_ms - brew_start).max(ap.start_time_ms);
+                                if let Some(final_w) = resolved_pour_end_weight(
+                                    ap.start_weight_g,
+                                    ap.peak_weight_g,
+                                    Some(end_sample.weight_g),
+                                ) {
+                                    session.peak_water_g = ap.baseline_water_g.max(final_w);
+                                    let water_g = (final_w - ap.start_weight_g).max(0.0);
+                                    let dur_s =
+                                        ((end_time_ms - ap.start_time_ms) / 1000.0).max(0.1);
+                                    session.pours.push(CompletedPour {
+                                        number: ap.number,
+                                        start_time_ms: ap.start_time_ms.round(),
+                                        end_time_ms: end_time_ms.round(),
+                                        start_weight_g: round_tenth(ap.start_weight_g),
+                                        end_weight_g: round_tenth(final_w),
+                                        water_g: round_tenth(water_g),
+                                        average_flow_gps: round_tenth(water_g / dur_s),
+                                        peak_flow_gps: round_tenth(ap.peak_flow_gps),
+                                    });
+                                    let all_done = !session.pour_targets.is_empty()
+                                        && session.pours.len() >= session.pour_targets.len();
+                                    session.stage = if all_done {
+                                        "drawdown".into()
+                                    } else {
+                                        "waiting".into()
+                                    };
+                                } else {
+                                    // Rejected scale motion on first pour -> return to ready.
+                                    session.peak_water_g = ap.baseline_water_g;
+                                    if session.pours.is_empty() {
+                                        session.brew_start_ms = None;
+                                        session.elapsed_ms = 0.0;
+                                        session.stage = "ready".into();
+                                    } else {
+                                        session.stage = "waiting".into();
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            if let Some(ap) = session.active_pour.as_mut() {
+                                ap.peak_weight_g = ap.peak_weight_g.max(weight_g);
+                                ap.peak_flow_gps =
+                                    ap.peak_flow_gps.max(plausible_peak_flow(flow_gps));
+                            }
+                        }
+                    }
+                }
+                Some(session.snapshot())
+            }
+        };
+
+        if trigger_tare {
+            app.machine.action(app, "tare");
+        }
+        if let Some(record) = record_to_save {
+            self.persist_record(app, record);
+        }
+        if let Some(snap) = snap_opt {
+            app.sio.emit("pour_over", &json!(snap));
+        }
+    }
+
+    fn persist_record(&self, app: &App, record: Value) {
+        let Ok(validated) = history::pour_over::PourOverSession::validate(&record) else {
+            tracing::warn!("Could not validate backend-owned Pour Over session record");
+            return;
+        };
+        let saved = app
+            .history
+            .db()
+            .ok()
+            .and_then(|db| db.save_pour_over(&validated).ok());
+        if let Some(saved) = saved {
+            let file = saved
+                .history
+                .get("file")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let id = saved
+                .history
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if !file.is_empty()
+                && let Some(session) = self.state.lock().session.as_mut()
+            {
+                session.saved_file = Some(file.clone());
+            }
+            if saved.created && !id.is_empty() {
+                let _ = app.brew_events.send(BrewCompletedEvent {
+                    brew_type: BrewType::PourOver,
+                    id,
+                    file,
+                });
+            }
+        }
+    }
+}
+
+fn load_equipment_cache(path: &Path) -> Option<PourOverEquipmentContext> {
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn save_equipment_cache(path: &Path, context: &PourOverEquipmentContext) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "missing parent for equipment cache".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| format!("create equipment dir: {e}"))?;
+    let bytes = serde_json::to_vec_pretty(context).map_err(|e| format!("encode equipment: {e}"))?;
+    let tmp = parent.join(format!(".tmp-{}", Uuid::new_v4()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("open tmp equipment: {e}"))?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("write tmp equipment: {e}"))?;
+    fs::rename(&tmp, path).map_err(|e| format!("rename equipment cache: {e}"))
+}

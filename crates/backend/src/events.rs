@@ -17,6 +17,7 @@ use crate::notifications::Notification;
 /// `connect`: the new client gets the hovered profile, from the backend.
 pub fn on_connect(app: &Arc<App>, sid: &str) {
     app.profiles.emit_hover_to(sid);
+    app.pour_over_session.emit_active_to(app, sid);
 }
 
 /// `action`: ESP32 actions are forwarded, `abort` ends the profile, `reset`
@@ -104,6 +105,15 @@ pub async fn live(app: Arc<App>) {
             app.machine.action(&app, "info");
         }
         app.sio.emit("status", &status(&app));
+        if app.pour_over_session.has_active_session() {
+            let data = app.machine.data_sensors();
+            app.pour_over_session.tick_scale_frame(
+                &app,
+                None,
+                data.weight.as_f64().unwrap_or(0.0),
+                data.gravimetric_flow.as_f64().unwrap_or(0.0),
+            );
+        }
         if let Some(sensors) = app.machine.sensor_sensors() {
             app.sio.emit("sensors", &sensors.to_sio_sensors());
         }

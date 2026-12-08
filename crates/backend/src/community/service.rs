@@ -39,6 +39,7 @@ struct VolatileState {
     clock_offset_seconds: i64,
     active_until: i64,
     profile_sync_not_before: i64,
+    equipment_sync_not_before: i64,
     /// When true, tests can simulate busy/brewing state to verify brew-safety deferral.
     force_busy_for_test: bool,
     /// When true, tests can simulate machine sleep to verify zero-traffic doorbell close.
@@ -948,6 +949,39 @@ impl CommunityService {
 
         // 2. Push any machine-originated profile creates/edits/deletes.
         self.push_machine_profile_changes(app, &token).await;
+
+        // 3. Refresh cached Pour Over brewer/vessel weights (at most every 5 min).
+        self.pull_equipment_context(app, &token).await;
+    }
+
+    async fn pull_equipment_context(&self, app: &App, token: &str) {
+        let now = unix_now();
+        {
+            let mut rt = self.runtime.lock();
+            if now < rt.volatile.equipment_sync_not_before {
+                return;
+            }
+            rt.volatile.equipment_sync_not_before = now + 300;
+        }
+        let url = format!("{}{}", self.api_base, crypto::PATH_EQUIPMENT_CONTEXT);
+        let Ok(response) = self
+            .http
+            .get(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+        else {
+            return;
+        };
+        if !response.status().is_success() {
+            return;
+        }
+        if let Ok(text) = response.text().await
+            && let Ok(ctx) =
+                serde_json::from_str::<crate::pour_over_session::PourOverEquipmentContext>(&text)
+        {
+            app.pour_over_session.update_equipment(ctx);
+        }
     }
 
     fn ensure_profile_baseline(&self, app: &App) {

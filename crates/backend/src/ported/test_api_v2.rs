@@ -310,3 +310,183 @@ fn community_state_preserves_legacy_qt_dial_pairing_and_queue_on_upgrade() {
     assert_eq!(loaded.queue[0].brew_type.as_deref(), Some("pour_over"));
     assert_eq!(loaded.queue[0].attempts, 3);
 }
+
+#[tokio::test]
+async fn pour_over_session_handles_zero_click_rig_dose_scaling_pouring_and_beverage_calc() {
+    use crate::pour_over_session::{PourOverEquipmentContext, SyncedBrewer, SyncedVessel};
+
+    let (_dir, app) = app();
+    app.profiles.init(&app);
+    app.pour_over.init();
+
+    // Seed synced Community brewer + vessel weights.
+    app.pour_over_session
+        .update_equipment(PourOverEquipmentContext {
+            brewers: vec![SyncedBrewer {
+                id: "brewer-v60".into(),
+                variant_id: Some("var-v60-02".into()),
+                label: "Plastic V60 02".into(),
+                weight_g: 93.0,
+                wet_filter_offset_g: 5.0,
+                effective_weight_g: 98.0,
+                is_default: true,
+                weight_source: "measured".into(),
+                is_estimate: false,
+            }],
+            vessels: vec![SyncedVessel {
+                id: "vessel-range".into(),
+                name: "Range Server".into(),
+                weight_g: 215.0,
+                sample_count: 5,
+                auto_learned: false,
+            }],
+            default_brewer_id: Some("brewer-v60".into()),
+            updated_at: Some("2026-12-08T12:00:00Z".into()),
+        });
+
+    // Save a 2-pour profile (15g -> 45g / 225g).
+    let profile_id = Uuid::new_v4().to_string();
+    let profile_payload = json!({
+        "version": 1,
+        "brew_type": "pour_over",
+        "id": profile_id,
+        "name": "Lance 2 Pour",
+        "author": "Test",
+        "author_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        "display": {
+            "accentColor": "#23383F",
+            "shortDescription": "Two pour test",
+            "description": "Two pour test."
+        },
+        "recipe": {
+            "coffee_dose_g": 15,
+            "total_water_g": 225,
+            "water_temperature_c": 92,
+            "target_total_time_s": 150,
+            "target_total_time_max_s": 180
+        },
+        "stages": [
+            {
+                "key": "pour-1",
+                "name": "Bloom",
+                "starts_at_s": 0,
+                "pour": {
+                    "water_g": 45,
+                    "duration_s": 15,
+                    "target_cumulative_water_g": 45,
+                    "flow_rate_g_s": 3.0,
+                    "pattern": "spiral_out"
+                }
+            },
+            {
+                "key": "pour-2",
+                "name": "Main",
+                "starts_at_s": 45,
+                "pour": {
+                    "water_g": 180,
+                    "duration_s": 45,
+                    "target_cumulative_water_g": 225,
+                    "flow_rate_g_s": 4.0,
+                    "pattern": "center"
+                }
+            }
+        ]
+    })
+    .to_string();
+    let put = call(
+        &app,
+        Method::PUT,
+        &format!("/api/v2/profiles/{profile_id}"),
+        profile_payload,
+    )
+    .await;
+    assert_eq!(put.status_code(), 200);
+
+    // 1. Start profile session -> auto-selects V60 02 (98g) and waits for rig.
+    let started = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "profile", "profileId": profile_id }).to_string(),
+    )
+    .await;
+    assert_eq!(started.status_code(), 200);
+    let s_json = json(&started);
+    assert_eq!(s_json["stage"], "waiting_for_rig");
+    assert_eq!(s_json["brewerWeightG"], 98.0);
+    assert_eq!(s_json["targetWaterG"], 225.0);
+
+    // 2. Twist dial to scale dose 15g -> 18g via PUT -> stops scale to 54g / 270g.
+    let updated = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "doseG": 18.0 }).to_string(),
+    )
+    .await;
+    assert_eq!(updated.status_code(), 200);
+    let u_json = json(&updated);
+    assert_eq!(u_json["doseG"], 18.0);
+    assert_eq!(u_json["targetWaterG"], 270.0);
+    assert_eq!(u_json["pourTargets"][0]["stopWeightG"], 54.0);
+    assert_eq!(u_json["pourTargets"][1]["stopWeightG"], 270.0);
+
+    // 3. Place prepped rig (215g Range Server + 98g V60 + 18g coffee = 331g) ->
+    //    auto-matches Range Server and auto-tares to `ready` with 0 clicks!
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1000.0), 331.2, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1800.0), 331.0, 0.0);
+    let ready = app.pour_over_session.snapshot();
+    assert_eq!(ready.stage, "ready");
+    assert_eq!(ready.server_weight_g, Some(215.0));
+    assert_eq!(ready.vessel_name.as_deref(), Some("Range Server"));
+
+    // 4. Simulate pour 1 (0g -> 54g) after scale tares to 0g.
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(2000.0), 0.0, 0.0);
+    for step in 1..=54 {
+        let t = 2000.0 + (step as f64) * 250.0;
+        let w_real = step as f64;
+        let f_real = if step < 54 { 4.0 } else { 0.0 };
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), w_real, f_real);
+    }
+    let end_t = 2000.0 + 54.0 * 250.0;
+    // Settle for > 950ms to end pour 1.
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(end_t + 250.0), 54.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(end_t + 1400.0), 54.0, 0.0);
+    let after_p1 = app.pour_over_session.snapshot();
+    assert_eq!(after_p1.stage, "waiting");
+    assert_eq!(after_p1.pours.len(), 1);
+    assert_eq!(after_p1.pours[0].water_g, 54.0);
+
+    // 5. Simulate lifting brewer + wet grounds off server (leaves 36g beverage in server:
+    //    tared scale reads 36 - (98 + 18) = -80g).
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(end_t + 3000.0), -80.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(end_t + 6500.0), -80.0, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().stage, "measuring");
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(end_t + 7000.0), -80.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(end_t + 8000.0), -80.0, 0.0);
+
+    let done = app.pour_over_session.snapshot();
+    assert_eq!(done.stage, "result");
+    assert_eq!(done.beverage_g, Some(36.0));
+    assert_eq!(done.retained_g, Some(18.0));
+    assert!(done.saved_file.is_some());
+
+    // Confirm `pour_over` Socket.IO event was emitted.
+    let recorded = app.sio.take_recorded();
+    assert!(recorded.iter().any(|(ev, _)| ev == "pour_over"));
+
+    // Abort returns cleanly to idle.
+    let aborted = call(&app, Method::POST, "/api/v2/pour-over/session/abort", "").await;
+    assert_eq!(aborted.status_code(), 200);
+    assert_eq!(json(&aborted)["active"], false);
+}
