@@ -15,6 +15,8 @@ pub const PATH_TOKEN: &str = "/api/machine-uploads/v1/token";
 pub const PATH_SHOTS: &str = "/api/machine-uploads/v1/shots";
 pub const PATH_REVOKE_CURRENT: &str = "/api/machine-uploads/v1/installations/current";
 pub const PATH_PROFILE_SYNC: &str = "/api/machine-uploads/v1/profile-sync";
+pub const PATH_PROFILE_SYNC_ACTIVE_PROFILE: &str =
+    "/api/machine-uploads/v1/profile-sync/active-profile";
 pub const PATH_PROFILE_SYNC_CHANGES: &str = "/api/machine-uploads/v1/profile-sync/changes";
 pub const PATH_PROFILE_SYNC_DELIVERY_PREFIX: &str =
     "/api/machine-uploads/v1/profile-sync/deliveries/";
