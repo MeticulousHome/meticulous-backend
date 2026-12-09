@@ -1056,7 +1056,7 @@ impl CommunityService {
             .await;
     }
 
-    fn apply_community_active_profile(&self, app: &App, active_profile: &Value) {
+    pub(crate) fn apply_community_active_profile(&self, app: &App, active_profile: &Value) {
         if active_profile.get("source").and_then(Value::as_str) != Some("community") {
             return;
         }
@@ -1070,12 +1070,15 @@ impl CommunityService {
         else {
             return;
         };
+        // Check idle BEFORE acquiring `self.runtime.lock()` — `machine_is_idle()`
+        // locks `self.runtime` internally, so calling it under the lock deadlocks
+        // the backend and freezes Dial input/events.
+        if !self.machine_is_idle(app) {
+            return;
+        }
         {
             let mut rt = self.runtime.lock();
             if seq <= rt.volatile.last_applied_community_active_seq {
-                return;
-            }
-            if !self.machine_is_idle(app) {
                 return;
             }
             rt.volatile.last_applied_community_active_seq = seq;
