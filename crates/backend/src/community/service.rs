@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -24,9 +24,10 @@ const ENROLLMENT_EXCHANGE_GRACE_SECONDS: i64 = 300;
 const TOKEN_REFRESH_LEAD_SECONDS: i64 = 30;
 const MAX_QUEUE_LEN: usize = 256;
 const MAX_DELIVERIES_PER_TICK: usize = 10;
-const DEFAULT_IDLE_POLL_MS: u64 = 600_000; // 10 min awake idle fallback
-const DEFAULT_ACTIVE_POLL_MS: u64 = 30_000; // 30 s right after activity/delivery
+const DEFAULT_IDLE_POLL_MS: u64 = 10_000; // 10 s awake idle poll (0 traffic while sleeping)
+const DEFAULT_ACTIVE_POLL_MS: u64 = 3_000; // 3 s right after activity/delivery/dial turn
 const ACTIVE_WINDOW_SECONDS: i64 = 180;
+const DIAL_HOVER_DEBOUNCE_MS: u64 = 350;
 const ENROLLMENT_POLL_MS: u64 = 2_000;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -44,6 +45,13 @@ struct VolatileState {
     force_busy_for_test: bool,
     /// When true, tests can simulate machine sleep to verify zero-traffic doorbell close.
     force_sleeping_for_test: bool,
+    /// Highest `activeProfile.seq` applied from Community -> Dial.
+    last_applied_community_active_seq: i64,
+    /// Short echo-suppression guard after applying a Community -> Dial focus.
+    last_community_hover_id: Option<String>,
+    last_community_hover_until: i64,
+    /// Debounced Dial -> Community active profile report: (id, brew_type, name, ready_at).
+    pending_dial_hover: Option<(String, String, Option<String>, Instant)>,
 }
 
 struct Runtime {
@@ -170,6 +178,56 @@ impl CommunityService {
 
     pub fn request_sync_now(&self) {
         self.wake_now();
+    }
+
+    /// Record a Dial carousel rotation (`profileHover` with `from == "dial"`)
+    /// for debounced upload to Community so an open Plan Brew stays in sync.
+    pub fn notify_dial_profile_hover(&self, app: &App, profile_id: &str) {
+        if Uuid::parse_str(profile_id).is_err() {
+            return;
+        }
+        let now = unix_now();
+        {
+            let rt = self.runtime.lock();
+            if !rt.persistent.is_connected() || rt.persistent.paused {
+                return;
+            }
+            if rt
+                .volatile
+                .last_community_hover_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(profile_id))
+                && now <= rt.volatile.last_community_hover_until
+            {
+                return;
+            }
+        }
+
+        let (brew_type, profile_name) =
+            if let Ok(Some(record)) = unified_profiles::get_profile(app, profile_id, false) {
+                (
+                    record.brew_type.as_str().to_string(),
+                    if record.name.is_empty() {
+                        None
+                    } else {
+                        Some(record.name)
+                    },
+                )
+            } else {
+                ("espresso".to_string(), None)
+            };
+
+        {
+            let mut rt = self.runtime.lock();
+            rt.volatile.pending_dial_hover = Some((
+                profile_id.to_string(),
+                brew_type,
+                profile_name,
+                Instant::now() + Duration::from_millis(DIAL_HOVER_DEBOUNCE_MS),
+            ));
+            rt.volatile.active_until = now + ACTIVE_WINDOW_SECONDS;
+        }
+        self.wake.notify_one();
     }
 
     pub fn has_explicit_api_base(&self) -> bool {
@@ -944,14 +1002,90 @@ impl CommunityService {
         // (prevents resold machines from uploading pre-existing recipes).
         self.ensure_profile_baseline(app);
 
-        // 1. Pull & apply pending Community -> Machine deliveries (when idle).
+        // 1. Pull & apply pending Community -> Machine deliveries (when idle)
+        //    and any Plan Brew -> Dial active profile selection.
         self.pull_and_apply_deliveries(app, &token).await;
 
-        // 2. Push any machine-originated profile creates/edits/deletes.
+        // 2. Push any debounced Dial -> Plan Brew active profile rotation.
+        self.push_pending_dial_hover(&token).await;
+
+        // 3. Push any machine-originated profile creates/edits/deletes.
         self.push_machine_profile_changes(app, &token).await;
 
-        // 3. Refresh cached Pour Over brewer/vessel weights (at most every 5 min).
+        // 4. Refresh cached Pour Over brewer/vessel weights (at most every 5 min).
         self.pull_equipment_context(app, &token).await;
+    }
+
+    async fn push_pending_dial_hover(&self, token: &str) {
+        let pending = {
+            let mut rt = self.runtime.lock();
+            let ready = rt
+                .volatile
+                .pending_dial_hover
+                .as_ref()
+                .is_some_and(|(_, _, _, ready_at)| Instant::now() >= *ready_at);
+            if ready {
+                rt.volatile.pending_dial_hover.take()
+            } else {
+                None
+            }
+        };
+        let Some((machine_profile_id, brew_type, profile_name, _)) = pending else {
+            return;
+        };
+
+        let url = format!(
+            "{}{}",
+            self.api_base,
+            crypto::PATH_PROFILE_SYNC_ACTIVE_PROFILE
+        );
+        let Ok(body) = serde_json::to_vec(&json!({
+            "machineProfileId": machine_profile_id,
+            "brewType": brew_type,
+            "profileName": profile_name,
+        })) else {
+            return;
+        };
+        let _ = self
+            .http
+            .post(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await;
+    }
+
+    fn apply_community_active_profile(&self, app: &App, active_profile: &Value) {
+        if active_profile.get("source").and_then(Value::as_str) != Some("community") {
+            return;
+        }
+        let Some(seq) = active_profile.get("seq").and_then(Value::as_i64) else {
+            return;
+        };
+        let Some(profile_id) = active_profile
+            .get("machineProfileId")
+            .and_then(Value::as_str)
+            .filter(|id| Uuid::parse_str(id).is_ok())
+        else {
+            return;
+        };
+        {
+            let mut rt = self.runtime.lock();
+            if seq <= rt.volatile.last_applied_community_active_seq {
+                return;
+            }
+            if !self.machine_is_idle(app) {
+                return;
+            }
+            rt.volatile.last_applied_community_active_seq = seq;
+            rt.volatile.last_community_hover_id = Some(profile_id.to_string());
+            rt.volatile.last_community_hover_until = unix_now() + 2;
+            rt.volatile.active_until = unix_now() + ACTIVE_WINDOW_SECONDS;
+        }
+        let hover = crate::profiles::Hover::new(profile_id, "scroll", "app");
+        app.profiles.set_hover(hover.clone());
+        app.sio.emit("profileHover", &hover.to_value());
     }
 
     async fn pull_equipment_context(&self, app: &App, token: &str) {
@@ -1045,6 +1179,10 @@ impl CommunityService {
                 drop(rt);
                 self.emit_status(app);
                 return;
+            }
+
+            if let Some(active_profile) = body.get("activeProfile").filter(|v| v.is_object()) {
+                self.apply_community_active_profile(app, active_profile);
             }
 
             let Some(delivery) = body.get("delivery").filter(|v| !v.is_null()) else {
@@ -1350,14 +1488,18 @@ impl CommunityService {
             // Sleep indefinitely until woken by enrollment/unpause/wake/sync_now.
             return Duration::from_secs(3600);
         }
-        if let Some(override_ms) = self.poll_override_ms {
-            return Duration::from_millis(override_ms);
-        }
-        if rt.volatile.active_until > unix_now() {
+        let base = if let Some(override_ms) = self.poll_override_ms {
+            Duration::from_millis(override_ms)
+        } else if rt.volatile.active_until > unix_now() {
             Duration::from_millis(DEFAULT_ACTIVE_POLL_MS)
         } else {
             Duration::from_millis(DEFAULT_IDLE_POLL_MS)
+        };
+        if let Some((_, _, _, ready_at)) = rt.volatile.pending_dial_hover.as_ref() {
+            let until_ready = ready_at.saturating_duration_since(Instant::now());
+            return base.min(until_ready.max(Duration::from_millis(10)));
         }
+        base
     }
 }
 

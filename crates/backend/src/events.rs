@@ -79,6 +79,12 @@ pub fn on_profile_hover(app: &Arc<App>, sid: &str, data: Option<Value>) {
         pyfmt::dumps(&data, &pyfmt::DumpOpts::indented(1))
     );
     app.profiles.handle_hover(&data, sid);
+    if data.get("from").and_then(Value::as_str) == Some("dial")
+        && let Some(profile_id) = data.get("id").and_then(Value::as_str)
+        && !profile_id.is_empty()
+    {
+        app.community.notify_dial_profile_hover(app, profile_id);
+    }
 }
 
 /// `calibrate`: write the scale calibration command with the current weight.
