@@ -78,6 +78,7 @@ pub mod keys {
 
     // profiles
     pub const PROFILE_LAST: &str = "LastProfile";
+    pub const DEFAULT_PROFILES_SEEDED: &str = "default_profiles_seeded";
 
     // manufacturing
     pub const FORCE_MANUFACTURING_ENABLED: &str = "enabled";
@@ -184,7 +185,10 @@ pub fn defaults() -> Value {
             WIFI_AP_PASSWORD: ap_password,
             WIFI_KNOWN_WIFIS: {},
         },
-        PROFILES: {PROFILE_LAST: null},
+        PROFILES: {
+            PROFILE_LAST: null,
+            DEFAULT_PROFILES_SEEDED: false,
+        },
         MANUFACTURING: {
             FORCE_MANUFACTURING_ENABLED: false,
             LAST_BOOT_MODE: null,

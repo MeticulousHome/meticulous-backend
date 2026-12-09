@@ -71,7 +71,7 @@ RUN mkdir -p opt/meticulous-venv/bin opt/meticulous-backend/api/web_ui \
 COPY packaging/met-config.py /pkg/opt/meticulous-backend/met-config.py
 
 # Read-only data the backend reads at run time.
-COPY UI_timezones.json simple_profile.json /pkg/opt/meticulous-backend/
+COPY UI_timezones.json simple_profile.json recommended_profiles.json /pkg/opt/meticulous-backend/
 COPY sounds/ /pkg/opt/meticulous-backend/sounds/
 COPY images/default/*.png images/default/accent_colors.json /pkg/opt/meticulous-backend/images/default/
 

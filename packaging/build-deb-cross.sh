@@ -24,7 +24,7 @@ mkdir -p "$pkg/opt/meticulous-venv/bin" "$pkg/opt/meticulous-backend/api/web_ui"
     "$pkg/opt/meticulous-backend/images/default" "$pkg/opt/meticulous-backend/sounds"
 ln -s /usr/bin/python3 "$pkg/opt/meticulous-venv/bin/python3"
 cp packaging/met-config.py "$pkg/opt/meticulous-backend/met-config.py"
-cp UI_timezones.json simple_profile.json "$pkg/opt/meticulous-backend/"
+cp UI_timezones.json simple_profile.json recommended_profiles.json "$pkg/opt/meticulous-backend/"
 cp -r sounds/. "$pkg/opt/meticulous-backend/sounds/"
 cp images/default/*.png images/default/accent_colors.json "$pkg/opt/meticulous-backend/images/default/"
 

@@ -47,6 +47,8 @@ pub struct Paths {
     pub firmware: PathBuf,
     /// Also built in (`bundled`): used when there is no file here.
     pub simple_profile: PathBuf,
+    /// Also built in (`bundled`): used when there is no file here.
+    pub recommended_profiles: PathBuf,
     /// Where the package's read-only data lives (`/opt/meticulous-backend`).
     pub package_root: PathBuf,
     /// The host OS files the system services read and write.
@@ -249,6 +251,9 @@ impl Env {
             simple_profile: var("SIMPLE_PROFILE")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| package_root.join("simple_profile.json")),
+            recommended_profiles: var("RECOMMENDED_PROFILES")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| package_root.join("recommended_profiles.json")),
             package_root,
         };
         let hooks = TestHooks {
@@ -318,6 +323,7 @@ impl Env {
                 timezone_json: root.join("usr/share/zoneinfo/UI_timezones.json"),
                 firmware: root.join("opt/meticulous-firmware"),
                 simple_profile: repo.join("simple_profile.json"),
+                recommended_profiles: repo.join("recommended_profiles.json"),
                 package_root: repo,
                 system: SystemPaths::under(root),
             },

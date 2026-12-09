@@ -241,8 +241,10 @@ impl ProfileManager {
         }
         self.refresh_image_list();
         app.simple_profile.load();
+        app.recommended_profiles.load();
         self.refresh_profile_list(app);
         self.ensure_manual_mode_profile(app);
+        self.ensure_default_profiles(app);
         self.delete_unused_images();
         if let Some(Value::Object(last)) = self.last_profile()
             && let Some(profile) = last.get("profile")
@@ -919,6 +921,67 @@ impl ProfileManager {
                 false
             }
         }
+    }
+
+    /// `ensure_default_profiles`: on a fresh machine with no user espresso
+    /// profiles yet, seed the bundled recommended profiles once so they appear
+    /// alongside Free Pour out of the box. Existing machines that already have
+    /// user profiles are marked seeded without touching their carousel, and
+    /// profiles the user deletes stay deleted across reboots. Returns the
+    /// number of profiles written.
+    pub fn ensure_default_profiles(&self, app: &App) -> usize {
+        if self
+            .config
+            .get(keys::PROFILES, keys::DEFAULT_PROFILES_SEEDED)
+            == Value::Bool(true)
+        {
+            return 0;
+        }
+        let has_user_profiles = self
+            .state
+            .lock()
+            .known
+            .values()
+            .any(|p| p.get("manual") != Some(&Value::Bool(true)));
+        if has_user_profiles {
+            self.config
+                .set_and_save(keys::PROFILES, keys::DEFAULT_PROFILES_SEEDED, json!(true));
+            return 0;
+        }
+        let recommended = app.recommended_profiles.get();
+        if recommended.is_empty() {
+            return 0;
+        }
+        let mut seeded = 0usize;
+        let mut first_id: Option<String> = None;
+        for profile in recommended {
+            let id = profile
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            match self.save_profile(app, profile, true, None, false) {
+                Ok(_) => {
+                    if first_id.is_none() {
+                        first_id = id;
+                    }
+                    seeded += 1;
+                }
+                Err(error) => {
+                    tracing::error!("Failed to seed default profile: {error}");
+                }
+            }
+        }
+        if seeded > 0 {
+            self.config
+                .set_and_save(keys::PROFILES, keys::DEFAULT_PROFILES_SEEDED, json!(true));
+            if self.last_profile().is_none()
+                && let Some(id) = first_id
+            {
+                self.set_hover(Hover::new(&id, "focus", "backend"));
+            }
+            tracing::info!("Seeded {seeded} default recommended profiles");
+        }
+        seeded
     }
 
     pub fn known_count(&self) -> usize {

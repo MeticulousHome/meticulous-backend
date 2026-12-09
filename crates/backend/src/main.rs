@@ -44,6 +44,7 @@ mod pour_over;
 mod profiles;
 mod py;
 mod qr;
+mod recommended_profiles;
 mod redaction;
 mod sentry_reporting;
 mod server;

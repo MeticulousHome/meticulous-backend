@@ -8,7 +8,7 @@ mod common;
 use common::{repo_file, repo_json};
 use profile::pour_over::pour_over_validator;
 use profile::profiles::{ESPRESSO_PROFILE_SCHEMA, espresso_validator};
-use profile::validate_profile;
+use profile::{ProgramSettings, ReferenceIds, prepare_for_esp32, validate_profile};
 use serde_json::{Value, json};
 
 /// `test_bundled_profile_passes_the_backend_validation[simple_profile.json]`.
@@ -16,6 +16,71 @@ use serde_json::{Value, json};
 fn simple_profile_passes_the_backend_validation() {
     let profile = repo_json("simple_profile.json");
     assert_eq!(validate_profile(&profile), Ok(()));
+}
+
+/// Regressions prevented: a bundled recommended default profile could fail
+/// schema validation, variable expansion, or ESP32 compilation when seeded on
+/// a fresh machine or selected from the Dial's '+' menu, or reference a
+/// missing default image / mismatched accent color.
+/// Expected values: `recommended_profiles.json` and `images/default/accent_colors.json`.
+/// Catches: invalid schema fields, unresolved `$variables`, missing default
+/// artwork hashes, duplicate IDs, or out-of-sync accent colors.
+#[test]
+fn recommended_profiles_validate_compile_and_match_default_artworks() {
+    let recommended = repo_json("recommended_profiles.json");
+    let profiles = recommended
+        .as_array()
+        .expect("recommended_profiles.json must be a JSON array");
+    let accent_colors = repo_json("images/default/accent_colors.json");
+    let accent_map = accent_colors
+        .as_object()
+        .expect("accent_colors.json must be a JSON object");
+
+    let names: Vec<&str> = profiles
+        .iter()
+        .filter_map(|p| p.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "Ristretto",
+            "Dark Roast",
+            "Medium Roast",
+            "Light Roast Espresso",
+            "Light Roast Filter",
+        ]
+    );
+
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut reference_ids = ReferenceIds::default();
+    let settings = ProgramSettings::default();
+    for entry in profiles {
+        let id = entry["id"].as_str().expect("profile id");
+        assert!(seen_ids.insert(id.to_string()), "duplicate id {id}");
+        assert_eq!(
+            validate_profile(entry),
+            Ok(()),
+            "profile {id} failed validation"
+        );
+        prepare_for_esp32(entry, &settings, &mut reference_ids)
+            .unwrap_or_else(|err| panic!("profile {id} failed ESP32 compilation: {err}"));
+
+        let image = entry["display"]["image"].as_str().expect("display.image");
+        let filename = image
+            .strip_prefix("/api/v1/profile/image/")
+            .unwrap_or_else(|| panic!("profile {id} image must use local image route: {image}"));
+        let expected_color = accent_map
+            .get(filename)
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| {
+                panic!("profile {id} image {filename} missing from accent_colors.json")
+            });
+        assert_eq!(
+            entry["display"]["accentColor"].as_str(),
+            Some(expected_color),
+            "profile {id} accentColor must match accent_colors.json"
+        );
+    }
 }
 
 /// `test_bundled_profile_passes_the_backend_validation[example_profile.json]`.

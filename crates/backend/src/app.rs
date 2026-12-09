@@ -29,6 +29,7 @@ use crate::ota::UpdateManager;
 use crate::pour_over::PourOverProfileManager;
 use crate::profiles::ProfileManager;
 use crate::py::{CommandRunner, PyError, SystemRunner};
+use crate::recommended_profiles::RecommendedProfiles;
 use crate::redaction::Redaction;
 use crate::sentry_reporting::Reporting;
 use crate::shot_data_sharing::{SharingTarget, ShotDataSharing};
@@ -59,6 +60,7 @@ pub struct App {
     pub debug_shots: ShotDebugManager,
     pub profiles: ProfileManager,
     pub simple_profile: SimpleProfile,
+    pub recommended_profiles: RecommendedProfiles,
     pub pour_over: PourOverProfileManager,
     pub history: crate::shot_database::History,
     pub shot_sharing: ShotDataSharing,
@@ -158,6 +160,7 @@ impl App {
             sio.clone(),
         );
         let simple_profile = SimpleProfile::new(env.paths.simple_profile.clone());
+        let recommended_profiles = RecommendedProfiles::new(env.paths.recommended_profiles.clone());
         let env_paths_pour_over = env.paths.pour_over_profiles.clone();
         let system = &env.paths.system;
         let os_update = Arc::new(OsUpdateStatus::new(sio.clone()));
@@ -243,6 +246,7 @@ impl App {
             debug_shots,
             profiles,
             simple_profile,
+            recommended_profiles,
             pour_over: PourOverProfileManager::new(env_paths_pour_over),
             history,
             shot_sharing,

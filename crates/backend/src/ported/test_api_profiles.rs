@@ -1687,14 +1687,166 @@ async fn image_route_serves_a_stored_image_and_404s_a_missing_one() {
     );
 }
 
-/// tests/test_api_profiles.py::TestEspressoProfileRoutes::test_defaults_returns_the_bundled_simple_profile
+/// `GET /api/v1/profile/defaults` returns the 5 bundled recommended profiles
+/// followed by the bundled Simple profile on an unlocked machine (factory
+/// limited-access mode stays covered by `limited_list_defaults_and_get`).
+/// Regressions prevented: the Dial's '+' Defaults menu would omit the
+/// recommended profiles or drop Simple.
+/// Expected values: `recommended_profiles.json` + `simple_profile.json`.
+/// Catches: missing recommended profiles in `/profile/defaults` or broken
+/// ordering.
 #[tokio::test]
-async fn defaults_returns_the_bundled_simple_profile() {
+async fn defaults_returns_the_bundled_recommended_and_simple_profiles() {
     let fx = Fx::new();
+    let mut expected = repo_json("recommended_profiles.json")
+        .as_array()
+        .expect("recommended array")
+        .clone();
+    expected.push(simple_profile());
     assert_eq!(
         fx.get_json("/profile/defaults").await,
-        json!({"default": [simple_profile()], "community": []})
+        json!({"default": expected, "community": []})
     );
+}
+
+/// Regressions prevented: a brand-new machine would boot with an empty
+/// espresso carousel instead of the 5 recommended profiles alongside Free Pour;
+/// deleting a seeded profile would resurrect it on reboot; or an existing
+/// customer's carousel would be unexpectedly modified on OTA update.
+/// Expected values: `recommended_profiles.json` names and IDs, and
+/// `keys::DEFAULT_PROFILES_SEEDED`.
+/// Catches: missing first-boot seeding, re-seeding after user delete,
+/// cluttering existing machines, or leaking seeded profiles in factory mode.
+#[tokio::test]
+async fn fresh_machine_seeds_recommended_profiles_once_without_cluttering_existing_ones() {
+    let (_dir, app) = app_custom(BackendMode::Emulator, |_| {});
+    app.config
+        .set(keys::USER, keys::UPDATE_CHANNEL, json!("stable"));
+    app.profiles.init(&app);
+
+    let list = crate::testing::json(&call(&app, Method::GET, "/api/v1/profile/list", "").await);
+    let names: Vec<&str> = list
+        .as_array()
+        .expect("profile list")
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "Ristretto",
+            "Dark Roast",
+            "Medium Roast",
+            "Light Roast Espresso",
+            "Light Roast Filter",
+        ]
+    );
+    assert_eq!(
+        app.config
+            .get(keys::PROFILES, keys::DEFAULT_PROFILES_SEEDED),
+        json!(true)
+    );
+    assert_eq!(
+        app.profiles.hover().id,
+        json!("b82b16e1-7c6d-4b2a-9a43-1a5f42a01001")
+    );
+
+    // Deleting a seeded profile sticks across reboots (a second init).
+    let deleted = call(
+        &app,
+        Method::DELETE,
+        "/api/v1/profile/delete/b82b16e1-7c6d-4b2a-9a43-1a5f42a01001",
+        "",
+    )
+    .await;
+    assert_eq!(deleted.status_code(), 200);
+    app.profiles.init(&app);
+    let after_reboot =
+        crate::testing::json(&call(&app, Method::GET, "/api/v1/profile/list", "").await);
+    let after_names: Vec<&str> = after_reboot
+        .as_array()
+        .expect("profile list")
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert_eq!(
+        after_names,
+        vec![
+            "Dark Roast",
+            "Medium Roast",
+            "Light Roast Espresso",
+            "Light Roast Filter",
+        ]
+    );
+
+    // An existing machine with at least one user profile is NOT auto-seeded on
+    // update, keeps its own carousel untouched, and gets all 5 in /defaults.
+    let (_existing_dir, existing_app) = app_custom(BackendMode::Emulator, |_| {});
+    existing_app
+        .config
+        .set(keys::USER, keys::UPDATE_CHANNEL, json!("stable"));
+    std::fs::create_dir_all(&existing_app.env.paths.profiles).expect("profiles dir");
+    let mut custom = simple_profile();
+    custom["id"] = json!("0d6f3a52-7c1e-4b8e-9a51-3f2b6c9d1e47");
+    custom["name"] = json!("My Custom Espresso");
+    std::fs::write(
+        existing_app
+            .env
+            .paths
+            .profiles
+            .join("0d6f3a52-7c1e-4b8e-9a51-3f2b6c9d1e47.json"),
+        custom.to_string(),
+    )
+    .expect("write custom profile");
+    existing_app.profiles.init(&existing_app);
+
+    let existing_list =
+        crate::testing::json(&call(&existing_app, Method::GET, "/api/v1/profile/list", "").await);
+    let existing_names: Vec<&str> = existing_list
+        .as_array()
+        .expect("existing list")
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert_eq!(existing_names, vec!["My Custom Espresso"]);
+    assert_eq!(
+        existing_app
+            .config
+            .get(keys::PROFILES, keys::DEFAULT_PROFILES_SEEDED),
+        json!(true)
+    );
+    let existing_defaults = crate::testing::json(
+        &call(&existing_app, Method::GET, "/api/v1/profile/defaults", "").await,
+    );
+    assert_eq!(
+        existing_defaults["default"].as_array().map(Vec::len),
+        Some(6)
+    );
+
+    // A factory-locked machine hides the seeded profiles until unlocked, then
+    // exposes all 5 immediately without needing a reboot.
+    let (_factory_dir, factory_app) = app_custom(BackendMode::Emulator, |_| {});
+    factory_app
+        .config
+        .set(keys::USER, keys::UPDATE_CHANNEL, json!("factory"));
+    factory_app.profiles.init(&factory_app);
+    let locked_list =
+        crate::testing::json(&call(&factory_app, Method::GET, "/api/v1/profile/list", "").await);
+    assert_eq!(locked_list.as_array().map(Vec::len), Some(1));
+    assert_eq!(locked_list[0]["name"], json!("Simple"));
+
+    let unlock = call(
+        &factory_app,
+        Method::POST,
+        "/api/v1/machine/unlock",
+        r#"{"code":"met"}"#,
+    )
+    .await;
+    assert_eq!(unlock.status_code(), 200);
+    let unlocked_list =
+        crate::testing::json(&call(&factory_app, Method::GET, "/api/v1/profile/list", "").await);
+    assert_eq!(unlocked_list.as_array().map(Vec::len), Some(5));
+    assert_eq!(unlocked_list[0]["name"], json!("Ristretto"));
 }
 
 // --- from_manual -----------------------------------------------------------
