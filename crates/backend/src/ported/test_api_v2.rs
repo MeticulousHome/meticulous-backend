@@ -490,3 +490,60 @@ async fn pour_over_session_handles_zero_click_rig_dose_scaling_pouring_and_bever
     assert_eq!(aborted.status_code(), 200);
     assert_eq!(json(&aborted)["active"], false);
 }
+
+#[tokio::test]
+async fn apply_community_active_profile_emits_hover_without_deadlock_and_respects_busy() {
+    let (_dir, app) = app();
+    let profile_id = Uuid::new_v4().to_string();
+
+    // Busy machine defers without deadlocking or advancing seq.
+    app.community.set_busy_override(true);
+    app.community.apply_community_active_profile(
+        &app,
+        &json!({
+            "source": "community",
+            "seq": 1,
+            "machineProfileId": profile_id,
+        }),
+    );
+    assert!(
+        app.sio
+            .take_recorded()
+            .iter()
+            .all(|(ev, _)| ev != "profileHover")
+    );
+
+    // Idle machine applies the same seq cleanly and emits `profileHover`.
+    app.community.set_busy_override(false);
+    app.community.apply_community_active_profile(
+        &app,
+        &json!({
+            "source": "community",
+            "seq": 1,
+            "machineProfileId": profile_id,
+        }),
+    );
+    let recorded = app.sio.take_recorded();
+    assert!(recorded.iter().any(|(ev, val)| {
+        ev == "profileHover"
+            && val.get("id").and_then(serde_json::Value::as_str) == Some(profile_id.as_str())
+            && val.get("from").and_then(serde_json::Value::as_str) == Some("app")
+    }));
+    assert_eq!(app.profiles.hover().id, profile_id);
+
+    // Duplicate seq is ignored without emitting a second hover.
+    app.community.apply_community_active_profile(
+        &app,
+        &json!({
+            "source": "community",
+            "seq": 1,
+            "machineProfileId": profile_id,
+        }),
+    );
+    assert!(
+        app.sio
+            .take_recorded()
+            .iter()
+            .all(|(ev, _)| ev != "profileHover")
+    );
+}
