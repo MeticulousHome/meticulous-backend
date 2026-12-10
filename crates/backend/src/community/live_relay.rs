@@ -25,7 +25,7 @@ use crate::app::App;
 use crate::pour_over_session::PourOverLiveState;
 
 pub const TAP_CAPACITY: usize = 32;
-const FLUSH_INTERVAL: Duration = Duration::from_millis(500);
+const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 const KEYFRAME_INTERVAL: Duration = Duration::from_secs(3);
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RING_SAMPLES: usize = 256;
@@ -39,21 +39,6 @@ pub enum LiveTapEvent {
     PourOver(Box<PourOverLiveState>),
 }
 
-const NON_BREWING_ESPRESSO_NAMES: &[&str] = &[
-    "idle",
-    "offline",
-    "home",
-    "homing",
-    "purge",
-    "purging",
-    "click to purge",
-    "heating",
-    "preheating",
-    "retract",
-    "retracting",
-    "end_stage",
-];
-
 const ACTIVE_POUR_OVER_STAGES: &[&str] = &[
     "ready",
     "pouring",
@@ -65,27 +50,15 @@ const ACTIVE_POUR_OVER_STAGES: &[&str] = &[
     "replace_server",
 ];
 
+/// Only actual extraction (`extracting == true`) opens or sustains an espresso
+/// live relay. Pre-extraction phases (`starting...`, `closing valve`, initial
+/// `retracting`, `heating`, `purge`, `home`, `idle`) all have `extracting == false`
+/// and must never emit a premature `"Brew complete 0:00"` packet.
 pub fn is_active_espresso_status(status: &Value) -> bool {
-    if status
+    status
         .get("extracting")
         .and_then(Value::as_bool)
         .unwrap_or(false)
-    {
-        return true;
-    }
-    if status.get("state").and_then(Value::as_str) != Some("brewing") {
-        return false;
-    }
-    let stage = status
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if stage.is_empty() {
-        return true;
-    }
-    !NON_BREWING_ESPRESSO_NAMES.contains(&stage.as_str())
 }
 
 pub fn is_active_pour_over_stage(snap: &PourOverLiveState) -> bool {
@@ -340,6 +313,7 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                             }
                         } else if let Some(mut finished) = espresso.take()
                             && !finished.breaker_tripped
+                            && !finished.ring.is_empty()
                             && let Some((api_base, token, machine_name, serial)) =
                                 app.community.live_relay_credentials(&app).await
                         {
@@ -495,7 +469,8 @@ fn build_espresso_payload(
         },
         "samples": relay.pending_batch,
     });
-    if include_keyframe && !relay.ring.is_empty()
+    if include_keyframe
+        && !relay.ring.is_empty()
         && let Some(obj) = esp.as_object_mut()
     {
         obj.insert(
@@ -527,7 +502,8 @@ fn build_pour_over_payload(
         "state": relay.last_state,
         "samples": relay.pending_batch,
     });
-    if include_keyframe && !relay.ring.is_empty()
+    if include_keyframe
+        && !relay.ring.is_empty()
         && let Some(obj) = po.as_object_mut()
     {
         obj.insert(
@@ -553,13 +529,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn espresso_allowlist_ignores_preheat_purge_and_idle() {
-        assert!(!is_active_espresso_status(&json!({"state": "idle", "extracting": false, "name": "idle"})));
-        assert!(!is_active_espresso_status(&json!({"state": "purge", "extracting": false, "name": "purge"})));
-        assert!(!is_active_espresso_status(&json!({"state": "brewing", "extracting": false, "name": "Preheating"})));
-        assert!(!is_active_espresso_status(&json!({"state": "brewing", "extracting": false, "name": "Retracting"})));
-        assert!(is_active_espresso_status(&json!({"state": "brewing", "extracting": true, "name": "Infusion"})));
-        assert!(is_active_espresso_status(&json!({"state": "brewing", "extracting": false, "name": "Preinfusion"})));
+    fn espresso_allowlist_ignores_pre_extraction_and_initial_retraction() {
+        assert!(!is_active_espresso_status(
+            &json!({"state": "idle", "extracting": false, "name": "idle"})
+        ));
+        assert!(!is_active_espresso_status(
+            &json!({"state": "purge", "extracting": false, "name": "purge"})
+        ));
+        assert!(!is_active_espresso_status(
+            &json!({"state": "brewing", "extracting": false, "name": "starting..."})
+        ));
+        assert!(!is_active_espresso_status(
+            &json!({"state": "brewing", "extracting": false, "name": "closing valve"})
+        ));
+        assert!(!is_active_espresso_status(
+            &json!({"state": "brewing", "extracting": false, "name": "Preheating"})
+        ));
+        assert!(!is_active_espresso_status(
+            &json!({"state": "brewing", "extracting": false, "name": "Retracting"})
+        ));
+        assert!(is_active_espresso_status(
+            &json!({"state": "brewing", "extracting": true, "name": "Fill"})
+        ));
+        assert!(is_active_espresso_status(
+            &json!({"state": "brewing", "extracting": true, "name": "Infusion"})
+        ));
     }
 
     #[test]
