@@ -229,8 +229,12 @@ impl EspLink {
     }
 
     pub fn reset_input_buffer(&mut self) {
-        if let LinkPort::Serial(port) = &mut self.port {
-            let _ = port.clear(serialport::ClearBuffer::Input);
+        match &mut self.port {
+            LinkPort::Serial(port) => {
+                let _ = port.clear(serialport::ClearBuffer::Input);
+            }
+            #[cfg(target_os = "macos")]
+            LinkPort::Pty(_) => {}
         }
     }
 
@@ -250,8 +254,8 @@ impl EspLink {
                     pins.set("io0", false);
                 }
             }
-            (LinkKind::Usb, _) => {
-                if let LinkPort::Serial(port) = &mut self.port {
+            (LinkKind::Usb, _) => match &mut self.port {
+                LinkPort::Serial(port) => {
                     // esptool's ClassicReset for the bootloader, HardReset otherwise.
                     if bootloader {
                         let _ = port.write_data_terminal_ready(false);
@@ -267,7 +271,9 @@ impl EspLink {
                         let _ = port.write_request_to_send(false);
                     }
                 }
-            }
+                #[cfg(target_os = "macos")]
+                LinkPort::Pty(_) => {}
+            },
             (LinkKind::Emulator(_), _) => {
                 if let Some(control) = &self.emulator {
                     control.reset();
@@ -278,8 +284,12 @@ impl EspLink {
     }
 
     pub fn set_baud_rate(&mut self, baud: u32) {
-        if let LinkPort::Serial(port) = &mut self.port {
-            let _ = port.set_baud_rate(baud);
+        match &mut self.port {
+            LinkPort::Serial(port) => {
+                let _ = port.set_baud_rate(baud);
+            }
+            #[cfg(target_os = "macos")]
+            LinkPort::Pty(_) => {}
         }
     }
 
