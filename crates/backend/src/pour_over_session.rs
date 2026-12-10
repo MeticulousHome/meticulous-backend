@@ -44,6 +44,18 @@ const AUTO_FINISH_YIELD_STABLE_MS: f64 = 2000.0;
 const AUTO_FINISH_YIELD_STABLE_RANGE_G: f64 = 0.8;
 const AUTO_FINISH_MIN_WATER_G: f64 = 20.0;
 const AUTO_FINISH_MIN_ELAPSED_MS: f64 = 15_000.0;
+
+// ---- Unified Setup: Brewer + Server latch & Add Coffee auto-arm ------------
+const PREP_RIG_MIN_WEIGHT_G: f64 = 20.0;
+const PREP_RIG_STABLE_MS: f64 = 600.0;
+const PREP_RIG_STABLE_RANGE_G: f64 = 0.6;
+const PREP_HARDWARE_MAX_DOSE_G: f64 = 60.0;
+const PREP_KNOWN_BREWER_TOLERANCE_G: f64 = 12.0;
+const PREP_COFFEE_AUTO_ARM_STABLE_MS: f64 = 2000.0;
+const PREP_COFFEE_AUTO_ARM_STABLE_RANGE_G: f64 = 0.35;
+const PREP_COFFEE_MIN_RATIO: f64 = 0.75;
+const PREP_COFFEE_MAX_RATIO: f64 = 1.40;
+const PREP_SUSPICIOUS_MIN_G: f64 = 32.0;
 const GUIDED_STOP_TOLERANCE_G: f64 = 3.0;
 const MAX_PLAUSIBLE_WATER_RISE_GPS: f64 = 15.0;
 const MAX_FILTER_INTERVAL_MS: f64 = 250.0;
@@ -519,6 +531,16 @@ impl StabilityWindow {
         self.max_g = 0.0;
     }
 
+    fn progress(&self, now_ms: f64, hold_ms: f64) -> f64 {
+        if hold_ms <= 0.0 {
+            return 0.0;
+        }
+        match self.since_ms {
+            Some(since) => ((now_ms - since) / hold_ms).clamp(0.0, 1.0),
+            None => 0.0,
+        }
+    }
+
     fn update(&mut self, now_ms: f64, weight_g: f64, range_g: f64, hold_ms: f64) -> bool {
         match self.since_ms {
             None => {
@@ -664,6 +686,10 @@ pub struct PourOverLiveState {
     pub retained_g: Option<f64>,
     pub water_poured_g: f64,
     pub saved_file: Option<String>,
+    pub prep_rig_settled: bool,
+    pub prep_coffee_g: Option<f64>,
+    pub prep_suspicious_hardware: bool,
+    pub prep_auto_arm_progress: f64,
 }
 
 impl PourOverLiveState {
@@ -699,6 +725,10 @@ impl PourOverLiveState {
             retained_g: None,
             water_poured_g: 0.0,
             saved_file: None,
+            prep_rig_settled: false,
+            prep_coffee_g: None,
+            prep_suspicious_hardware: false,
+            prep_auto_arm_progress: 0.0,
         }
     }
 
@@ -764,6 +794,10 @@ impl PourOverLiveState {
                 field("retainedG", Ts::nullable(Ts::Number)),
                 field("waterPouredG", Ts::Number),
                 field("savedFile", Ts::nullable(Ts::String)),
+                field("prepRigSettled", Ts::Boolean),
+                field("prepCoffeeG", Ts::nullable(Ts::Number)),
+                field("prepSuspiciousHardware", Ts::Boolean),
+                field("prepAutoArmProgress", Ts::Number),
             ]),
         )
     }
@@ -776,6 +810,7 @@ struct LiveSession {
     profile_name: String,
     stage: String,
     base_dose_g: f64,
+    prep_target_dose_g: f64,
     dose_g: f64,
     temperature_c: f64,
     base_targets: Vec<PourTarget>,
@@ -794,6 +829,11 @@ struct LiveSession {
     elapsed_ms: f64,
     raw_weight_g: f64,
     prep_baseline_raw_g: Option<f64>,
+    prep_coffee_g: Option<f64>,
+    prep_suspicious_hardware: bool,
+    prep_auto_arm_progress: f64,
+    prep_auto_arm_suppressed: bool,
+    prep_suppressed_raw_g: Option<f64>,
     water_baseline_raw_g: Option<f64>,
     last_valid_load_raw_g: Option<f64>,
     lift_candidate_ms: Option<f64>,
@@ -806,6 +846,8 @@ struct LiveSession {
     last_sample_ms: f64,
     detector: PourDetector,
     stability: StabilityWindow,
+    prep_hardware_stability: StabilityWindow,
+    prep_coffee_stability: StabilityWindow,
     yield_stability: StabilityWindow,
     active_pour: Option<ActivePour>,
     pours: Vec<CompletedPour>,
@@ -840,6 +882,54 @@ impl LiveSession {
         self.dose_g = dose;
         self.pour_targets = targets;
         self.target_duration_ms = self.base_target_duration_ms.map(|base| base + delay_ms);
+    }
+
+    fn reset_prep_state(&mut self, clear_baseline: bool) {
+        if clear_baseline {
+            self.prep_baseline_raw_g = None;
+            self.prep_coffee_g = None;
+        } else if self.prep_baseline_raw_g.is_some() {
+            self.prep_coffee_g = Some(0.0);
+        }
+        self.prep_suspicious_hardware = false;
+        self.prep_auto_arm_progress = 0.0;
+        self.prep_hardware_stability.reset();
+        self.prep_coffee_stability.reset();
+    }
+
+    fn arm_ready(&mut self, equipment: &PourOverEquipmentContext) {
+        if (self.stage == "waiting_for_rig" || self.stage == "weigh_coffee")
+            && let Some(prep_base) = self.prep_baseline_raw_g
+        {
+            let weighed_coffee_g = round_tenth((self.raw_weight_g - prep_base).max(0.0));
+            if (1.0..=PREP_HARDWARE_MAX_DOSE_G).contains(&weighed_coffee_g) {
+                self.apply_scaled_dose(weighed_coffee_g);
+            }
+        }
+        if self.brewer_weight_g > 0.0 && self.raw_weight_g > self.brewer_weight_g {
+            let est_server_g = round_tenth(
+                (self.raw_weight_g - self.brewer_weight_g - self.dose_g).max(0.0),
+            );
+            if est_server_g > 10.0 {
+                self.server_weight_g = Some(est_server_g);
+                if let Some(vessel) = equipment.match_vessel(est_server_g) {
+                    self.vessel_id = Some(vessel.id.clone());
+                    self.vessel_name = Some(vessel.name.clone());
+                }
+            }
+        }
+        self.water_baseline_raw_g = Some(self.raw_weight_g);
+        self.last_valid_load_raw_g = Some(self.raw_weight_g);
+        self.weight_g = 0.0;
+        self.stage = "ready".into();
+        self.prep_suspicious_hardware = false;
+        self.prep_auto_arm_progress = 0.0;
+        self.prep_auto_arm_suppressed = false;
+        self.prep_suppressed_raw_g = None;
+        self.detector.reset();
+        self.stability.reset();
+        self.prep_hardware_stability.reset();
+        self.prep_coffee_stability.reset();
     }
 
     fn advance_completed_targets(&mut self) {
@@ -884,6 +974,10 @@ impl LiveSession {
             retained_g: self.retained_g,
             water_poured_g: round_tenth(self.peak_water_g),
             saved_file: self.saved_file.clone(),
+            prep_rig_settled: self.prep_baseline_raw_g.is_some(),
+            prep_coffee_g: self.prep_coffee_g,
+            prep_suspicious_hardware: self.prep_suspicious_hardware,
+            prep_auto_arm_progress: round_tenth(self.prep_auto_arm_progress * 10.0) / 10.0,
         }
     }
 
@@ -1108,6 +1202,7 @@ impl PourOverSessionManager {
                 profile_name,
                 stage,
                 base_dose_g,
+                prep_target_dose_g: dose_g,
                 dose_g,
                 temperature_c,
                 base_targets: base_targets.clone(),
@@ -1126,6 +1221,11 @@ impl PourOverSessionManager {
                 elapsed_ms: 0.0,
                 raw_weight_g: 0.0,
                 prep_baseline_raw_g: None,
+                prep_coffee_g: None,
+                prep_suspicious_hardware: false,
+                prep_auto_arm_progress: 0.0,
+                prep_auto_arm_suppressed: false,
+                prep_suppressed_raw_g: None,
                 water_baseline_raw_g: None,
                 last_valid_load_raw_g: None,
                 lift_candidate_ms: None,
@@ -1138,6 +1238,8 @@ impl PourOverSessionManager {
                 last_sample_ms: 0.0,
                 detector: PourDetector::default(),
                 stability: StabilityWindow::default(),
+                prep_hardware_stability: StabilityWindow::default(),
+                prep_coffee_stability: StabilityWindow::default(),
                 yield_stability: StabilityWindow::default(),
                 active_pour: None,
                 pours: Vec::new(),
@@ -1193,6 +1295,7 @@ impl PourOverSessionManager {
 
             if let Some(new_dose) = req.dose_g {
                 session.apply_scaled_dose(new_dose);
+                session.prep_target_dose_g = session.dose_g;
             }
             if let Some(temp) = req.temperature_c
                 && temp.is_finite()
@@ -1253,14 +1356,22 @@ impl PourOverSessionManager {
             // Physical Tare button in Setup -> atomic prep baseline -> `weigh_coffee`
             if req.prep_zero == Some(true) {
                 if session.stage == "ready" {
-                    // Undo Ready -> return cleanly to Setup keeping existing prep state.
+                    // Undo Ready -> return cleanly to Setup without immediately re-arming.
                     session.stage = "waiting_for_rig".into();
                     session.water_baseline_raw_g = None;
+                    session.prep_auto_arm_suppressed = true;
+                    session.prep_suppressed_raw_g = Some(session.raw_weight_g);
+                    session.reset_prep_state(false);
                     session.detector.reset();
                     session.stability.reset();
                     session.weight_g = session.raw_weight_g;
                 } else if session.stage == "waiting_for_rig" || session.stage == "weigh_coffee" {
                     session.prep_baseline_raw_g = Some(session.raw_weight_g);
+                    session.prep_coffee_g = Some(0.0);
+                    session.prep_auto_arm_suppressed = false;
+                    session.prep_suppressed_raw_g = None;
+                    session.apply_scaled_dose(session.prep_target_dose_g);
+                    session.reset_prep_state(false);
                     session.stage = "weigh_coffee".into();
                     session.weight_g = 0.0;
                     session.detector.reset();
@@ -1268,7 +1379,7 @@ impl PourOverSessionManager {
                 }
             }
 
-            // Explicit Back from Ready (or accidental <5s empty pause) -> Setup
+            // Explicit Back from Ready (or accidental <15s empty pause) -> Setup
             if req.back_to_prep == Some(true)
                 && (session.stage == "ready" || can_back_to_prep_from_accidental_pause)
             {
@@ -1281,44 +1392,22 @@ impl PourOverSessionManager {
                 session.beverage_g = None;
                 session.retained_g = None;
                 session.water_baseline_raw_g = None;
+                session.prep_auto_arm_suppressed = true;
+                session.prep_suppressed_raw_g = Some(session.raw_weight_g);
+                session.reset_prep_state(false);
                 session.detector.reset();
                 session.stability.reset();
                 session.yield_stability.reset();
                 session.weight_g = session.raw_weight_g;
             }
 
-            // Press Dial ("Coffee is in") or legacy `tare_now: true` -> atomic software zero -> `ready`
+            // Press Dial ("Start Brew") or legacy `tare_now: true` -> atomic software zero -> `ready`
             if (req.arm_ready == Some(true) || req.tare_now == Some(true))
                 && (session.stage == "waiting_for_rig"
                     || session.stage == "weigh_coffee"
                     || session.stage == "ready")
             {
-                if session.stage == "weigh_coffee"
-                    && let Some(prep_base) = session.prep_baseline_raw_g
-                {
-                    let weighed_coffee_g = round_tenth((session.raw_weight_g - prep_base).max(0.0));
-                    if (1.0..=100.0).contains(&weighed_coffee_g) {
-                        session.apply_scaled_dose(weighed_coffee_g);
-                    }
-                }
-                if session.brewer_weight_g > 0.0 && session.raw_weight_g > session.brewer_weight_g {
-                    let est_server_g = round_tenth(
-                        (session.raw_weight_g - session.brewer_weight_g - session.dose_g).max(0.0),
-                    );
-                    if est_server_g > 10.0 {
-                        session.server_weight_g = Some(est_server_g);
-                        if let Some(vessel) = equipment_snapshot.match_vessel(est_server_g) {
-                            session.vessel_id = Some(vessel.id.clone());
-                            session.vessel_name = Some(vessel.name.clone());
-                        }
-                    }
-                }
-                session.water_baseline_raw_g = Some(session.raw_weight_g);
-                session.last_valid_load_raw_g = Some(session.raw_weight_g);
-                session.weight_g = 0.0;
-                session.stage = "ready".into();
-                session.detector.reset();
-                session.stability.reset();
+                session.arm_ready(&equipment_snapshot);
             }
 
             let snap = session.snapshot();
@@ -1411,6 +1500,7 @@ impl PourOverSessionManager {
 
         let (snap_opt, auto_finish_record) = {
             let mut guard = self.state.lock();
+            let equipment_snapshot = guard.equipment.clone();
             let Some(session) = guard.session.as_mut() else {
                 return;
             };
@@ -1422,19 +1512,134 @@ impl PourOverSessionManager {
             session.flow_gps = flow_gps;
             let mut auto_record: Option<Value> = None;
 
-            // Phase 0A: Explicit Setup (`waiting_for_rig`) — show live raw weight, NEVER auto-tare.
-            let snap = if session.stage == "waiting_for_rig" {
-                session.weight_g = raw_weight_g;
-                session.stable = session.stability.update(now, raw_weight_g, 0.8, 400.0);
-                Some(session.snapshot())
-            } else if session.stage == "weigh_coffee" {
-                // Phase 0B: Weighing coffee after pressing Tare button.
-                let prep_base = session.prep_baseline_raw_g.unwrap_or(0.0);
-                let coffee_g = round_tenth((raw_weight_g - prep_base).max(0.0));
-                session.weight_g = coffee_g;
-                session.stable = session.stability.update(now, coffee_g, 0.5, 400.0);
-                if (5.0..=60.0).contains(&coffee_g) {
-                    session.apply_scaled_dose(coffee_g);
+            // Phase 0: Unified Setup (`waiting_for_rig` | `weigh_coffee`)
+            // Auto-latches Brewer + Server once settled (>= 20g for 0.6s), shows live coffee delta
+            // as grounds are added, auto-re-zeros heavy/known hardware, flags uncalibrated
+            // lightweight brewers with amber "BREWER? PRESS TARE", and auto-arms `ready` once a
+            // plausible coffee dose (75%–140% of recipe target) settles for 2.0s.
+            let snap = if session.stage == "waiting_for_rig" || session.stage == "weigh_coffee" {
+                // Re-enable auto-arm if the user meaningfully changes weight after backing out.
+                if session.prep_auto_arm_suppressed
+                    && let Some(suppressed_w) = session.prep_suppressed_raw_g
+                    && (raw_weight_g - suppressed_w).abs() >= 2.0
+                {
+                    session.prep_auto_arm_suppressed = false;
+                    session.prep_suppressed_raw_g = None;
+                }
+
+                // 1. Detect lift/removal (e.g. lifting brewer + server to dump rinse water).
+                if let Some(base) = session.prep_baseline_raw_g
+                    && raw_weight_g < base - 5.0
+                {
+                    session.stage = "waiting_for_rig".into();
+                    session.reset_prep_state(true);
+                    session.prep_auto_arm_suppressed = false;
+                    session.prep_suppressed_raw_g = None;
+                    session.stability.reset();
+                    session.apply_scaled_dose(session.prep_target_dose_g);
+                }
+
+                if let Some(base) = session.prep_baseline_raw_g {
+                    let coffee_g = round_tenth((raw_weight_g - base).max(0.0));
+                    session.prep_coffee_g = Some(coffee_g);
+                    session.weight_g = if session.stage == "weigh_coffee" {
+                        coffee_g
+                    } else {
+                        raw_weight_g
+                    };
+                    session.stable = session.stability.update(now, coffee_g, 0.5, 400.0);
+
+                    let upper_dose_bound =
+                        (session.prep_target_dose_g * PREP_COFFEE_MAX_RATIO).max(PREP_SUSPICIOUS_MIN_G);
+                    let matches_known_brewer = session.brewer_weight_g >= 30.0
+                        && (coffee_g - session.brewer_weight_g).abs() <= PREP_KNOWN_BREWER_TOLERANCE_G
+                        && coffee_g > session.prep_target_dose_g * PREP_COFFEE_MAX_RATIO;
+
+                    if coffee_g > PREP_HARDWARE_MAX_DOSE_G || matches_known_brewer {
+                        // Heavy hardware (>60g) or known brewer weight placed on top of server:
+                        // wait 0.6s steady, then auto-re-zero baseline right back to ADD COFFEE.
+                        session.prep_suspicious_hardware = false;
+                        session.prep_auto_arm_progress = 0.0;
+                        session.prep_coffee_stability.reset();
+                        if session.prep_hardware_stability.update(
+                            now,
+                            raw_weight_g,
+                            PREP_RIG_STABLE_RANGE_G,
+                            PREP_RIG_STABLE_MS,
+                        ) {
+                            session.prep_baseline_raw_g = Some(raw_weight_g);
+                            session.prep_coffee_g = Some(0.0);
+                            if session.stage == "weigh_coffee" {
+                                session.weight_g = 0.0;
+                            }
+                            session.prep_hardware_stability.reset();
+                            session.apply_scaled_dose(session.prep_target_dose_g);
+                        }
+                    } else if coffee_g > upper_dose_bound {
+                        // Uncalibrated lightweight brewer (e.g. 35–60g plastic V60 on top of server):
+                        // never auto-arm and flag clearly with amber "BREWER? PRESS TARE".
+                        session.prep_suspicious_hardware = true;
+                        session.prep_auto_arm_progress = 0.0;
+                        session.prep_hardware_stability.reset();
+                        session.prep_coffee_stability.reset();
+                    } else {
+                        session.prep_suspicious_hardware = false;
+                        session.prep_hardware_stability.reset();
+                        if coffee_g >= 5.0 {
+                            session.apply_scaled_dose(coffee_g);
+                        } else if coffee_g < 0.5 {
+                            session.apply_scaled_dose(session.prep_target_dose_g);
+                        }
+
+                        let min_auto = (session.prep_target_dose_g * PREP_COFFEE_MIN_RATIO).max(5.0);
+                        let max_auto = (session.prep_target_dose_g * PREP_COFFEE_MAX_RATIO)
+                            .min(PREP_HARDWARE_MAX_DOSE_G);
+                        if !session.prep_auto_arm_suppressed
+                            && coffee_g >= min_auto
+                            && coffee_g <= max_auto
+                        {
+                            let ready_now = session.prep_coffee_stability.update(
+                                now,
+                                coffee_g,
+                                PREP_COFFEE_AUTO_ARM_STABLE_RANGE_G,
+                                PREP_COFFEE_AUTO_ARM_STABLE_MS,
+                            );
+                            session.prep_auto_arm_progress = session
+                                .prep_coffee_stability
+                                .progress(now, PREP_COFFEE_AUTO_ARM_STABLE_MS);
+                            if ready_now {
+                                session.arm_ready(&equipment_snapshot);
+                            }
+                        } else {
+                            session.prep_coffee_stability.reset();
+                            session.prep_auto_arm_progress = 0.0;
+                        }
+                    }
+                } else {
+                    // Scale empty or waiting for Brewer + Server to settle.
+                    session.weight_g = raw_weight_g;
+                    session.prep_coffee_g = None;
+                    session.prep_suspicious_hardware = false;
+                    session.prep_auto_arm_progress = 0.0;
+                    session.prep_hardware_stability.reset();
+                    session.prep_coffee_stability.reset();
+                    if raw_weight_g >= PREP_RIG_MIN_WEIGHT_G {
+                        let settled = session.stability.update(
+                            now,
+                            raw_weight_g,
+                            PREP_RIG_STABLE_RANGE_G,
+                            PREP_RIG_STABLE_MS,
+                        );
+                        session.stable = settled;
+                        if settled {
+                            session.prep_baseline_raw_g = Some(raw_weight_g);
+                            session.prep_coffee_g = Some(0.0);
+                            session.stability.reset();
+                        }
+                    } else {
+                        session.stable = false;
+                        session.stability.reset();
+                    }
                 }
                 Some(session.snapshot())
             } else if session.stage == "paused" {

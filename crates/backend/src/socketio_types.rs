@@ -420,6 +420,10 @@ mod tests {
                 retained_g: Some(33.0),
                 water_poured_g: 225.0,
                 saved_file: Some("2026-12-08/08-00-00.pour-over.json.zst".into()),
+                prep_rig_settled: true,
+                prep_coffee_g: Some(15.0),
+                prep_suspicious_hardware: false,
+                prep_auto_arm_progress: 0.0,
             }),
         ));
         samples.push((

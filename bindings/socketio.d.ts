@@ -90,6 +90,10 @@ export interface PourOverLiveState {
   retainedG: number | null;
   waterPouredG: number;
   savedFile: string | null;
+  prepRigSettled: boolean;
+  prepCoffeeG: number | null;
+  prepSuspiciousHardware: boolean;
+  prepAutoArmProgress: number;
 }
 
 /** Target pour stage in a live Pour Over session. */
