@@ -794,3 +794,161 @@ async fn pour_over_short_bump_never_auto_finishes_as_one_second_brew() {
     assert_eq!(back.status_code(), 200);
     assert_eq!(json(&back)["stage"], "waiting_for_rig");
 }
+
+/// Scenario tests for unified Setup + Add Coffee auto-arm:
+/// 1. Non-rinser: place Brewer + Server -> settles -> add 15.2g coffee -> 2s steady -> auto-arms `ready`.
+/// 2. Rinser: place rig -> pour 100g rinse water -> lift & dump -> set wet rig down -> add 15g -> auto-arms `ready`.
+/// 3. Known lightweight plastic brewer (48g) placed on top of server -> auto-re-zeros back to ADD COFFEE.
+/// 4. Uncalibrated lightweight brewer (48g) -> flags `prepSuspiciousHardware = true` (never auto-arms); Tare resets cleanly.
+/// 5. Two-scoop dosing (8g + 7g) -> 8g does not arm early; full 15g arms cleanly; Back from Ready does not re-bounce.
+#[tokio::test]
+async fn pour_over_unified_setup_handles_rinse_plastic_brewer_two_scoop_and_auto_arm() {
+    use crate::pour_over_session::{PourOverEquipmentContext, SyncedBrewer};
+
+    let (_dir, app) = app();
+    app.pour_over_session
+        .update_equipment(PourOverEquipmentContext {
+            brewers: vec![SyncedBrewer {
+                id: "plastic-v60".into(),
+                variant_id: None,
+                label: "Plastic V60 02".into(),
+                weight_g: 48.0,
+                wet_filter_offset_g: 0.0,
+                effective_weight_g: 48.0,
+                is_default: true,
+                weight_source: "measured".into(),
+                is_estimate: false,
+            }],
+            vessels: Vec::new(),
+            default_brewer_id: Some("plastic-v60".into()),
+            updated_at: None,
+        });
+
+    // --- Scenarios 1, 2, 3 & 5 (known 48g plastic brewer) ---
+    let started = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 15.0 }).to_string(),
+    )
+    .await;
+    assert_eq!(started.status_code(), 200);
+
+    // Place Server (215g) -> settles after 600ms -> prep_rig_settled = true, prep_coffee_g = 0.0
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1000.0), 215.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1700.0), 215.0, 0.0);
+    let settled = app.pour_over_session.snapshot();
+    assert!(settled.prep_rig_settled);
+    assert_eq!(settled.prep_coffee_g, Some(0.0));
+
+    // Scenario 3: Place known 48g plastic V60 on top of server (263g) -> auto-re-zeros after 600ms!
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(2000.0), 263.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(2700.0), 263.0, 0.0);
+    let after_brewer = app.pour_over_session.snapshot();
+    assert_eq!(after_brewer.stage, "waiting_for_rig");
+    assert!(after_brewer.prep_rig_settled);
+    assert_eq!(after_brewer.prep_coffee_g, Some(0.0));
+    assert!(!after_brewer.prep_suspicious_hardware);
+
+    // Scenario 2: Rinse paper with 100g water (363g) -> never arms! Then lift (0g) -> resets!
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(3000.0), 363.0, 4.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(3800.0), 363.0, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().stage, "waiting_for_rig");
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(4200.0), 0.0, 0.0);
+    let lifted = app.pour_over_session.snapshot();
+    assert!(!lifted.prep_rig_settled);
+    assert_eq!(lifted.prep_coffee_g, None);
+    assert_eq!(lifted.dose_g, 15.0);
+
+    // Set rinsed wet Brewer + Server back down (270g) -> settles back to ADD COFFEE.
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(5000.0), 270.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(5700.0), 270.0, 0.0);
+    assert!(app.pour_over_session.snapshot().prep_rig_settled);
+    assert_eq!(app.pour_over_session.snapshot().prep_coffee_g, Some(0.0));
+
+    // Scenario 5: Two-scoop dosing -> first scoop 8g (< 75% of 15g) must NOT auto-arm even after 3s!
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(6000.0), 278.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(9500.0), 278.0, 0.0);
+    let scoop1 = app.pour_over_session.snapshot();
+    assert_eq!(scoop1.stage, "waiting_for_rig");
+    assert_eq!(scoop1.prep_coffee_g, Some(8.0));
+    assert_eq!(scoop1.prep_auto_arm_progress, 0.0);
+
+    // Second scoop brings coffee to 15.2g -> after 2.0s steady, auto-arms `ready` (`POUR WATER`)!
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(10_000.0), 285.2, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(11_000.0), 285.2, 0.0);
+    let midway = app.pour_over_session.snapshot();
+    assert_eq!(midway.stage, "waiting_for_rig");
+    assert!(midway.prep_auto_arm_progress >= 0.4);
+
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(12_100.0), 285.2, 0.0);
+    let armed = app.pour_over_session.snapshot();
+    assert_eq!(armed.stage, "ready");
+    assert_eq!(armed.dose_g, 15.2);
+    assert_eq!(armed.weight_g, 0.0);
+
+    // Backing out from Ready returns to Setup and must NOT immediately bounce back to Ready!
+    let back = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "backToPrep": true }).to_string(),
+    )
+    .await;
+    assert_eq!(back.status_code(), 200);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(15_000.0), 285.2, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().stage, "waiting_for_rig");
+
+    // --- Scenario 4: Uncalibrated lightweight plastic brewer (48g) flags amber prompt ---
+    let _ = call(&app, Method::POST, "/api/v2/pour-over/session/abort", "").await;
+    let started_uncal = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 15.0, "brewerWeightG": 0.0 }).to_string(),
+    )
+    .await;
+    assert_eq!(started_uncal.status_code(), 200);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(20_000.0), 215.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(20_700.0), 215.0, 0.0);
+    // Add uncalibrated 48g plastic brewer -> must flag suspicious hardware and NEVER auto-arm!
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(21_000.0), 263.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(24_500.0), 263.0, 0.0);
+    let suspicious = app.pour_over_session.snapshot();
+    assert_eq!(suspicious.stage, "waiting_for_rig");
+    assert!(suspicious.prep_suspicious_hardware);
+    assert_eq!(suspicious.prep_coffee_g, Some(48.0));
+    assert_eq!(suspicious.dose_g, 15.0);
+
+    // One tap on Tare (`prepZero: true`) zeroes it cleanly back to ADD COFFEE!
+    let tared = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "prepZero": true }).to_string(),
+    )
+    .await;
+    assert_eq!(tared.status_code(), 200);
+    let after_tare = app.pour_over_session.snapshot();
+    assert!(!after_tare.prep_suspicious_hardware);
+    assert_eq!(after_tare.prep_coffee_g, Some(0.0));
+}
