@@ -110,7 +110,9 @@ pub async fn live(app: Arc<App>) {
             info_asked = Instant::now();
             app.machine.action(&app, "info");
         }
-        app.sio.emit("status", &status(&app));
+        let status_val = status(&app);
+        app.sio.emit("status", &status_val);
+        app.community.tap_espresso_status(&status_val);
         if app.pour_over_session.has_active_session() {
             let data = app.machine.data_sensors();
             app.pour_over_session.tick_scale_frame(

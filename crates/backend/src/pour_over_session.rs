@@ -1143,6 +1143,7 @@ impl PourOverSessionManager {
         };
 
         app.sio.emit("pour_over", &json!(snap));
+        app.community.tap_pour_over_snapshot(&snap);
         Ok(snap)
     }
 
@@ -1300,6 +1301,7 @@ impl PourOverSessionManager {
             let _ = save_equipment_cache(&self.equipment_path, &updated_eq);
         }
         app.sio.emit("pour_over", &json!(snap));
+        app.community.tap_pour_over_snapshot(&snap);
         Ok(snap)
     }
 
@@ -1352,6 +1354,7 @@ impl PourOverSessionManager {
         }
         let snap = self.snapshot();
         app.sio.emit("pour_over", &json!(snap));
+        app.community.tap_pour_over_snapshot(&snap);
         Ok(snap)
     }
 
@@ -1359,6 +1362,7 @@ impl PourOverSessionManager {
         self.state.lock().session = None;
         let idle = PourOverLiveState::idle();
         app.sio.emit("pour_over", &json!(idle));
+        app.community.tap_pour_over_snapshot(&idle);
         idle
     }
 
@@ -1563,6 +1567,7 @@ impl PourOverSessionManager {
 
         if let Some(snap) = snap_opt {
             app.sio.emit("pour_over", &json!(snap));
+            app.community.tap_pour_over_snapshot(&snap);
         }
     }
 
