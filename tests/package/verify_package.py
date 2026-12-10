@@ -40,9 +40,11 @@ INSTALL_ROOT = Path("opt/meticulous-backend")
 DATA_FILES = [
     "UI_timezones.json",
     "simple_profile.json",
+    "recommended_profiles.json",
     "sounds/*",
     "images/default/*.png",
     "images/default/accent_colors.json",
+    "images/recommended/*.png",
 ]
 
 BINARY = Path("usr/bin/meticulous-backend")

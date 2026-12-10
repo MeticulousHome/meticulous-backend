@@ -21,12 +21,14 @@ VERSION="$version" ARCH=arm64 envsubst '${VERSION} ${ARCH}' < debian/DEBIAN/cont
 install -D -m 755 "$split/meticulous-backend" "$pkg/usr/bin/meticulous-backend"
 chmod 755 "$pkg/DEBIAN/postinst" "$pkg/usr/bin/met-config"
 mkdir -p "$pkg/opt/meticulous-venv/bin" "$pkg/opt/meticulous-backend/api/web_ui" \
-    "$pkg/opt/meticulous-backend/images/default" "$pkg/opt/meticulous-backend/sounds"
+    "$pkg/opt/meticulous-backend/images/default" "$pkg/opt/meticulous-backend/images/recommended" \
+    "$pkg/opt/meticulous-backend/sounds"
 ln -s /usr/bin/python3 "$pkg/opt/meticulous-venv/bin/python3"
 cp packaging/met-config.py "$pkg/opt/meticulous-backend/met-config.py"
-cp UI_timezones.json simple_profile.json "$pkg/opt/meticulous-backend/"
+cp UI_timezones.json simple_profile.json recommended_profiles.json "$pkg/opt/meticulous-backend/"
 cp -r sounds/. "$pkg/opt/meticulous-backend/sounds/"
 cp images/default/*.png images/default/accent_colors.json "$pkg/opt/meticulous-backend/images/default/"
+cp images/recommended/*.png "$pkg/opt/meticulous-backend/images/recommended/"
 
 mkdir -p out
 dpkg-deb --build --root-owner-group "$pkg" "out/meticulous-backend_${version}_arm64.deb"

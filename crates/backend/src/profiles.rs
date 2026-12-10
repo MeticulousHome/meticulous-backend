@@ -201,6 +201,7 @@ struct State {
     known: HashMap<String, Value>,
     changes: Vec<Value>,
     default_images: Vec<String>,
+    recommended_images: Vec<String>,
     accent_colors: Map<String, Value>,
     known_images: Vec<String>,
     hover: Hover,
@@ -211,6 +212,7 @@ pub struct ProfileManager {
     profiles_dir: PathBuf,
     images_dir: PathBuf,
     default_images_dir: PathBuf,
+    recommended_images_dir: PathBuf,
     config: Arc<ConfigStore>,
     sio: Arc<Sio>,
     state: Mutex<State>,
@@ -221,6 +223,7 @@ impl ProfileManager {
         profiles_dir: PathBuf,
         images_dir: PathBuf,
         default_images_dir: PathBuf,
+        recommended_images_dir: PathBuf,
         config: Arc<ConfigStore>,
         sio: Arc<Sio>,
     ) -> ProfileManager {
@@ -228,6 +231,7 @@ impl ProfileManager {
             profiles_dir,
             images_dir,
             default_images_dir,
+            recommended_images_dir,
             config,
             sio,
             state: Mutex::new(State::default()),
@@ -241,8 +245,10 @@ impl ProfileManager {
         }
         self.refresh_image_list();
         app.simple_profile.load();
+        app.recommended_profiles.load();
         self.refresh_profile_list(app);
         self.ensure_manual_mode_profile(app);
+        self.ensure_default_profiles(app);
         self.delete_unused_images();
         if let Some(Value::Object(last)) = self.last_profile()
             && let Some(profile) = last.get("profile")
@@ -785,19 +791,48 @@ impl ProfileManager {
             defaults.push(name);
         }
         tracing::info!("Found {} default images", defaults.len());
+        let mut recommended = Vec::new();
+        if self.recommended_images_dir.exists() {
+            let mut rec_files: Vec<PathBuf> = std::fs::read_dir(&self.recommended_images_dir)
+                .map(|d| d.filter_map(Result::ok).map(|e| e.path()).collect())
+                .unwrap_or_default();
+            rec_files.sort();
+            for path in rec_files {
+                if !path.is_file() {
+                    continue;
+                }
+                let extension = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| format!(".{}", e.to_lowercase()))
+                    .unwrap_or_default();
+                if !IMAGE_EXTENSIONS.contains(&extension.as_str()) {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                let name = format!("{}{extension}", hex::encode(Md5::digest(&bytes)));
+                if let Err(error) = std::fs::write(self.images_dir.join(&name), &bytes) {
+                    tracing::warn!("Could not copy {}: {error}", path.display());
+                }
+                recommended.push(name);
+            }
+        }
         let known_images = list_names(&self.images_dir);
         let mut state = self.state.lock();
         if let Some(colors) = accent_colors {
             state.accent_colors = colors;
         }
         state.default_images = defaults;
+        state.recommended_images = recommended;
         state.known_images = known_images;
     }
 
     /// `_delete_unused_images`.
     pub fn delete_unused_images(&self) {
         tracing::info!("Garbage collecting unused images");
-        let (referenced, known, defaults) = {
+        let (referenced, known, defaults, recommended) = {
             let state = self.state.lock();
             let referenced: HashSet<String> = state
                 .known
@@ -809,10 +844,12 @@ impl ProfileManager {
                 referenced,
                 state.known_images.clone(),
                 state.default_images.clone(),
+                state.recommended_images.clone(),
             )
         };
         for name in known {
-            if defaults.contains(&name) || referenced.contains(&name) {
+            if defaults.contains(&name) || recommended.contains(&name) || referenced.contains(&name)
+            {
                 continue;
             }
             match std::fs::remove_file(self.images_dir.join(&name)) {
@@ -919,6 +956,67 @@ impl ProfileManager {
                 false
             }
         }
+    }
+
+    /// `ensure_default_profiles`: on a fresh machine with no user espresso
+    /// profiles yet, seed the bundled recommended profiles once so they appear
+    /// alongside Free Pour out of the box. Existing machines that already have
+    /// user profiles are marked seeded without touching their carousel, and
+    /// profiles the user deletes stay deleted across reboots. Returns the
+    /// number of profiles written.
+    pub fn ensure_default_profiles(&self, app: &App) -> usize {
+        if self
+            .config
+            .get(keys::PROFILES, keys::DEFAULT_PROFILES_SEEDED)
+            == Value::Bool(true)
+        {
+            return 0;
+        }
+        let has_user_profiles = self
+            .state
+            .lock()
+            .known
+            .values()
+            .any(|p| p.get("manual") != Some(&Value::Bool(true)));
+        if has_user_profiles {
+            self.config
+                .set_and_save(keys::PROFILES, keys::DEFAULT_PROFILES_SEEDED, json!(true));
+            return 0;
+        }
+        let recommended = app.recommended_profiles.get();
+        if recommended.is_empty() {
+            return 0;
+        }
+        let mut seeded = 0usize;
+        let mut first_id: Option<String> = None;
+        for profile in recommended {
+            let id = profile
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            match self.save_profile(app, profile, true, None, false) {
+                Ok(_) => {
+                    if first_id.is_none() {
+                        first_id = id;
+                    }
+                    seeded += 1;
+                }
+                Err(error) => {
+                    tracing::error!("Failed to seed default profile: {error}");
+                }
+            }
+        }
+        if seeded > 0 {
+            self.config
+                .set_and_save(keys::PROFILES, keys::DEFAULT_PROFILES_SEEDED, json!(true));
+            if self.last_profile().is_none()
+                && let Some(id) = first_id
+            {
+                self.set_hover(Hover::new(&id, "focus", "backend"));
+            }
+            tracing::info!("Seeded {seeded} default recommended profiles");
+        }
+        seeded
     }
 
     pub fn known_count(&self) -> usize {
