@@ -733,6 +733,9 @@ impl DbusMonitor {
     }
 
     /// `recovery_update_failed`: meticulous-machine's USB updater gave up.
+    /// For an app bundle the script adds a second argument, `app`: the
+    /// system is untouched, so it is not a failed OS update and only the
+    /// reason is shown. The Python reads the first argument only.
     fn recovery_update_failed(&self, args: &[DValue]) -> Result<(), HandlerError> {
         let reason = arg(args, 0)?;
         let shown = if reason.as_str() == Some("unknown") {
@@ -741,14 +744,32 @@ impl DbusMonitor {
             reason.python_str()
         };
         let message = format!("Recovery Update Failed:\n {shown}");
-        {
-            let mut state = self.state.lock();
-            state.progress_notification.image = Some(String::new());
-            state.progress_notification.message = String::new();
+        let app_bundle = args.get(1).and_then(DValue::as_str) == Some("app");
+        if app_bundle {
+            // FAILED or COMPLETE is normally what the stick's own RAUC run
+            // left (`LastError`, or `Completed` after it), so it is undone.
+            // DOWNLOADING or INSTALLING is another install that is still
+            // running and stays. The signal does not say which run set the
+            // status: if another install ends in the seconds between a
+            // refusal as busy and this signal, or `rauc install` fails
+            // before RAUC reports anything, that install's FAILED or
+            // COMPLETE is reset too. That is accepted as rare.
+            if matches!(
+                self.os_update.last_status(),
+                OsStatus::Complete | OsStatus::Failed
+            ) {
+                self.os_update.send_status(OsStatus::Idle, 0.0, None);
+            }
+        } else {
+            {
+                let mut state = self.state.lock();
+                state.progress_notification.image = Some(String::new());
+                state.progress_notification.message = String::new();
+            }
+            self.os_update
+                .send_status(OsStatus::Failed, 0.0, Some(&reason.python_str()));
+            self.add_progress_notification();
         }
-        self.os_update
-            .send_status(OsStatus::Failed, 0.0, Some(&reason.python_str()));
-        self.add_progress_notification();
         self.notify(message.clone());
         self.os_update.mark_as_recovery_update(false);
         tracing::info!("RECOVERY UPDATE FAILED: {message}");
@@ -953,6 +974,9 @@ mod tests {
     }
 
     /// The USB updater's failure always notifies, unknown reasons explained.
+    /// Only the exact second argument `app` makes it something other than a
+    /// failed OS update: a full image, a stick of unknown kind and an older
+    /// script still end at FAILED.
     #[tokio::test]
     async fn recovery_update_failure_notifies() {
         let (_dir, app) = app();
@@ -969,6 +993,139 @@ mod tests {
         assert_eq!(
             app.os_update.to_json(),
             json!({"progress": 0, "status": "FAILED", "info": ""})
+        );
+
+        for second in [text("image"), int(1)] {
+            let (_dir, app) = crate::testing::app();
+            app.dbus.dispatch(&DbusEvent::new(
+                "com.Meticulous.Handler.Updater",
+                "UpdateFailed",
+                vec![text("bad"), second.clone()],
+            ));
+            assert_eq!(
+                app.os_update.to_json(),
+                json!({"progress": 0, "status": "FAILED", "info": ""}),
+                "{second:?}"
+            );
+            assert_eq!(
+                messages(&app).last().map(|m| m.0.clone()).as_deref(),
+                Some("Recovery Update Failed:\n bad")
+            );
+        }
+    }
+
+    fn update_failed(args: Vec<DValue>) -> DbusEvent {
+        DbusEvent::new("com.Meticulous.Handler.Updater", "UpdateFailed", args)
+    }
+
+    /// What one dispatch sent to the clients: the `OSUpdate` statuses and the
+    /// notification texts.
+    fn sent(app: &crate::app::App, event: &DbusEvent) -> (Vec<Value>, Vec<String>) {
+        app.sio.clear_emitted();
+        app.dbus.dispatch(event);
+        let emitted = app.sio.emitted();
+        let statuses = emitted
+            .iter()
+            .filter(|e| e.event == "OSUpdate")
+            .map(|e| e.data["status"].clone())
+            .collect();
+        let texts = emitted
+            .iter()
+            .filter(|e| e.event == "notification")
+            .map(|e| {
+                let sent: Value =
+                    serde_json::from_str(e.data.as_str().expect("JSON text")).expect("JSON");
+                sent["message"].as_str().expect("message").to_string()
+            })
+            .collect();
+        (statuses, texts)
+    }
+
+    /// An app stick RAUC rejects before the installer runs (a compatible
+    /// that does not match) leaves FAILED and then COMPLETE behind, with no
+    /// stage event to mark it. The USB script's `UpdateFailed … app` must
+    /// leave the clients at IDLE, not a failed OS update, and show only the
+    /// reason: the progress notification of a recovery update was never
+    /// shown for an app bundle, so it is not added again (its sound would
+    /// play and an empty entry would stay pending).
+    #[tokio::test]
+    async fn an_app_stick_rauc_rejected_ends_idle() {
+        let (_dir, app) = app();
+        app.host.replace(Arc::new(FakeRunner::default()));
+        app.dbus
+            .dispatch(&rauc_property("LastError", text("Compatible mismatch")));
+        assert_eq!(app.os_update.last_status(), OsStatus::Failed);
+        app.dbus.dispatch(&rauc_completed(1));
+        assert_eq!(app.os_update.last_status(), OsStatus::Complete);
+
+        let reason = "LastError: Compatible mismatch";
+        let (statuses, texts) = sent(&app, &update_failed(vec![text(reason), text("app")]));
+        assert_eq!(statuses, [json!("IDLE")]);
+        assert_eq!(texts, [format!("Recovery Update Failed:\n {reason}")]);
+        assert_eq!(
+            app.os_update.to_json(),
+            json!({"progress": 0, "status": "IDLE", "info": ""})
+        );
+        let shown: Vec<String> = messages(&app).into_iter().map(|m| m.0).collect();
+        assert_eq!(shown, [format!("Recovery Update Failed:\n {reason}")]);
+        assert!(!shown.iter().any(|message| message == OS_UPDATED));
+    }
+
+    /// An app stick refused because RAUC is busy with another install says
+    /// so, but must not end the status of that install: INSTALLING stays
+    /// until RAUC reports again. With nothing running the status stays
+    /// IDLE.
+    #[tokio::test]
+    async fn an_app_stick_refused_while_rauc_is_busy_leaves_the_status() {
+        let busy = "another update is being installed, try again in a minute";
+        let (_dir, app) = app();
+        app.dbus.dispatch(&rauc_property(
+            "Progress",
+            DValue::List(vec![int(40), text("Installing"), int(1)]),
+        ));
+        let (statuses, texts) = sent(&app, &update_failed(vec![text(busy), text("app")]));
+        assert!(statuses.is_empty());
+        assert_eq!(texts, [format!("Recovery Update Failed:\n {busy}")]);
+        assert_eq!(
+            app.os_update.to_json(),
+            json!({"progress": 40, "status": "INSTALLING", "info": ""})
+        );
+
+        let (_dir, app) = crate::testing::app();
+        let (statuses, texts) = sent(&app, &update_failed(vec![text(busy), text("app")]));
+        assert!(statuses.is_empty());
+        assert_eq!(texts, [format!("Recovery Update Failed:\n {busy}")]);
+        assert_eq!(app.os_update.last_status(), OsStatus::Idle);
+        assert_eq!(app.notifications.all().len(), 1);
+    }
+
+    /// Only FAILED and COMPLETE end at IDLE: after a `LastError` alone the
+    /// app stick's `UpdateFailed` sends exactly IDLE, and a hawkBit
+    /// download (DOWNLOADING) is left as it is.
+    #[tokio::test]
+    async fn an_app_stick_resets_only_a_finished_status() {
+        let reason = "LastError: Compatible mismatch";
+        let (_dir, app) = app();
+        app.host.replace(Arc::new(FakeRunner::default()));
+        app.dbus
+            .dispatch(&rauc_property("LastError", text("Compatible mismatch")));
+        assert_eq!(app.os_update.last_status(), OsStatus::Failed);
+        let (statuses, texts) = sent(&app, &update_failed(vec![text(reason), text("app")]));
+        assert_eq!(statuses, [json!("IDLE")]);
+        assert_eq!(texts, [format!("Recovery Update Failed:\n {reason}")]);
+
+        let (_dir, app) = crate::testing::app();
+        app.dbus.dispatch(&DbusEvent::new(
+            "org.hawkbit.DownloadProgress",
+            "ProgressUpdate",
+            vec![DValue::Float(42.5)],
+        ));
+        let (statuses, texts) = sent(&app, &update_failed(vec![text(reason), text("app")]));
+        assert!(statuses.is_empty(), "{statuses:?}");
+        assert_eq!(texts, [format!("Recovery Update Failed:\n {reason}")]);
+        assert_eq!(
+            app.os_update.to_json(),
+            json!({"progress": 42, "status": "DOWNLOADING", "info": ""})
         );
     }
 
@@ -1055,8 +1212,9 @@ mod tests {
     /// failed OS update, on the status or as "There was an error updating
     /// the OS". The reason still reaches the user of a USB stick through the
     /// USB updater's `UpdateFailed`, with the prefix `recovery_update_failed`
-    /// always had. The same holds for a bundle that was already installed
-    /// (`stage_noop`).
+    /// always had; its second argument `app` keeps the status at IDLE and
+    /// adds no empty progress notification, only the text. The same holds
+    /// for a bundle that was already installed (`stage_noop`).
     #[tokio::test]
     async fn a_refused_app_bundle_is_not_a_failed_os_update() {
         for event in ["stage_refused", "stage_noop"] {
@@ -1084,30 +1242,23 @@ mod tests {
                 "{event} shows nothing: {shown:?}"
             );
 
-            app.dbus.dispatch(&DbusEvent::new(
-                "com.Meticulous.Handler.Updater",
-                "UpdateFailed",
-                vec![text("This update is for another platform version.")],
-            ));
+            let reason = "This update is for another platform version.";
+            let (statuses, texts) = sent(&app, &update_failed(vec![text(reason), text("app")]));
+            assert!(statuses.is_empty(), "{event}: {statuses:?}");
+            assert_eq!(texts, [format!("Recovery Update Failed:\n {reason}")]);
+            assert_eq!(
+                app.os_update.to_json(),
+                json!({"progress": 0, "status": "IDLE", "info": ""})
+            );
             assert_eq!(
                 messages(&app).last().map(|m| m.0.clone()).as_deref(),
                 Some("Recovery Update Failed:\n This update is for another platform version.")
             );
 
             // The mark ended with that RAUC run: the next error is an OS
-            // update's. `UpdateFailed` already left the status at FAILED,
-            // so what counts is that this error is sent to the clients.
-            app.sio.clear_emitted();
-            app.dbus
-                .dispatch(&rauc_property("LastError", text("bad bundle")));
-            let sent: Vec<_> = app
-                .sio
-                .emitted()
-                .into_iter()
-                .filter(|e| e.event == "OSUpdate")
-                .map(|e| e.data["status"].clone())
-                .collect();
-            assert_eq!(sent, [json!("FAILED")], "{event}");
+            // update's and is sent to the clients.
+            let (statuses, _) = sent(&app, &rauc_property("LastError", text("bad bundle")));
+            assert_eq!(statuses, [json!("FAILED")], "{event}");
         }
     }
 
