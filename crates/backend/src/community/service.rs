@@ -308,7 +308,9 @@ impl CommunityService {
         let active = is_active_espresso_status(status);
         let was_active = self.espresso_tap_active.swap(active, Ordering::Relaxed);
         if active || was_active {
-            let _ = self.live_tap_tx.try_send(LiveTapEvent::Espresso(status.clone()));
+            let _ = self
+                .live_tap_tx
+                .try_send(LiveTapEvent::Espresso(status.clone()));
         }
     }
 
@@ -329,7 +331,10 @@ impl CommunityService {
     ) -> Option<(String, String, String, Option<String>)> {
         let (connected, paused) = {
             let rt = self.runtime.lock();
-            (rt.persistent.authorization_id.is_some(), rt.persistent.paused)
+            (
+                rt.persistent.authorization_id.is_some(),
+                rt.persistent.paused,
+            )
         };
         if !connected || paused {
             return None;
@@ -768,7 +773,17 @@ impl CommunityService {
         Ok(token)
     }
 
-    fn enqueue_new_unified_brews(&self, app: &App) {
+    #[cfg(test)]
+    pub(crate) fn connect_for_test(&self) {
+        let mut rt = self.runtime.lock();
+        rt.persistent.authorization_id = Some(Uuid::new_v4());
+        rt.persistent.key_id = Some(Uuid::new_v4());
+        rt.persistent.key_version = Some(1);
+        rt.persistent.unified_brew_baselined = true;
+        rt.persistent.unified_brew_cursor = None;
+    }
+
+    pub(crate) fn enqueue_new_unified_brews(&self, app: &App) {
         let (baselined, cursor, existing_ids) = {
             let rt = self.runtime.lock();
             if !rt.persistent.is_connected() {
