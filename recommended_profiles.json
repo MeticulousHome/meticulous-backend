@@ -123,7 +123,7 @@
     "temperature": 88,
     "final_weight": 39.6,
     "display": {
-      "image": "/api/v1/profile/image/b1af9122d6e207523dc2b722e21285dd.png",
+      "image": "/api/v1/profile/image/ca649405efb43d77191128eb470c85e0.png",
       "accentColor": "#7A553B",
       "shortDescription": "Simple · 1.8 mL/s flow · 88°C · 1:2.2 ratio (39.6g)",
       "description": "Smooth, chocolate-forward dark roast built on the Simple constant-flow profile. Targets 1.8 mL/s at 88°C for a 1:2.2 ratio (39.6g from an 18g dose)."
