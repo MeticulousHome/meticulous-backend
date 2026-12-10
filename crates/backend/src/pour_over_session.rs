@@ -944,7 +944,11 @@ impl LiveSession {
             },
             "pours": self.pours,
             "samples": samples,
-            "completion": if status == "measured" { "brewer_removed" } else { "manual_finish" },
+            "completion": if status == "measured" {
+                "brewer_removed"
+            } else {
+                "dial_fallback"
+            },
             "sync": {
                 "status": "pending",
                 "attempts": 0,
@@ -1317,7 +1321,8 @@ impl PourOverSessionManager {
 
             // If user paused by lifting the dripper off a server and brewer weight is known,
             // compute beverage yield cleanly when plausible; otherwise save water poured cleanly.
-            let mut status_label = "manual_finish";
+            // `PourOverMeasurements.status` contract allows only `"measured"` or `"skipped"`.
+            let mut status_label = "skipped";
             if let Some(lift_ms) = session.lift_candidate_ms
                 && let Some(start_ms) = session.brew_start_ms
             {
@@ -1572,40 +1577,50 @@ impl PourOverSessionManager {
     }
 
     fn persist_record(&self, app: &App, record: Value) {
-        let Ok(validated) = history::pour_over::PourOverSession::validate(&record) else {
-            tracing::warn!("Could not validate backend-owned Pour Over session record");
-            return;
+        let validated = match history::pour_over::PourOverSession::validate(&record) {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::error!(
+                    details = %err.to_json(false),
+                    "Could not validate backend-owned Pour Over session record"
+                );
+                return;
+            }
         };
-        let saved = app
+        let saved = match app
             .history
             .db()
-            .ok()
-            .and_then(|db| db.save_pour_over(&validated).ok());
-        if let Some(saved) = saved {
-            let file = saved
-                .history
-                .get("file")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let id = saved
-                .history
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            if !file.is_empty()
-                && let Some(session) = self.state.lock().session.as_mut()
-            {
-                session.saved_file = Some(file.clone());
+            .and_then(|db| db.save_pour_over(&validated).map_err(|e| e.to_string()))
+        {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::error!(error = %err, "Failed to persist backend-owned Pour Over session");
+                return;
             }
-            if saved.created && !id.is_empty() {
-                let _ = app.brew_events.send(BrewCompletedEvent {
-                    brew_type: BrewType::PourOver,
-                    id,
-                    file,
-                });
-            }
+        };
+        let file = saved
+            .history
+            .get("file")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let id = saved
+            .history
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if !file.is_empty()
+            && let Some(session) = self.state.lock().session.as_mut()
+        {
+            session.saved_file = Some(file.clone());
+        }
+        if saved.created && !id.is_empty() {
+            let _ = app.brew_events.send(BrewCompletedEvent {
+                brew_type: BrewType::PourOver,
+                id,
+                file,
+            });
         }
     }
 }

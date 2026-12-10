@@ -601,3 +601,102 @@ async fn apply_community_active_profile_emits_hover_without_deadlock_and_respect
             .all(|(ev, _)| ev != "profileHover")
     );
 }
+
+/// Regression test: finishing a Free Pour manually (without measured beverage yield)
+/// must still pass `PourOverSession::validate` (`measurements.status == "skipped"`,
+/// `completion == "dial_fallback"`), save to SQLite (`savedFile` populated), show up
+/// as the latest pour-over in `/api/v1/history/pour-over/last` and `/api/v2/brews`,
+/// emit `BrewCompletedEvent::PourOver`, and enqueue into the Community upload queue.
+#[tokio::test]
+async fn free_pour_manual_finish_persists_emits_brew_event_and_enqueues_community_sync() {
+    let (_dir, app) = app();
+    app.community.connect_for_test();
+    let mut brew_rx = app.brew_events.subscribe();
+
+    // Start a Free Pour session with no brewer weight calibrated.
+    let started = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 15.0 }).to_string(),
+    )
+    .await;
+    assert_eq!(started.status_code(), 200);
+
+    // Place cup + dripper (300g), press Tare (`prepZero`), scoop 19.8g coffee, press Dial (`armReady`).
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1000.0), 300.0, 0.0);
+    let weighed = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "prepZero": true }).to_string(),
+    )
+    .await;
+    assert_eq!(weighed.status_code(), 200);
+    assert_eq!(json(&weighed)["stage"], "weigh_coffee");
+
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(2000.0), 319.8, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().weight_g, 19.8);
+    assert_eq!(app.pour_over_session.snapshot().dose_g, 19.8);
+
+    let armed = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "armReady": true }).to_string(),
+    )
+    .await;
+    assert_eq!(armed.status_code(), 200);
+    assert_eq!(json(&armed)["stage"], "ready");
+
+    // Pour 240g of water cleanly and finish manually (still on scale -> unmeasured beverage yield).
+    let mut t = 10_000.0;
+    for i in 1..=25 {
+        t += 250.0;
+        let w = 319.8 + (i as f64) * 9.6;
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), w, 6.0);
+    }
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(t + 1500.0), 559.8, 0.0);
+
+    let finished = call(&app, Method::POST, "/api/v2/pour-over/session/finish", "").await;
+    assert_eq!(finished.status_code(), 200);
+    let done = app.pour_over_session.snapshot();
+    assert_eq!(done.stage, "result");
+    assert!(
+        done.saved_file.is_some(),
+        "Manual Free Pour finish must validate and save a .pour-over.json.zst file"
+    );
+
+    // 1. Latest pour-over history reflects this Free Pour (not a stale previous profile!).
+    let last = call(&app, Method::GET, "/api/v1/history/pour-over/last", "").await;
+    assert_eq!(last.status_code(), 200);
+    assert_eq!(json(&last)["name"], "Free Pour");
+    assert_eq!(json(&last)["id"], done.run_id.as_deref().unwrap());
+
+    // 2. Unified /api/v2/brews lists the new Pour Over brew.
+    let brews = call(&app, Method::GET, "/api/v2/brews?brew_type=pour_over", "").await;
+    assert_eq!(brews.status_code(), 200);
+    assert_eq!(
+        json(&brews)["brews"][0]["id"],
+        done.run_id.as_deref().unwrap()
+    );
+
+    // 3. BrewCompletedEvent::PourOver fired to wake the Community uploader immediately.
+    let event = brew_rx
+        .try_recv()
+        .expect("finishing a Pour Over must emit BrewCompletedEvent");
+    assert_eq!(event.brew_type, crate::unified_profiles::BrewType::PourOver);
+    assert_eq!(event.id, done.run_id.as_deref().unwrap());
+
+    // 4. Community uploader scans and enqueues the saved Pour Over brew for upload.
+    app.community.enqueue_new_unified_brews(&app);
+    let status = app.community.status();
+    assert_eq!(
+        status.pending_count, 1,
+        "Completed Free Pour must enter Community upload queue"
+    );
+}
