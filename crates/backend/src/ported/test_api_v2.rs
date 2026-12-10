@@ -519,10 +519,11 @@ async fn pour_over_session_handles_zero_click_rig_dose_scaling_pouring_and_bever
         "Split pour at 94g/270g must stay on Pour 2 instead of skipping ahead"
     );
 
-    // 5. Simulate lifting brewer + wet grounds off server -> enters reversible `paused`
-    //    and immediately computes live beverage yield (66g) + retained water (28g)!
+    // 5. Simulate lifting ONLY the calibrated dripper + wet grounds off the server ->
+    //    immediately computes live beverage yield (66g) + retained water (28g).
     //    Leaves 66g beverage in 215g server -> raw scale reads 281g (delta = -50g vs 331g baseline;
     //    66g = -50g + 116g setup weight).
+    let mut brew_rx = app.brew_events.subscribe();
     app.pour_over_session
         .tick_scale_frame(&app, Some(split_end_t + 3000.0), 281.0, 0.0);
     let paused_snap = app.pour_over_session.snapshot();
@@ -530,14 +531,22 @@ async fn pour_over_session_handles_zero_click_rig_dose_scaling_pouring_and_bever
     assert_eq!(paused_snap.beverage_g, Some(66.0));
     assert_eq!(paused_snap.retained_g, Some(28.0));
 
-    // 5b. Press Dial to finish unambiguously -> saves cleanly with measured beverage yield!
-    let finished = call(&app, Method::POST, "/api/v2/pour-over/session/finish", "").await;
-    assert_eq!(finished.status_code(), 200);
+    // 5b. Holding steady for 2.0s AUTOMATICALLY finishes, saves, and triggers Community sync —
+    //     zero Dial button press needed!
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(split_end_t + 4000.0), 281.1, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().stage, "paused");
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(split_end_t + 5100.0), 281.0, 0.0);
     let done = app.pour_over_session.snapshot();
     assert_eq!(done.stage, "result");
     assert_eq!(done.beverage_g, Some(66.0));
     assert_eq!(done.retained_g, Some(28.0));
     assert!(done.saved_file.is_some());
+    let event = brew_rx
+        .try_recv()
+        .expect("auto-finish on dripper removal must emit BrewCompletedEvent");
+    assert_eq!(event.brew_type, crate::unified_profiles::BrewType::PourOver);
 
     // Confirm `pour_over` Socket.IO event was emitted.
     let recorded = app.sio.take_recorded();

@@ -40,6 +40,9 @@ const LIFT_DROP_THRESHOLD_G: f64 = 20.0;
 const LIFT_RETURN_STABLE_MS: f64 = 500.0;
 const LIFT_RETURN_STABLE_RANGE_G: f64 = 1.0;
 const LIFT_RETURN_MATCH_TOLERANCE_G: f64 = 6.0;
+const AUTO_FINISH_YIELD_STABLE_MS: f64 = 2000.0;
+const AUTO_FINISH_YIELD_STABLE_RANGE_G: f64 = 0.8;
+const AUTO_FINISH_MIN_WATER_G: f64 = 20.0;
 const GUIDED_STOP_TOLERANCE_G: f64 = 3.0;
 const MAX_PLAUSIBLE_WATER_RISE_GPS: f64 = 15.0;
 const MAX_FILTER_INTERVAL_MS: f64 = 250.0;
@@ -802,6 +805,7 @@ struct LiveSession {
     last_sample_ms: f64,
     detector: PourDetector,
     stability: StabilityWindow,
+    yield_stability: StabilityWindow,
     active_pour: Option<ActivePour>,
     pours: Vec<CompletedPour>,
     samples: Vec<RecordedSample>,
@@ -1133,6 +1137,7 @@ impl PourOverSessionManager {
                 last_sample_ms: 0.0,
                 detector: PourDetector::default(),
                 stability: StabilityWindow::default(),
+                yield_stability: StabilityWindow::default(),
                 active_pour: None,
                 pours: Vec::new(),
                 samples: Vec::new(),
@@ -1382,7 +1387,7 @@ impl PourOverSessionManager {
     ) {
         let now = now_ms.unwrap_or_else(unix_now_ms);
 
-        let snap_opt = {
+        let (snap_opt, auto_finish_record) = {
             let mut guard = self.state.lock();
             let Some(session) = guard.session.as_mut() else {
                 return;
@@ -1393,9 +1398,10 @@ impl PourOverSessionManager {
 
             session.raw_weight_g = raw_weight_g;
             session.flow_gps = flow_gps;
+            let mut auto_record: Option<Value> = None;
 
             // Phase 0A: Explicit Setup (`waiting_for_rig`) — show live raw weight, NEVER auto-tare.
-            if session.stage == "waiting_for_rig" {
+            let snap = if session.stage == "waiting_for_rig" {
                 session.weight_g = raw_weight_g;
                 session.stable = session.stability.update(now, raw_weight_g, 0.8, 400.0);
                 Some(session.snapshot())
@@ -1410,13 +1416,16 @@ impl PourOverSessionManager {
                 }
                 Some(session.snapshot())
             } else if session.stage == "paused" {
-                // Reversible lift pause: keep elapsed clock running, freeze water_poured_g,
-                // compute live beverage yield whenever only the calibrated dripper is lifted,
-                // and require 500ms stability within +/-6g of last valid load before resuming!
+                // Dripper lifted: compute live beverage yield when a calibrated dripper is removed
+                // leaving the server on the scale. Holding steady for 2.0s automatically finishes,
+                // saves, and syncs the brew with zero button presses; setting the full rig back
+                // down within that window resumes cleanly.
                 if let Some(start_ms) = session.brew_start_ms {
                     session.elapsed_ms = (now - start_ms).clamp(0.0, MAX_BREW_DURATION_MS);
                 }
+                let mut auto_finished = false;
                 if session.brewer_weight_g > 0.0
+                    && session.peak_water_g >= AUTO_FINISH_MIN_WATER_G
                     && let Some(water_base) = session.water_baseline_raw_g
                 {
                     let signed_delta = raw_weight_g - water_base;
@@ -1428,38 +1437,64 @@ impl PourOverSessionManager {
                         session.beverage_g = Some(bev);
                         session.retained_g =
                             Some(round_tenth((session.peak_water_g - bev).max(0.0)));
+                        if session.yield_stability.update(
+                            now,
+                            bev,
+                            AUTO_FINISH_YIELD_STABLE_RANGE_G,
+                            AUTO_FINISH_YIELD_STABLE_MS,
+                        ) {
+                            if let Some(lift_ms) = session.lift_candidate_ms
+                                && let Some(start_ms) = session.brew_start_ms
+                            {
+                                session.elapsed_ms =
+                                    (lift_ms - start_ms).clamp(0.0, MAX_BREW_DURATION_MS);
+                            }
+                            session.active_pour = None;
+                            session.stage = "result".into();
+                            if !session.saved {
+                                session.saved = true;
+                                auto_record = Some(session.to_history_record("measured"));
+                            }
+                            auto_finished = true;
+                        }
                     } else {
+                        session.yield_stability.reset();
                         session.beverage_g = None;
                         session.retained_g = None;
                     }
                 } else {
+                    session.yield_stability.reset();
                     session.beverage_g = None;
                     session.retained_g = None;
                 }
-                let is_stable = session.stability.update(
-                    now,
-                    raw_weight_g,
-                    LIFT_RETURN_STABLE_RANGE_G,
-                    LIFT_RETURN_STABLE_MS,
-                );
-                session.stable = is_stable;
-                if is_stable
-                    && let Some(prev_load) = session.last_valid_load_raw_g
-                    && (raw_weight_g - prev_load).abs() <= LIFT_RETURN_MATCH_TOLERANCE_G
-                {
-                    // Full rig returned cleanly -> resume without triggering a phantom pour!
-                    session.lift_candidate_ms = None;
-                    session.beverage_g = None;
-                    session.retained_g = None;
-                    session.detector.reset();
-                    session.stability.reset();
-                    let all_done = !session.pour_targets.is_empty()
-                        && session.completed_target_count >= session.pour_targets.len();
-                    session.stage = if all_done {
-                        "drawdown".into()
-                    } else {
-                        "waiting".into()
-                    };
+
+                if !auto_finished {
+                    let is_stable = session.stability.update(
+                        now,
+                        raw_weight_g,
+                        LIFT_RETURN_STABLE_RANGE_G,
+                        LIFT_RETURN_STABLE_MS,
+                    );
+                    session.stable = is_stable;
+                    if is_stable
+                        && let Some(prev_load) = session.last_valid_load_raw_g
+                        && (raw_weight_g - prev_load).abs() <= LIFT_RETURN_MATCH_TOLERANCE_G
+                    {
+                        // Full rig returned cleanly -> resume without triggering a phantom pour!
+                        session.lift_candidate_ms = None;
+                        session.beverage_g = None;
+                        session.retained_g = None;
+                        session.detector.reset();
+                        session.stability.reset();
+                        session.yield_stability.reset();
+                        let all_done = !session.pour_targets.is_empty()
+                            && session.completed_target_count >= session.pour_targets.len();
+                        session.stage = if all_done {
+                            "drawdown".into()
+                        } else {
+                            "waiting".into()
+                        };
+                    }
                 }
                 Some(session.snapshot())
             } else {
@@ -1468,7 +1503,7 @@ impl PourOverSessionManager {
                 let signed_water_g = raw_weight_g - water_base;
                 let weight_g = signed_water_g.max(0.0);
 
-                // Detect abrupt lift once brewing has started (swirl, reposition, or mug lift).
+                // Detect abrupt lift once brewing has started (swirl, reposition, or dripper removal).
                 if session.brew_start_ms.is_some()
                     && (signed_water_g < session.peak_water_g - LIFT_DROP_THRESHOLD_G
                         || signed_water_g < -10.0)
@@ -1480,7 +1515,9 @@ impl PourOverSessionManager {
                     session.active_pour = None;
                     session.detector.reset();
                     session.stability.reset();
+                    session.yield_stability.reset();
                     if session.brewer_weight_g > 0.0
+                        && session.peak_water_g >= AUTO_FINISH_MIN_WATER_G
                         && let BrewWeightClass::Plausible(bev) = classify_brew_weight_candidate(
                             signed_water_g,
                             session.setup_weight_g(),
@@ -1490,6 +1527,12 @@ impl PourOverSessionManager {
                         session.beverage_g = Some(bev);
                         session.retained_g =
                             Some(round_tenth((session.peak_water_g - bev).max(0.0)));
+                        let _ = session.yield_stability.update(
+                            now,
+                            bev,
+                            AUTO_FINISH_YIELD_STABLE_RANGE_G,
+                            AUTO_FINISH_YIELD_STABLE_MS,
+                        );
                     } else {
                         session.beverage_g = None;
                         session.retained_g = None;
@@ -1604,10 +1647,16 @@ impl PourOverSessionManager {
                     }
                     Some(session.snapshot())
                 }
-            }
+            };
+            (snap, auto_record)
         };
 
-        if let Some(snap) = snap_opt {
+        if let Some(record) = auto_finish_record {
+            self.persist_record(app, record);
+            let final_snap = self.snapshot();
+            app.sio.emit("pour_over", &json!(final_snap));
+            app.community.tap_pour_over_snapshot(&final_snap);
+        } else if let Some(snap) = snap_opt {
             app.sio.emit("pour_over", &json!(snap));
             app.community.tap_pour_over_snapshot(&snap);
         }
