@@ -519,12 +519,16 @@ async fn pour_over_session_handles_zero_click_rig_dose_scaling_pouring_and_bever
         "Split pour at 94g/270g must stay on Pour 2 instead of skipping ahead"
     );
 
-    // 5. Simulate lifting brewer + wet grounds off server -> enters reversible `paused`.
+    // 5. Simulate lifting brewer + wet grounds off server -> enters reversible `paused`
+    //    and immediately computes live beverage yield (66g) + retained water (28g)!
     //    Leaves 66g beverage in 215g server -> raw scale reads 281g (delta = -50g vs 331g baseline;
     //    66g = -50g + 116g setup weight).
     app.pour_over_session
         .tick_scale_frame(&app, Some(split_end_t + 3000.0), 281.0, 0.0);
-    assert_eq!(app.pour_over_session.snapshot().stage, "paused");
+    let paused_snap = app.pour_over_session.snapshot();
+    assert_eq!(paused_snap.stage, "paused");
+    assert_eq!(paused_snap.beverage_g, Some(66.0));
+    assert_eq!(paused_snap.retained_g, Some(28.0));
 
     // 5b. Press Dial to finish unambiguously -> saves cleanly with measured beverage yield!
     let finished = call(&app, Method::POST, "/api/v2/pour-over/session/finish", "").await;

@@ -1411,9 +1411,30 @@ impl PourOverSessionManager {
                 Some(session.snapshot())
             } else if session.stage == "paused" {
                 // Reversible lift pause: keep elapsed clock running, freeze water_poured_g,
+                // compute live beverage yield whenever only the calibrated dripper is lifted,
                 // and require 500ms stability within +/-6g of last valid load before resuming!
                 if let Some(start_ms) = session.brew_start_ms {
                     session.elapsed_ms = (now - start_ms).clamp(0.0, MAX_BREW_DURATION_MS);
+                }
+                if session.brewer_weight_g > 0.0
+                    && let Some(water_base) = session.water_baseline_raw_g
+                {
+                    let signed_delta = raw_weight_g - water_base;
+                    if let BrewWeightClass::Plausible(bev) = classify_brew_weight_candidate(
+                        signed_delta,
+                        session.setup_weight_g(),
+                        session.peak_water_g,
+                    ) {
+                        session.beverage_g = Some(bev);
+                        session.retained_g =
+                            Some(round_tenth((session.peak_water_g - bev).max(0.0)));
+                    } else {
+                        session.beverage_g = None;
+                        session.retained_g = None;
+                    }
+                } else {
+                    session.beverage_g = None;
+                    session.retained_g = None;
                 }
                 let is_stable = session.stability.update(
                     now,
@@ -1428,6 +1449,8 @@ impl PourOverSessionManager {
                 {
                     // Full rig returned cleanly -> resume without triggering a phantom pour!
                     session.lift_candidate_ms = None;
+                    session.beverage_g = None;
+                    session.retained_g = None;
                     session.detector.reset();
                     session.stability.reset();
                     let all_done = !session.pour_targets.is_empty()
@@ -1457,6 +1480,20 @@ impl PourOverSessionManager {
                     session.active_pour = None;
                     session.detector.reset();
                     session.stability.reset();
+                    if session.brewer_weight_g > 0.0
+                        && let BrewWeightClass::Plausible(bev) = classify_brew_weight_candidate(
+                            signed_water_g,
+                            session.setup_weight_g(),
+                            session.peak_water_g,
+                        )
+                    {
+                        session.beverage_g = Some(bev);
+                        session.retained_g =
+                            Some(round_tenth((session.peak_water_g - bev).max(0.0)));
+                    } else {
+                        session.beverage_g = None;
+                        session.retained_g = None;
+                    }
                     session.stage = "paused".into();
                     Some(session.snapshot())
                 } else {
