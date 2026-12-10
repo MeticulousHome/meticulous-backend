@@ -3,17 +3,22 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use uuid::Uuid;
 
 use crate::app::App;
+use crate::pour_over_session::PourOverLiveState;
 use crate::unified_profiles::{self, BrewType};
 
 use super::crypto;
+use super::live_relay::{
+    LiveTapEvent, TAP_CAPACITY, is_active_espresso_status, is_active_pour_over_stage,
+};
 use super::state::{
     CommunityStatus, EnrollmentState, PersistentState, ProfileSlotBaseline, ProfileSyncState,
     QueuedShot, Storage,
@@ -70,6 +75,10 @@ pub struct CommunityService {
     wake: Arc<Notify>,
     doorbell_state_changed: Arc<Notify>,
     poll_override_ms: Option<u64>,
+    live_tap_tx: mpsc::Sender<LiveTapEvent>,
+    live_tap_rx: Mutex<Option<mpsc::Receiver<LiveTapEvent>>>,
+    espresso_tap_active: AtomicBool,
+    pour_over_tap_active: AtomicBool,
 }
 
 fn unix_now() -> i64 {
@@ -141,6 +150,8 @@ impl CommunityService {
             .build()
             .unwrap_or_default();
 
+        let (live_tap_tx, live_tap_rx) = mpsc::channel(TAP_CAPACITY);
+
         Arc::new(Self {
             api_base,
             has_explicit_api_base,
@@ -155,6 +166,10 @@ impl CommunityService {
             wake: Arc::new(Notify::new()),
             doorbell_state_changed: Arc::new(Notify::new()),
             poll_override_ms,
+            live_tap_tx,
+            live_tap_rx: Mutex::new(Some(live_tap_rx)),
+            espresso_tap_active: AtomicBool::new(false),
+            pour_over_tap_active: AtomicBool::new(false),
         })
     }
 
@@ -282,6 +297,48 @@ impl CommunityService {
             return None;
         }
         Some((ws_url, token, auth_id))
+    }
+
+    pub(crate) fn http_client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    /// Non-blocking, zero-allocation-when-idle tap for Espresso status frames.
+    pub fn tap_espresso_status(&self, status: &Value) {
+        let active = is_active_espresso_status(status);
+        let was_active = self.espresso_tap_active.swap(active, Ordering::Relaxed);
+        if active || was_active {
+            let _ = self.live_tap_tx.try_send(LiveTapEvent::Espresso(status.clone()));
+        }
+    }
+
+    /// Non-blocking, zero-allocation-when-idle tap for Pour-Over session frames.
+    pub fn tap_pour_over_snapshot(&self, snap: &PourOverLiveState) {
+        let active = is_active_pour_over_stage(snap);
+        let was_active = self.pour_over_tap_active.swap(active, Ordering::Relaxed);
+        if active || was_active {
+            let _ = self
+                .live_tap_tx
+                .try_send(LiveTapEvent::PourOver(Box::new(snap.clone())));
+        }
+    }
+
+    pub(crate) async fn live_relay_credentials(
+        &self,
+        _app: &App,
+    ) -> Option<(String, String, String, Option<String>)> {
+        let (connected, paused) = {
+            let rt = self.runtime.lock();
+            (rt.persistent.authorization_id.is_some(), rt.persistent.paused)
+        };
+        if !connected || paused {
+            return None;
+        }
+        let token = match self.ensure_token("profiles:sync").await {
+            Ok(t) => t,
+            Err(_) => self.ensure_token("shots:upload").await.ok()?,
+        };
+        Some((self.api_base.clone(), token, "Meticulous".into(), None))
     }
 
     fn machine_is_idle(&self, app: &App) -> bool {
@@ -1510,6 +1567,9 @@ impl CommunityService {
 /// brew upload, and bidirectional Espresso + Pour Over profile sync.
 pub async fn run_worker(app: Arc<App>) {
     tokio::spawn(super::doorbell::run_doorbell(app.clone()));
+    if let Some(live_rx) = app.community.live_tap_rx.lock().take() {
+        tokio::spawn(super::live_relay::run_live_relay(app.clone(), live_rx));
+    }
     let mut brew_rx = app.brew_events.subscribe();
     let mut profile_rx = app.profile_events.subscribe();
     let wake = app.community.wake.clone();

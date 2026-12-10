@@ -5,6 +5,7 @@
 
 pub mod crypto;
 pub mod doorbell;
+pub mod live_relay;
 pub mod service;
 pub mod state;
 
