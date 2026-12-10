@@ -713,3 +713,84 @@ async fn free_pour_manual_finish_persists_emits_brew_event_and_enqueues_communit
         "Completed Free Pour must enter Community upload queue"
     );
 }
+
+/// Regression test: lifting the brewer after a 1-second bump/weight spike in `ready`
+/// must NEVER auto-finish as a bogus 0:01 "BREW COMPLETE" shot, and pressing Back
+/// returns cleanly to Setup so the user can weigh coffee without getting stuck.
+#[tokio::test]
+async fn pour_over_short_bump_never_auto_finishes_as_one_second_brew() {
+    use crate::pour_over_session::{PourOverEquipmentContext, SyncedBrewer};
+
+    let (_dir, app) = app();
+    app.pour_over_session
+        .update_equipment(PourOverEquipmentContext {
+            brewers: vec![SyncedBrewer {
+                id: "brewer-v60".into(),
+                variant_id: None,
+                label: "V60 02".into(),
+                weight_g: 100.0,
+                wet_filter_offset_g: 0.0,
+                effective_weight_g: 100.0,
+                is_default: true,
+                weight_source: "measured".into(),
+                is_estimate: false,
+            }],
+            vessels: Vec::new(),
+            default_brewer_id: Some("brewer-v60".into()),
+            updated_at: None,
+        });
+
+    let started = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 15.0 }).to_string(),
+    )
+    .await;
+    assert_eq!(started.status_code(), 200);
+
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1000.0), 300.0, 0.0);
+    let armed = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "armReady": true }).to_string(),
+    )
+    .await;
+    assert_eq!(armed.status_code(), 200);
+
+    // Simulate putting 76g on the scale over 1 second (triggering PourStart), then lifting the brewer.
+    for step in 1..=5 {
+        app.pour_over_session.tick_scale_frame(
+            &app,
+            Some(1000.0 + (step as f64) * 200.0),
+            300.0 + (step as f64) * 15.2,
+            10.0,
+        );
+    }
+    // Lift brewer (~115g setup removed, leaving ~261g on scale -> signed_delta = -39g, plausible bev = 76g)
+    // and hold steady for 5 full seconds: must NOT auto-finish!
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(2200.0), 261.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(5000.0), 261.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(7500.0), 261.0, 0.0);
+
+    let snap = app.pour_over_session.snapshot();
+    assert_eq!(snap.stage, "paused");
+    assert_eq!(snap.beverage_g, None);
+    assert_eq!(snap.saved_file, None);
+
+    // Backing out from an accidental <5s pause returns cleanly to Setup (`waiting_for_rig`).
+    let back = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "backToPrep": true }).to_string(),
+    )
+    .await;
+    assert_eq!(back.status_code(), 200);
+    assert_eq!(json(&back)["stage"], "waiting_for_rig");
+}

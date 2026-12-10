@@ -43,6 +43,7 @@ const LIFT_RETURN_MATCH_TOLERANCE_G: f64 = 6.0;
 const AUTO_FINISH_YIELD_STABLE_MS: f64 = 2000.0;
 const AUTO_FINISH_YIELD_STABLE_RANGE_G: f64 = 0.8;
 const AUTO_FINISH_MIN_WATER_G: f64 = 20.0;
+const AUTO_FINISH_MIN_ELAPSED_MS: f64 = 15_000.0;
 const GUIDED_STOP_TOLERANCE_G: f64 = 3.0;
 const MAX_PLAUSIBLE_WATER_RISE_GPS: f64 = 15.0;
 const MAX_FILTER_INTERVAL_MS: f64 = 250.0;
@@ -1168,7 +1169,18 @@ impl PourOverSessionManager {
             let Some(session) = guard.session.as_mut() else {
                 return Err("No active Pour Over session".into());
             };
+            let lift_brew_elapsed_ms = session
+                .lift_candidate_ms
+                .zip(session.brew_start_ms)
+                .map_or(session.elapsed_ms, |(lift_ms, start_ms)| {
+                    (lift_ms - start_ms).max(0.0)
+                });
+            let can_back_to_prep_from_accidental_pause = req.back_to_prep == Some(true)
+                && session.stage == "paused"
+                && session.pours.is_empty()
+                && lift_brew_elapsed_ms < AUTO_FINISH_MIN_ELAPSED_MS;
             if session.brew_start_ms.is_some()
+                && !can_back_to_prep_from_accidental_pause
                 && (req.dose_g.is_some()
                     || req.brewer_id.is_some()
                     || req.prep_zero == Some(true)
@@ -1256,12 +1268,22 @@ impl PourOverSessionManager {
                 }
             }
 
-            // Explicit Back from Ready -> Setup
-            if req.back_to_prep == Some(true) && session.stage == "ready" {
+            // Explicit Back from Ready (or accidental <5s empty pause) -> Setup
+            if req.back_to_prep == Some(true)
+                && (session.stage == "ready" || can_back_to_prep_from_accidental_pause)
+            {
                 session.stage = "waiting_for_rig".into();
+                session.brew_start_ms = None;
+                session.elapsed_ms = 0.0;
+                session.peak_water_g = 0.0;
+                session.last_peak_filter_ms = None;
+                session.lift_candidate_ms = None;
+                session.beverage_g = None;
+                session.retained_g = None;
                 session.water_baseline_raw_g = None;
                 session.detector.reset();
                 session.stability.reset();
+                session.yield_stability.reset();
                 session.weight_g = session.raw_weight_g;
             }
 
@@ -1424,8 +1446,15 @@ impl PourOverSessionManager {
                     session.elapsed_ms = (now - start_ms).clamp(0.0, MAX_BREW_DURATION_MS);
                 }
                 let mut auto_finished = false;
+                let lift_brew_elapsed_ms = session
+                    .lift_candidate_ms
+                    .zip(session.brew_start_ms)
+                    .map_or(session.elapsed_ms, |(lift_ms, start_ms)| {
+                        (lift_ms - start_ms).max(0.0)
+                    });
                 if session.brewer_weight_g > 0.0
                     && session.peak_water_g >= AUTO_FINISH_MIN_WATER_G
+                    && lift_brew_elapsed_ms >= AUTO_FINISH_MIN_ELAPSED_MS
                     && let Some(water_base) = session.water_baseline_raw_g
                 {
                     let signed_delta = raw_weight_g - water_base;
@@ -1516,8 +1545,12 @@ impl PourOverSessionManager {
                     session.detector.reset();
                     session.stability.reset();
                     session.yield_stability.reset();
+                    let lift_brew_elapsed_ms = session
+                        .brew_start_ms
+                        .map_or(0.0, |start_ms| (now - start_ms).max(0.0));
                     if session.brewer_weight_g > 0.0
                         && session.peak_water_g >= AUTO_FINISH_MIN_WATER_G
+                        && lift_brew_elapsed_ms >= AUTO_FINISH_MIN_ELAPSED_MS
                         && let BrewWeightClass::Plausible(bev) = classify_brew_weight_candidate(
                             signed_water_g,
                             session.setup_weight_g(),
