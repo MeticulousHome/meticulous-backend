@@ -470,7 +470,7 @@ impl DbusMonitor {
         if APP_BUNDLE_STAGE_EVENTS.contains(&event.as_str()) {
             self.state.lock().app_bundle_marked = Some(Instant::now());
         }
-        self.app_update.evaluate();
+        self.app_update.on_event();
     }
 
     /// Whether the bundle RAUC is running is an app bundle.
@@ -649,7 +649,7 @@ impl DbusMonitor {
         self.os_update.mark_as_recovery_update(false);
         self.clean_possible_updater();
         // A stage that just ended may have left an update to ask about.
-        self.app_update.evaluate();
+        self.app_update.on_event();
         Ok(())
     }
 

@@ -67,6 +67,9 @@ pub(crate) struct State {
     pub firmware_running: Option<FirmwareVersion>,
     start_time: f64,
     pub is_idle: bool,
+    /// Since when the ESP has reported idle without a break; `None` until
+    /// the first idle status, so a silent ESP never counts as idle a while.
+    pub idle_since: Option<Instant>,
     pub enable_manufacturing: bool,
     is_first_normal_boot: bool,
     stable_start_timestamp: Option<f64>,
@@ -114,6 +117,7 @@ impl State {
             firmware_running: None,
             start_time: now_seconds(),
             is_idle: true,
+            idle_since: None,
             enable_manufacturing: false,
             is_first_normal_boot: false,
             stable_start_timestamp: None,
@@ -986,6 +990,16 @@ impl Machine {
 
     pub fn is_idle(&self) -> bool {
         self.state.lock().is_idle
+    }
+
+    /// How long the ESP has reported idle without a break; `None` while it
+    /// is busy or before its first idle status.
+    pub fn idle_for(&self) -> Option<Duration> {
+        let state = self.state.lock();
+        if !state.is_idle {
+            return None;
+        }
+        state.idle_since.map(|since| since.elapsed())
     }
 
     pub fn profile_ready(&self) -> bool {

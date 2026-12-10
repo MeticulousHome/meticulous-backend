@@ -2,7 +2,7 @@
 //! checks and effects.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use serialport::SerialPort;
@@ -332,6 +332,11 @@ fn handle_shot_data(app: &Arc<App>, data: esp::ShotData) {
     let mut effects = Vec::new();
     let (time_flag, retracting_extraction) = {
         let mut state = machine.state.lock();
+        if !is_idle {
+            state.idle_since = None;
+        } else if state.idle_since.is_none() {
+            state.idle_since = Some(Instant::now());
+        }
         state.is_idle = is_idle;
         let old_status = state.old_status.clone();
         let was_preparing = old_status == MachineStatus::CLOSING_VALVE;
@@ -663,4 +668,48 @@ fn python_bytes_repr(bytes: &[u8]) -> String {
     }
     out.push('\'');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::app;
+
+    /// A data frame as the firmware sends it, with `status` in its place.
+    fn data(status: &str) -> String {
+        format!(
+            "Data,0.00,0.00,0.00,S,21.93,{status},idle,none,0.00,none,0.00,false,0.00,none,0.00,none,0.00,Idle\n"
+        )
+    }
+
+    /// An app update the user wants "soon" starts only after the machine
+    /// has been idle a while (`app_update`'s settle), so it must not count a
+    /// silent ESP as idle, and every busy status must start the count anew
+    /// from the next idle one. Statuses are the firmware's
+    /// (`MachineStatus::IDLE`, `HEATING`).
+    #[tokio::test]
+    async fn idle_time_counts_from_the_last_busy_status() {
+        let (_dir, app) = app();
+        assert_eq!(app.machine.idle_for(), None, "no status yet");
+
+        handle_line(&app, &data(MachineStatus::IDLE));
+        assert!(app.machine.idle_for().is_some());
+        let first = app.machine.state.lock().idle_since;
+        handle_line(&app, &data(MachineStatus::IDLE));
+        assert_eq!(
+            app.machine.state.lock().idle_since,
+            first,
+            "still the same stretch"
+        );
+
+        handle_line(&app, &data(MachineStatus::HEATING));
+        assert_eq!(app.machine.idle_for(), None);
+        let busy_until = Instant::now();
+        handle_line(&app, &data(MachineStatus::IDLE));
+        let since = app.machine.state.lock().idle_since.expect("idle again");
+        assert!(
+            since >= busy_until,
+            "counted from the end of the busy status"
+        );
+    }
 }

@@ -17,6 +17,8 @@ pub mod responses {
     pub const UPDATE: &str = "Update";
     pub const SKIP: &str = "Skip";
     pub const ABORT: &str = "Abort";
+    pub const AT_0300: &str = "At 03:00";
+    pub const SOON: &str = "Soon";
 }
 
 pub type Callback = Arc<dyn Fn() + Send + Sync>;
