@@ -431,54 +431,108 @@ async fn pour_over_session_handles_zero_click_rig_dose_scaling_pouring_and_bever
     assert_eq!(u_json["pourTargets"][0]["stopWeightG"], 54.0);
     assert_eq!(u_json["pourTargets"][1]["stopWeightG"], 270.0);
 
-    // 3. Place prepped rig (215g Range Server + 98g V60 + 18g coffee = 331g) ->
-    //    auto-matches Range Server and auto-tares to `ready` with 0 clicks!
+    // 3. Place empty cup + dripper (313g) -> stays cleanly in `waiting_for_rig`
+    //    (NEVER blindly auto-tares an empty mug!).
     app.pour_over_session
-        .tick_scale_frame(&app, Some(1000.0), 331.2, 0.0);
+        .tick_scale_frame(&app, Some(1000.0), 313.0, 0.0);
     app.pour_over_session
-        .tick_scale_frame(&app, Some(1800.0), 331.0, 0.0);
+        .tick_scale_frame(&app, Some(1800.0), 313.0, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().stage, "waiting_for_rig");
+    assert_eq!(app.pour_over_session.snapshot().weight_g, 313.0);
+
+    // 3b. Press physical Tare button (`prepZero: true`) -> enters `weigh_coffee` at 0.0g,
+    //     pour 18.0g of coffee beans -> live weight 18.0g, then Press Dial (`armReady: true`)
+    //     captures atomic software baseline at 331.0g and enters `ready` at 0.0g water!
+    let zeroed = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "prepZero": true }).to_string(),
+    )
+    .await;
+    assert_eq!(zeroed.status_code(), 200);
+    assert_eq!(json(&zeroed)["stage"], "weigh_coffee");
+    assert_eq!(json(&zeroed)["weightG"], 0.0);
+
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1900.0), 331.0, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().weight_g, 18.0);
+
+    let armed = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "armReady": true }).to_string(),
+    )
+    .await;
+    assert_eq!(armed.status_code(), 200);
     let ready = app.pour_over_session.snapshot();
     assert_eq!(ready.stage, "ready");
+    assert_eq!(ready.weight_g, 0.0);
+    assert_eq!(ready.dose_g, 18.0);
     assert_eq!(ready.server_weight_g, Some(215.0));
     assert_eq!(ready.vessel_name.as_deref(), Some("Range Server"));
 
-    // 4. Simulate pour 1 (0g -> 54g) after scale tares to 0g.
+    // 4. Simulate pour 1 (raw scale 331g -> 385g = 54g water) with atomic software baseline!
     app.pour_over_session
-        .tick_scale_frame(&app, Some(2000.0), 0.0, 0.0);
+        .tick_scale_frame(&app, Some(2000.0), 331.0, 0.0);
     for step in 1..=54 {
         let t = 2000.0 + (step as f64) * 250.0;
-        let w_real = step as f64;
+        let w_raw = 331.0 + (step as f64);
         let f_real = if step < 54 { 4.0 } else { 0.0 };
         app.pour_over_session
-            .tick_scale_frame(&app, Some(t), w_real, f_real);
+            .tick_scale_frame(&app, Some(t), w_raw, f_real);
     }
     let end_t = 2000.0 + 54.0 * 250.0;
     // Settle for > 950ms to end pour 1.
     app.pour_over_session
-        .tick_scale_frame(&app, Some(end_t + 250.0), 54.0, 0.0);
+        .tick_scale_frame(&app, Some(end_t + 250.0), 385.0, 0.0);
     app.pour_over_session
-        .tick_scale_frame(&app, Some(end_t + 1400.0), 54.0, 0.0);
+        .tick_scale_frame(&app, Some(end_t + 1400.0), 385.0, 0.0);
     let after_p1 = app.pour_over_session.snapshot();
     assert_eq!(after_p1.stage, "waiting");
     assert_eq!(after_p1.pours.len(), 1);
     assert_eq!(after_p1.pours[0].water_g, 54.0);
+    assert_eq!(
+        after_p1.active_target.as_ref().map(|t| t.number),
+        Some(2),
+        "Pour 1 reached 54g target so active target advances to Pour 2"
+    );
 
-    // 5. Simulate lifting brewer + wet grounds off server (leaves 36g beverage in server:
-    //    tared scale reads 36 - (98 + 18) = -80g).
+    // 4b. Simulate a split pour on Pour 2 (only +40g -> 94g of 270g) and verify
+    //     active_target stays locked on Pour 2 (never jumps past it prematurely!).
+    for step in 1..=40 {
+        let t = end_t + 2000.0 + (step as f64) * 250.0;
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), 385.0 + (step as f64), 4.0);
+    }
+    let split_end_t = end_t + 2000.0 + 40.0 * 250.0;
     app.pour_over_session
-        .tick_scale_frame(&app, Some(end_t + 3000.0), -80.0, 0.0);
+        .tick_scale_frame(&app, Some(split_end_t + 250.0), 425.0, 0.0);
     app.pour_over_session
-        .tick_scale_frame(&app, Some(end_t + 6500.0), -80.0, 0.0);
-    assert_eq!(app.pour_over_session.snapshot().stage, "measuring");
-    app.pour_over_session
-        .tick_scale_frame(&app, Some(end_t + 7000.0), -80.0, 0.0);
-    app.pour_over_session
-        .tick_scale_frame(&app, Some(end_t + 8000.0), -80.0, 0.0);
+        .tick_scale_frame(&app, Some(split_end_t + 1400.0), 425.0, 0.0);
+    let after_split = app.pour_over_session.snapshot();
+    assert_eq!(after_split.pours.len(), 2);
+    assert_eq!(
+        after_split.active_target.as_ref().map(|t| t.number),
+        Some(2),
+        "Split pour at 94g/270g must stay on Pour 2 instead of skipping ahead"
+    );
 
+    // 5. Simulate lifting brewer + wet grounds off server -> enters reversible `paused`.
+    //    Leaves 66g beverage in 215g server -> raw scale reads 281g (delta = -50g vs 331g baseline;
+    //    66g = -50g + 116g setup weight).
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(split_end_t + 3000.0), 281.0, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().stage, "paused");
+
+    // 5b. Press Dial to finish unambiguously -> saves cleanly with measured beverage yield!
+    let finished = call(&app, Method::POST, "/api/v2/pour-over/session/finish", "").await;
+    assert_eq!(finished.status_code(), 200);
     let done = app.pour_over_session.snapshot();
     assert_eq!(done.stage, "result");
-    assert_eq!(done.beverage_g, Some(36.0));
-    assert_eq!(done.retained_g, Some(18.0));
+    assert_eq!(done.beverage_g, Some(66.0));
+    assert_eq!(done.retained_g, Some(28.0));
     assert!(done.saved_file.is_some());
 
     // Confirm `pour_over` Socket.IO event was emitted.
