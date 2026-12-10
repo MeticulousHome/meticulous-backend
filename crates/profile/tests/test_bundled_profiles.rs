@@ -6,6 +6,7 @@
 mod common;
 
 use common::{repo_file, repo_json};
+use md5::Digest;
 use profile::pour_over::pour_over_validator;
 use profile::profiles::{ESPRESSO_PROFILE_SCHEMA, espresso_validator};
 use profile::{ProgramSettings, ReferenceIds, prepare_for_esp32, validate_profile};
@@ -21,20 +22,16 @@ fn simple_profile_passes_the_backend_validation() {
 /// Regressions prevented: a bundled recommended default profile could fail
 /// schema validation, variable expansion, or ESP32 compilation when seeded on
 /// a fresh machine or selected from the Dial's '+' menu, or reference a
-/// missing default image / mismatched accent color.
-/// Expected values: `recommended_profiles.json` and `images/default/accent_colors.json`.
-/// Catches: invalid schema fields, unresolved `$variables`, missing default
-/// artwork hashes, duplicate IDs, or out-of-sync accent colors.
+/// missing recommended image / invalid accent color.
+/// Expected values: `recommended_profiles.json` and `images/recommended/*.png`.
+/// Catches: invalid schema fields, unresolved `$variables`, missing artwork
+/// hashes, duplicate IDs, or invalid accent hex colors.
 #[test]
-fn recommended_profiles_validate_compile_and_match_default_artworks() {
+fn recommended_profiles_validate_compile_and_match_bundled_artworks() {
     let recommended = repo_json("recommended_profiles.json");
     let profiles = recommended
         .as_array()
         .expect("recommended_profiles.json must be a JSON array");
-    let accent_colors = repo_json("images/default/accent_colors.json");
-    let accent_map = accent_colors
-        .as_object()
-        .expect("accent_colors.json must be a JSON object");
 
     let names: Vec<&str> = profiles
         .iter()
@@ -50,6 +47,20 @@ fn recommended_profiles_validate_compile_and_match_default_artworks() {
             "Light Roast Filter",
         ]
     );
+
+    let mut bundled_md5_images = std::collections::HashSet::new();
+    for entry in std::fs::read_dir(repo_file("images/recommended")).expect("images/recommended dir")
+    {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("png") {
+            let bytes = std::fs::read(&path).expect("read png");
+            let hex: String = md5::Md5::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            bundled_md5_images.insert(format!("{hex}.png"));
+        }
+    }
 
     let mut seen_ids = std::collections::HashSet::new();
     let mut reference_ids = ReferenceIds::default();
@@ -69,16 +80,18 @@ fn recommended_profiles_validate_compile_and_match_default_artworks() {
         let filename = image
             .strip_prefix("/api/v1/profile/image/")
             .unwrap_or_else(|| panic!("profile {id} image must use local image route: {image}"));
-        let expected_color = accent_map
-            .get(filename)
-            .and_then(Value::as_str)
-            .unwrap_or_else(|| {
-                panic!("profile {id} image {filename} missing from accent_colors.json")
-            });
-        assert_eq!(
-            entry["display"]["accentColor"].as_str(),
-            Some(expected_color),
-            "profile {id} accentColor must match accent_colors.json"
+        assert!(
+            bundled_md5_images.contains(filename),
+            "profile {id} image {filename} does not match any PNG in images/recommended/"
+        );
+        let accent = entry["display"]["accentColor"]
+            .as_str()
+            .expect("display.accentColor");
+        assert!(
+            accent.len() == 7
+                && accent.starts_with('#')
+                && accent[1..].bytes().all(|b| b.is_ascii_hexdigit()),
+            "profile {id} accentColor must be a #RRGGBB hex color, got {accent}"
         );
     }
 }

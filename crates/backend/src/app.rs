@@ -156,6 +156,7 @@ impl App {
             env.paths.profiles.clone(),
             env.paths.images.clone(),
             env.paths.default_images.clone(),
+            env.paths.recommended_images.clone(),
             config.clone(),
             sio.clone(),
         );

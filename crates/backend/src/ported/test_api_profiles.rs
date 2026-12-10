@@ -222,6 +222,7 @@ impl Fx {
             )
             .expect("copy accent colors");
             env.paths.default_images = defaults;
+            env.paths.recommended_images = user.join("recommended-images");
         });
         std::fs::create_dir_all(&app.env.paths.profiles).expect("mkdir profiles");
         app.config
@@ -1751,7 +1752,21 @@ async fn fresh_machine_seeds_recommended_profiles_once_without_cluttering_existi
         json!("b82b16e1-7c6d-4b2a-9a43-1a5f42a01001")
     );
 
-    // Deleting a seeded profile sticks across reboots (a second init).
+    // Every seeded recommended profile's artwork is served from /profile/image/
+    // and survives deleting the profile (so Dial's '+' Defaults menu stays intact).
+    let ristretto_image = list[0]["display"]["image"]
+        .as_str()
+        .expect("ristretto image URL")
+        .to_string();
+    assert_eq!(
+        call(&app, Method::GET, &ristretto_image, "")
+            .await
+            .status_code(),
+        200
+    );
+
+    // Deleting a seeded profile sticks across reboots (a second init), while
+    // its recommended artwork remains available for /profile/defaults.
     let deleted = call(
         &app,
         Method::DELETE,
@@ -1760,6 +1775,12 @@ async fn fresh_machine_seeds_recommended_profiles_once_without_cluttering_existi
     )
     .await;
     assert_eq!(deleted.status_code(), 200);
+    assert_eq!(
+        call(&app, Method::GET, &ristretto_image, "")
+            .await
+            .status_code(),
+        200
+    );
     app.profiles.init(&app);
     let after_reboot =
         crate::testing::json(&call(&app, Method::GET, "/api/v1/profile/list", "").await);

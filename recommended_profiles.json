@@ -8,8 +8,8 @@
     "temperature": 86,
     "final_weight": 27,
     "display": {
-      "image": "/api/v1/profile/image/ead0615ce86b2596e9c310494c4cd542.png",
-      "accentColor": "#F86028",
+      "image": "/api/v1/profile/image/263c941f35af71109fbb89b4d6d6f3f0.png",
+      "accentColor": "#A85328",
       "shortDescription": "Simple · 1.0 mL/s flow · 86°C · 1:1.5 ratio (27g)",
       "description": "Syrupy, concentrated ristretto built on the Simple constant-flow profile. Targets 1.0 mL/s at 86°C for a 1:1.5 ratio (27g from an 18g dose)."
     },
@@ -47,8 +47,14 @@
         "dynamics": {
           "over": "time",
           "points": [
-            [0, "$flow_Fill Rate"],
-            [3, "$flow_Fill Rate"]
+            [
+              0,
+              "$flow_Fill Rate"
+            ],
+            [
+              3,
+              "$flow_Fill Rate"
+            ]
           ],
           "interpolation": "linear"
         },
@@ -86,8 +92,14 @@
         "dynamics": {
           "over": "time",
           "points": [
-            [0, "$flow_Constant Flow"],
-            [45, "$flow_Constant Flow"]
+            [
+              0,
+              "$flow_Constant Flow"
+            ],
+            [
+              45,
+              "$flow_Constant Flow"
+            ]
           ],
           "interpolation": "linear"
         },
@@ -111,8 +123,8 @@
     "temperature": 88,
     "final_weight": 39.6,
     "display": {
-      "image": "/api/v1/profile/image/a9e3d93bcedde1adf4036a071627c6e4.png",
-      "accentColor": "#708860",
+      "image": "/api/v1/profile/image/b1af9122d6e207523dc2b722e21285dd.png",
+      "accentColor": "#7A553B",
       "shortDescription": "Simple · 1.8 mL/s flow · 88°C · 1:2.2 ratio (39.6g)",
       "description": "Smooth, chocolate-forward dark roast built on the Simple constant-flow profile. Targets 1.8 mL/s at 88°C for a 1:2.2 ratio (39.6g from an 18g dose)."
     },
@@ -150,8 +162,14 @@
         "dynamics": {
           "over": "time",
           "points": [
-            [0, "$flow_Fill Rate"],
-            [3, "$flow_Fill Rate"]
+            [
+              0,
+              "$flow_Fill Rate"
+            ],
+            [
+              3,
+              "$flow_Fill Rate"
+            ]
           ],
           "interpolation": "linear"
         },
@@ -189,8 +207,14 @@
         "dynamics": {
           "over": "time",
           "points": [
-            [0, "$flow_Constant Flow"],
-            [45, "$flow_Constant Flow"]
+            [
+              0,
+              "$flow_Constant Flow"
+            ],
+            [
+              45,
+              "$flow_Constant Flow"
+            ]
           ],
           "interpolation": "linear"
         },
@@ -214,8 +238,8 @@
     "temperature": 90,
     "final_weight": 41.4,
     "display": {
-      "image": "/api/v1/profile/image/da0d9aa8f71d9c6e43c9f65f87994e1b.png",
-      "accentColor": "#E85840",
+      "image": "/api/v1/profile/image/8049ce595c736ada3258169561e5df5b.png",
+      "accentColor": "#B86F40",
       "shortDescription": "Simple · 2.5 mL/s flow · 90°C · 1:2.3 ratio (41.4g)",
       "description": "Balanced, sweet medium roast built on the Simple constant-flow profile. Targets 2.5 mL/s at 90°C for a 1:2.3 ratio (41.4g from an 18g dose)."
     },
@@ -253,8 +277,14 @@
         "dynamics": {
           "over": "time",
           "points": [
-            [0, "$flow_Fill Rate"],
-            [3, "$flow_Fill Rate"]
+            [
+              0,
+              "$flow_Fill Rate"
+            ],
+            [
+              3,
+              "$flow_Fill Rate"
+            ]
           ],
           "interpolation": "linear"
         },
@@ -292,8 +322,14 @@
         "dynamics": {
           "over": "time",
           "points": [
-            [0, "$flow_Constant Flow"],
-            [45, "$flow_Constant Flow"]
+            [
+              0,
+              "$flow_Constant Flow"
+            ],
+            [
+              45,
+              "$flow_Constant Flow"
+            ]
           ],
           "interpolation": "linear"
         },
@@ -317,8 +353,8 @@
     "temperature": 92,
     "final_weight": 54,
     "display": {
-      "image": "/api/v1/profile/image/45e3f4a17b80c24ee868a02e2e53d9e1.png",
-      "accentColor": "#C83028",
+      "image": "/api/v1/profile/image/e9b41e4dcbaea58dd5c28e0add895be5.png",
+      "accentColor": "#D98C45",
       "shortDescription": "Low Contact · 4 mL/s max flow · 92°C · 1:3.0 ratio (54g)",
       "description": "Clarity and sweetness for light roasts built on Low Contact. Caps extraction flow at 4 mL/s at 92°C for a juicy 1:3.0 ratio (54g from an 18g dose)."
     },
@@ -345,7 +381,10 @@
         "dynamics": {
           "over": "time",
           "points": [
-            [0, 100]
+            [
+              0,
+              100
+            ]
           ],
           "interpolation": "linear"
         },
@@ -366,7 +405,10 @@
         "dynamics": {
           "over": "time",
           "points": [
-            [0, 0]
+            [
+              0,
+              0
+            ]
           ],
           "interpolation": "linear"
         },
@@ -398,7 +440,10 @@
         "dynamics": {
           "over": "time",
           "points": [
-            [0, "$pressure_2"]
+            [
+              0,
+              "$pressure_2"
+            ]
           ],
           "interpolation": "linear"
         },
@@ -415,8 +460,8 @@
     "temperature": 82,
     "final_weight": 100,
     "display": {
-      "image": "/api/v1/profile/image/fbbc8c1a9bd96549f924c9f37e63a501.png",
-      "accentColor": "#902858",
+      "image": "/api/v1/profile/image/9adc8a9bb90ae664e494f509af4ea1e3.png",
+      "accentColor": "#C4844E",
       "shortDescription": "MetOx · Tea-like clarity · 82°C · 100g filter shot",
       "description": "Vibrant, tea-like filter shot built on MetOx. Gentle puck saturation followed by a high-flow percolation ramp at 82°C to 100g."
     },
@@ -437,8 +482,14 @@
         "dynamics": {
           "over": "time",
           "points": [
-            [0, 0],
-            [1, 0]
+            [
+              0,
+              0
+            ],
+            [
+              1,
+              0
+            ]
           ],
           "interpolation": "linear"
         },
@@ -459,9 +510,18 @@
         "dynamics": {
           "over": "time",
           "points": [
-            [0, 19.9],
-            [7.2, 61.8],
-            [25, 100]
+            [
+              0,
+              19.9
+            ],
+            [
+              7.2,
+              61.8
+            ],
+            [
+              25,
+              100
+            ]
           ],
           "interpolation": "curve"
         },
@@ -487,8 +547,14 @@
         "dynamics": {
           "over": "time",
           "points": [
-            [0, 6],
-            [1, 6]
+            [
+              0,
+              6
+            ],
+            [
+              1,
+              6
+            ]
           ],
           "interpolation": "linear"
         },

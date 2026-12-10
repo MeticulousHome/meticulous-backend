@@ -66,7 +66,8 @@ RUN chmod 755 /pkg/DEBIAN/postinst /pkg/usr/bin/meticulous-backend /pkg/usr/bin/
 # Paths the machine image uses: its met-config wrapper and its smoke report run
 # /opt/meticulous-venv/bin/python3, which the Python package provided.
 RUN mkdir -p opt/meticulous-venv/bin opt/meticulous-backend/api/web_ui \
-        opt/meticulous-backend/images/default opt/meticulous-backend/sounds \
+        opt/meticulous-backend/images/default opt/meticulous-backend/images/recommended \
+        opt/meticulous-backend/sounds \
     && ln -s /usr/bin/python3 opt/meticulous-venv/bin/python3
 COPY packaging/met-config.py /pkg/opt/meticulous-backend/met-config.py
 
@@ -74,6 +75,7 @@ COPY packaging/met-config.py /pkg/opt/meticulous-backend/met-config.py
 COPY UI_timezones.json simple_profile.json recommended_profiles.json /pkg/opt/meticulous-backend/
 COPY sounds/ /pkg/opt/meticulous-backend/sounds/
 COPY images/default/*.png images/default/accent_colors.json /pkg/opt/meticulous-backend/images/default/
+COPY images/recommended/*.png /pkg/opt/meticulous-backend/images/recommended/
 
 RUN mkdir -p /out && dpkg-deb --build --root-owner-group /pkg /out/meticulous-backend_${VERSION}_${ARCH}.deb
 # Not installed: the debug file that symbolicates this package's binary.

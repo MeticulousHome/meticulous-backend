@@ -31,6 +31,8 @@ pub struct Paths {
     /// The package's default profile images; their `accent_colors.json` is
     /// also built in (`bundled`).
     pub default_images: PathBuf,
+    /// The package's artwork for the bundled recommended default profiles.
+    pub recommended_images: PathBuf,
     pub user_sounds: PathBuf,
     /// The package's sound themes; the default theme's `config.json` is also
     /// built in (`bundled`).
@@ -228,6 +230,9 @@ impl Env {
             default_images: var("DEFAULT_IMAGES")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| package_root.join("images/default")),
+            recommended_images: var("RECOMMENDED_IMAGES")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| package_root.join("images/recommended")),
             user_sounds: path("USER_SOUNDS", "/meticulous-user/sounds"),
             system_sounds: var("SYSTEM_SOUNDS")
                 .map(PathBuf::from)
@@ -312,6 +317,7 @@ impl Env {
                 pour_over_profiles: user.join("pour-over-profiles"),
                 images: user.join("profile-images"),
                 default_images: repo.join("images/default"),
+                recommended_images: repo.join("images/recommended"),
                 user_sounds: user.join("sounds"),
                 system_sounds: repo.join("sounds"),
                 reports: user.join("reports"),
