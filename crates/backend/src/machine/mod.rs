@@ -10,6 +10,7 @@
 //! of one message are never interleaved with another's.
 
 pub mod emulator;
+pub(crate) mod flash_hold;
 pub mod link;
 mod reader;
 
@@ -49,6 +50,31 @@ const STABLE_TIME_THRESHOLD: f64 = 2.0;
 
 pub use esp::encode::{ALLOWED_BACKEND_ACTIONS, ALLOWED_ESP_ACTIONS};
 
+/// Clears `stop_comm` when a flash ends, a panic in it included.
+struct Flashing<'a>(&'a AtomicBool);
+
+impl Drop for Flashing<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+/// The line an automatic flash starts with. The app-update installer and its
+/// bench checks look for "outdated, upgrading" to know a flash started, so it
+/// is written when one starts, never when one is put off.
+pub(crate) fn log_firmware_upgrade(running: Option<&FirmwareVersion>) {
+    match running {
+        Some(running) => tracing::info!(
+            "Firmware {}-{} is outdated, upgrading",
+            running.release,
+            running.extra_commits
+        ),
+        // Deliberate fix: Python raises AttributeError here, ending the
+        // UART thread, when the running version did not parse.
+        None => tracing::info!("Firmware of unknown version is outdated, upgrading"),
+    }
+}
+
 /// The machine's last known state, as the rest of the backend reads it.
 pub(crate) struct State {
     pub info_ready: bool,
@@ -70,6 +96,12 @@ pub(crate) struct State {
     /// Since when the ESP has reported idle without a break; `None` until
     /// the first idle status, so a silent ESP never counts as idle a while.
     pub idle_since: Option<Instant>,
+    /// What the ESP32 reported since the backend started or it last booted.
+    pub(crate) activity: flash_hold::Activity,
+    /// The automatic flash put off until the machine rests.
+    pub(crate) flash_hold: Option<flash_hold::Hold>,
+    /// SIGTERM came: no flash starts any more.
+    stopping: bool,
     pub enable_manufacturing: bool,
     is_first_normal_boot: bool,
     stable_start_timestamp: Option<f64>,
@@ -118,6 +150,9 @@ impl State {
             start_time: now_seconds(),
             is_idle: true,
             idle_since: None,
+            activity: flash_hold::Activity::default(),
+            flash_hold: None,
+            stopping: false,
             enable_manufacturing: false,
             is_first_normal_boot: false,
             stable_start_timestamp: None,
@@ -144,7 +179,11 @@ pub struct Machine {
     pub emulated: bool,
     backend: BackendMode,
     link: Mutex<Option<EspLink>>,
+    /// Set while a flash writes the ESP32: nothing is written to it or read
+    /// from it meanwhile.
     stop_comm: AtomicBool,
+    /// Held for a whole flash: one at a time.
+    flash_lock: Mutex<()>,
     pub(crate) state: Mutex<State>,
     pub(crate) energy: Mutex<EnergyCalculator>,
     /// Bumped whenever the device UUID retry timer is cancelled, so a timer
@@ -173,6 +212,7 @@ impl Machine {
             backend,
             link: Mutex::new(None),
             stop_comm: AtomicBool::new(false),
+            flash_lock: Mutex::new(()),
             state: Mutex::new(State::new(0.0)),
             energy: Mutex::new(EnergyCalculator::motor()),
             uuid_timer_generation: AtomicU64::new(0),
@@ -450,10 +490,15 @@ impl Machine {
     }
 
     fn connected(&self) -> bool {
+        // A flash holds the link for as long as it writes: answer without
+        // waiting for it, or a settings request blocks a runtime worker.
+        if self.stop_comm.load(Ordering::Relaxed) {
+            return false;
+        }
         let linked = self.link.lock().is_some();
         #[cfg(test)]
         let linked = linked || self.recording_port.lock().is_some();
-        !self.stop_comm.load(Ordering::Relaxed) && linked
+        linked
     }
 
     fn action_unchecked(&self, action: &str) {
@@ -588,32 +633,90 @@ impl Machine {
     }
 
     /// `startUpdate`: flash the firmware in `UPDATE_PATH`; the error text
-    /// when it failed.
+    /// when it failed. Ends a held flash (`flash_hold`).
     pub fn start_update(&self, app: &App) -> Option<String> {
-        let (available, previous) = {
-            let s = self.state.lock();
-            (
-                s.firmware_available_string.clone(),
-                s.esp_info.as_ref().map(|i| i.firmware_v.clone()),
-            )
-        };
-        let now = self.monotonic();
-        let diagnostics = self.state.lock().observability.begin_update(
-            available.as_deref(),
-            previous.as_deref(),
-            now,
-        );
-        self.report_esp_diagnostics(app, diagnostics);
-        self.stop_comm.store(true, Ordering::Relaxed);
-        self.state.lock().esp_restart_request = true;
+        self.update_firmware(app, false)
+    }
 
-        let result = {
+    /// The automatic flash held until the machine rested, if it is still
+    /// due: the setting, the firmware file or the running version may have
+    /// changed while it waited. Nothing when another flash ended the hold.
+    pub(crate) fn start_held_update(&self, app: &App) {
+        self.update_firmware(app, true);
+    }
+
+    fn update_firmware(&self, app: &App, held: bool) -> Option<String> {
+        // Deliberate fix: in the Python a second `startUpdate` (an upload
+        // during an automatic flash) runs at the same time as the first, on
+        // the same port, and the first one's `finally` clears
+        // `_stopESPcomm` while the second still writes, so the reader reads
+        // the port espflash writes. Here the second waits for the first.
+        let _one_at_a_time = self.flash_lock.lock();
+        let disallowed = app
+            .config
+            .get_bool(keys::USER, keys::DISALLOW_FIRMWARE_FLASHING);
+        let now = self.monotonic();
+        let begun = {
+            let mut state = self.state.lock();
+            let hold = state.flash_hold.take();
+            if state.stopping || flash_hold::term_requested() {
+                None
+            } else if held
+                && (hold.is_none()
+                    || !esp::should_start_firmware_update(
+                        state.firmware_available.as_ref(),
+                        state.firmware_running.as_ref(),
+                        state.observability.update_in_progress(),
+                        disallowed,
+                    ))
+            {
+                return None;
+            } else {
+                let available = state.firmware_available_string.clone();
+                let previous = state.esp_info.as_ref().map(|i| i.firmware_v.clone());
+                let diagnostics = state.observability.begin_update(
+                    available.as_deref(),
+                    previous.as_deref(),
+                    now,
+                );
+                // Set under the state lock, where SIGTERM looks for it
+                // (`stop_flashing`).
+                self.stop_comm.store(true, Ordering::Relaxed);
+                state.esp_restart_request = true;
+                Some((
+                    diagnostics,
+                    state.firmware_running.clone(),
+                    Flashing(&self.stop_comm),
+                ))
+            }
+        };
+        let Some((diagnostics, running, flashing)) = begun else {
+            tracing::warn!("Not flashing the ESP32: the backend is stopping");
+            return Some("the backend is stopping".to_string());
+        };
+        if held {
+            log_firmware_upgrade(running.as_ref());
+        }
+        self.report_esp_diagnostics(app, diagnostics);
+
+        let (reset, result) = {
             let mut link = self.link.lock();
             match link.as_mut() {
-                None => Err("Cannot update firmare!".to_string()),
+                None => (false, Err("Cannot update firmare!".to_string())),
                 Some(link) => flash(app, link),
             }
         };
+        if reset {
+            // Deliberate change: the Python kept the old firmware's info
+            // until the ESP32's boot banner, read a moment after the flash
+            // gives the port back, so `/smoke-validation` showed the old
+            // firmware answering with the flash over. The app-update
+            // installer would take that for the end of the new firmware's
+            // boot. The banner clears the same.
+            let mut state = self.state.lock();
+            state.info_ready = false;
+            state.esp_info = None;
+        }
         let error = match result {
             Ok(()) => {
                 self.state
@@ -632,7 +735,7 @@ impl Machine {
                 Some(error)
             }
         };
-        self.stop_comm.store(false, Ordering::Relaxed);
+        drop(flashing);
         {
             let mut state = self.state.lock();
             state.esp_restart_request = state.observability.phase.value() != "normal";
@@ -1002,6 +1105,33 @@ impl Machine {
         state.idle_since.map(|since| since.elapsed())
     }
 
+    /// An automatic flash waits for the machine to rest (`flash_hold`).
+    pub fn firmware_flash_held(&self) -> bool {
+        self.state.lock().flash_hold.is_some()
+    }
+
+    /// A flash writes the ESP32 right now. Not the ESP32's boot after it:
+    /// that shows as `info_ready` false until its next ESPInfo.
+    pub fn flashing_firmware(&self) -> bool {
+        self.stop_comm.load(Ordering::Relaxed)
+    }
+
+    /// SIGTERM: start no flash from now on, and wait up to `limit` for one
+    /// that writes the ESP32. False when it still writes.
+    pub(crate) fn stop_flashing(&self, limit: Duration) -> bool {
+        // `update_firmware` sets `stop_comm` under this lock: it either
+        // started before, and shows here, or it sees `stopping`.
+        self.state.lock().stopping = true;
+        let deadline = Instant::now() + limit;
+        while self.stop_comm.load(Ordering::Relaxed) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        true
+    }
+
     pub fn profile_ready(&self) -> bool {
         self.state.lock().profile_ready
     }
@@ -1029,13 +1159,17 @@ impl Machine {
 
 /// `serial.flasher.flash`: the board's bootloader reset, the flash, a reset
 /// back into the firmware, the baud rate restored.
-fn flash(app: &App, link: &mut EspLink) -> Result<(), String> {
+/// Whether it reset the ESP32, and how the flash went.
+fn flash(app: &App, link: &mut EspLink) -> (bool, Result<(), String>) {
     if app.env.hooks.esp_uart.is_some() {
-        return Err("firmware updates are not available in the boot harness".into());
+        return (
+            false,
+            Err("firmware updates are not available in the boot harness".into()),
+        );
     }
     if link.kind != LinkKind::Fika && link.kind != LinkKind::Usb {
         tracing::info!("Emulated ESP32 cannot be updated");
-        return Ok(());
+        return (false, Ok(()));
     }
     link.reset(true);
     let result = match link.flash_port() {
@@ -1047,7 +1181,7 @@ fn flash(app: &App, link: &mut EspLink) -> Result<(), String> {
     // esptool cannot reset the Fika board, so it is always reset by hand.
     link.reset(false);
     link.set_baud_rate(link::BAUDRATE);
-    result
+    (true, result)
 }
 
 /// `generate_random_serial`: `999` and five digits.
