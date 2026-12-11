@@ -424,6 +424,7 @@ mod tests {
                 prep_coffee_g: Some(15.0),
                 prep_suspicious_hardware: false,
                 prep_auto_arm_progress: 0.0,
+                pause_auto_save_sec: Some(12),
             }),
         ));
         samples.push((
