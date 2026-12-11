@@ -34,7 +34,8 @@ use crate::pour_over_session::PourOverLiveState;
 pub const TAP_CAPACITY: usize = 32;
 const WS_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 const HTTP_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
-const PRE_EXTRACT_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+const PRE_EXTRACT_WS_INTERVAL: Duration = Duration::from_secs(2);
+const PRE_EXTRACT_HTTP_INTERVAL: Duration = Duration::from_secs(5);
 const PRE_EXTRACT_BREAKER_COOLDOWN: Duration = Duration::from_secs(30);
 const KEYFRAME_INTERVAL: Duration = Duration::from_secs(3);
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
@@ -185,12 +186,23 @@ impl DirectWsHandle {
     }
 }
 
+/// Optional metadata sent on initial `open_stream` so Community can send a
+/// single push notification when a shot starts heating.
+#[derive(Debug, Clone)]
+struct OpenStreamNotifyMeta {
+    profile_name: String,
+    target_temp_c: Option<f64>,
+    current_temp_c: Option<f64>,
+    stage_name: Option<String>,
+}
+
 /// Spawns a completely non-blocking background handshake to mint an ephemeral
 /// 256-bit `streamTopic` and connect directly to Supabase Realtime over WSS.
 fn spawn_direct_ws_opener(
     app: Arc<App>,
     session_id: String,
     brew_type: &'static str,
+    notify_meta: Option<OpenStreamNotifyMeta>,
 ) -> watch::Receiver<Option<DirectWsHandle>> {
     let (ready_tx, ready_rx) = watch::channel(None);
     tokio::spawn(async move {
@@ -200,11 +212,24 @@ fn spawn_direct_ws_opener(
             return;
         };
         let url = format!("{api_base}/api/machine-uploads/v1/live-state");
-        let open_body = json!({
+        let mut open_body = json!({
             "action": "open_stream",
             "sessionId": session_id,
             "brewType": brew_type,
         });
+        if let (Some(meta), Some(obj)) = (notify_meta, open_body.as_object_mut()) {
+            obj.insert("notify".into(), json!(true));
+            obj.insert("profileName".into(), json!(meta.profile_name));
+            if let Some(t) = meta.target_temp_c {
+                obj.insert("targetTempC".into(), json!(t));
+            }
+            if let Some(c) = meta.current_temp_c {
+                obj.insert("currentTempC".into(), json!(c));
+            }
+            if let Some(stage) = meta.stage_name {
+                obj.insert("stageName".into(), json!(stage));
+            }
+        }
         let Ok(body_bytes) = serde_json::to_vec(&open_body) else {
             return;
         };
@@ -365,6 +390,7 @@ struct ActiveEspressoRelay {
     profile_name: String,
     target_weight_g: Option<f64>,
     target_temp_c: Option<f64>,
+    current_temp_c: Option<f64>,
     stage_names: Vec<String>,
     last_state: String,
     last_stage_name: Option<String>,
@@ -569,18 +595,38 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                             let state_str = status.get("state").and_then(Value::as_str).unwrap_or("brewing").to_string();
                             let stage_name = status.get("name").and_then(Value::as_str).map(|s| s.trim().to_string());
                             let extracting = status.get("extracting").and_then(Value::as_bool).unwrap_or(false);
+                            let live_temp_c = status
+                                .get("sensors")
+                                .and_then(|s| opt_json_f64(s, "t"))
+                                .filter(|v| *v > 0.0 && *v < 150.0);
+                            let live_target_temp_c = status
+                                .get("setpoints")
+                                .and_then(|s| opt_json_f64(s, "temperature"))
+                                .filter(|v| *v > 0.0 && *v < 150.0);
 
                             let relay = espresso.get_or_insert_with(|| {
-                                let (target_weight_g, target_temp_c, stage_names) = read_loaded_profile_hints(&app);
+                                let (target_weight_g, hint_target_temp_c, stage_names) = read_loaded_profile_hints(&app);
+                                let resolved_target_temp = live_target_temp_c.or(hint_target_temp_c);
                                 let session_id = format!("esp-{}", Uuid::new_v4());
-                                let ws_rx = spawn_direct_ws_opener(app.clone(), session_id.clone(), "espresso");
+                                let ws_rx = spawn_direct_ws_opener(
+                                    app.clone(),
+                                    session_id.clone(),
+                                    "espresso",
+                                    Some(OpenStreamNotifyMeta {
+                                        profile_name: profile_name.clone(),
+                                        target_temp_c: resolved_target_temp,
+                                        current_temp_c: live_temp_c,
+                                        stage_name: stage_name.clone(),
+                                    }),
+                                );
                                 ActiveEspressoRelay {
                                     session_id,
                                     seq: 0,
                                     profile_id: profile_id.clone(),
                                     profile_name: profile_name.clone(),
                                     target_weight_g,
-                                    target_temp_c,
+                                    target_temp_c: resolved_target_temp,
+                                    current_temp_c: live_temp_c,
                                     stage_names,
                                     last_state: state_str.clone(),
                                     last_stage_name: stage_name.clone(),
@@ -588,8 +634,8 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                     elapsed_ms,
                                     ring: Vec::with_capacity(64),
                                     pending_batch: Vec::with_capacity(MAX_BATCH_SAMPLES),
-                                    last_flush: now - PRE_EXTRACT_FLUSH_INTERVAL,
-                                    last_keyframe: now - KEYFRAME_INTERVAL,
+                                    last_flush: now - PRE_EXTRACT_HTTP_INTERVAL,
+                                    last_keyframe: now - PRE_EXTRACT_HTTP_INTERVAL,
                                     dirty_stage: true,
                                     breaker_cooldown_until: None,
                                     ws_rx,
@@ -607,7 +653,17 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                 relay.pending_batch.clear();
                                 relay.session_id = format!("esp-{}", Uuid::new_v4());
                                 relay.seq = 0;
-                                relay.ws_rx = spawn_direct_ws_opener(app.clone(), relay.session_id.clone(), "espresso");
+                                relay.ws_rx = spawn_direct_ws_opener(
+                                    app.clone(),
+                                    relay.session_id.clone(),
+                                    "espresso",
+                                    Some(OpenStreamNotifyMeta {
+                                        profile_name: profile_name.clone(),
+                                        target_temp_c: live_target_temp_c.or(relay.target_temp_c),
+                                        current_temp_c: live_temp_c,
+                                        stage_name: stage_name.clone(),
+                                    }),
+                                );
                                 relay.consecutive_failures.store(0, Ordering::Relaxed);
                                 relay.breaker_tripped.store(false, Ordering::Relaxed);
                             }
@@ -635,12 +691,19 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                         app.clone(),
                                         relay.session_id.clone(),
                                         "espresso",
+                                        None,
                                     );
                                 }
                             }
 
                             relay.profile_id = profile_id;
                             relay.profile_name = profile_name;
+                            if live_temp_c.is_some() {
+                                relay.current_temp_c = live_temp_c;
+                            }
+                            if live_target_temp_c.is_some() {
+                                relay.target_temp_c = live_target_temp_c;
+                            }
                             relay.last_state = state_str;
                             relay.last_stage_name = stage_name;
                             relay.last_extracting = extracting;
@@ -714,14 +777,14 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                 .map(|r| r.session_id != run_id)
                                 .unwrap_or(true);
                             if needs_new {
-                                let ws_rx = spawn_direct_ws_opener(app.clone(), run_id.clone(), "pour_over");
+                                let ws_rx = spawn_direct_ws_opener(app.clone(), run_id.clone(), "pour_over", None);
                                 pour_over = Some(ActivePourOverRelay {
                                     session_id: run_id,
                                     seq: 0,
                                     last_state: (*snap).clone(),
                                     ring: Vec::with_capacity(64),
                                     pending_batch: Vec::with_capacity(MAX_BATCH_SAMPLES),
-                                    last_flush: now - PRE_EXTRACT_FLUSH_INTERVAL,
+                                    last_flush: now - HTTP_FLUSH_INTERVAL,
                                     last_keyframe: now - KEYFRAME_INTERVAL,
                                     dirty_stage: true,
                                     breaker_cooldown_until: None,
@@ -817,18 +880,26 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                             .filter(|w| w.is_alive())
                             .map(|w| w.stream_topic.clone());
                         let interval = if !relay.last_extracting {
-                            PRE_EXTRACT_FLUSH_INTERVAL
+                            if ws_topic.is_some() {
+                                PRE_EXTRACT_WS_INTERVAL
+                            } else {
+                                PRE_EXTRACT_HTTP_INTERVAL
+                            }
                         } else if ws_topic.is_some() {
                             WS_FLUSH_INTERVAL
                         } else {
                             HTTP_FLUSH_INTERVAL
                         };
+                        let keyframe_interval = if !relay.last_extracting {
+                            PRE_EXTRACT_HTTP_INTERVAL
+                        } else {
+                            KEYFRAME_INTERVAL
+                        };
                         if relay.dirty_stage || now.duration_since(relay.last_flush) >= interval {
                             relay.seq += 1;
                             let include_keyframe = relay.seq == 1
                                 || relay.dirty_stage
-                                || !relay.last_extracting
-                                || now.duration_since(relay.last_keyframe) >= KEYFRAME_INTERVAL;
+                                || now.duration_since(relay.last_keyframe) >= keyframe_interval;
                             let payload = build_espresso_payload(
                                 relay,
                                 &machine_name,
@@ -940,6 +1011,7 @@ fn build_espresso_payload(
             "profileName": relay.profile_name,
             "targetWeightG": relay.target_weight_g,
             "targetTempC": relay.target_temp_c,
+            "currentTempC": relay.current_temp_c,
             "stageNames": relay.stage_names,
             "state": relay.last_state,
             "stageName": relay.last_stage_name,
