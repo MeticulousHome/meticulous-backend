@@ -1,7 +1,10 @@
-//! `api/update.py`: upload a firmware for the ESP32 and flash it.
+//! `api/update.py`: upload a firmware for the ESP32 and flash it. Also the
+//! state of a staged app update and its approval, which the Python never had.
 
 use std::io::Cursor;
 use std::sync::Arc;
+
+use serde_json::json;
 
 use crate::app::App;
 use crate::http::{Kind, Reply, Request, Route};
@@ -22,7 +25,39 @@ pub fn routes() -> Vec<Route> {
             "UpdateFirmwareWithZipHandler",
         )
         .post(upload),
+        Route::new("/update/app", Kind::Base, "api.update", "AppUpdateHandler").get(app_status),
+        Route::new(
+            "/update/app/apply",
+            Kind::Base,
+            "api.update",
+            "AppUpdateApplyHandler",
+        )
+        .post(app_apply),
     ]
+}
+
+/// The app update installer's status, plus `can_apply`.
+async fn app_status(app: Arc<App>, req: Request) -> Reply {
+    let service = app.app_update.clone();
+    match tokio::task::spawn_blocking(move || service.snapshot()).await {
+        Ok(status) => Reply::base().json(status),
+        Err(_) => Reply::error(Kind::Base, 500, &req),
+    }
+}
+
+/// Start the apply step for the staged app update: what `Update` on the
+/// Dial's prompt does.
+async fn app_apply(app: Arc<App>, req: Request) -> Reply {
+    let service = app.app_update.clone();
+    match tokio::task::spawn_blocking(move || service.apply()).await {
+        Ok(Ok(transaction)) => Reply::base()
+            .status(202)
+            .json(json!({"status": "started", "transaction": transaction})),
+        Ok(Err(error)) => Reply::base()
+            .status(error.status_code())
+            .json(json!({"status": "error", "error": error.to_string()})),
+        Err(_) => Reply::error(Kind::Base, 500, &req),
+    }
 }
 
 fn text(status: u16, body: &str) -> Reply {

@@ -55,6 +55,12 @@ pub struct MachineSnapshot {
     pub machine_state: Option<String>,
     /// `Machine.data_sensors.status`.
     pub machine_status: Option<String>,
+    /// An automatic flash waits for the machine to rest, which the Python
+    /// never did (`machine::flash_hold`). The app-update installer reads it.
+    pub firmware_flash_held: bool,
+    /// A flash writes the ESP32 right now; the Python never said. During it
+    /// `esp32_responding` still reads true, with the old version.
+    pub firmware_flashing: bool,
 }
 
 impl MachineSnapshot {
@@ -68,6 +74,8 @@ impl MachineSnapshot {
             firmware_version: esp_info.map(|info| info.firmware_v),
             machine_state: Some(data.state),
             machine_status: data.status,
+            firmware_flash_held: machine.firmware_flash_held(),
+            firmware_flashing: machine.flashing_firmware(),
         }
     }
 }
@@ -211,6 +219,8 @@ impl SmokeValidationManager {
             "machine_state": machine.machine_state,
             "machine_status": machine.machine_status,
             "firmware_version": machine.firmware_version,
+            "firmware_flash_held": machine.firmware_flash_held,
+            "firmware_flashing": machine.firmware_flashing,
             "image_version": field("image_version")?,
             "post_update_shot_completed": field("post_update_shot_completed")?,
             "post_update_shot_completed_at": field("post_update_shot_completed_at")?,
@@ -522,6 +532,10 @@ mod tests {
     }
 
     /// GET /smoke-validation: local only, the machine fields and the state.
+    /// The app-update installer reads `firmware_flash_held` to tell a flash
+    /// that waits for the machine to rest from one that failed: without it a
+    /// release whose firmware waited past the installer's ten minutes is
+    /// taken back. Catches: the hold not reaching the route.
     #[tokio::test]
     async fn smoke_validation_route() {
         let (dir, app) = crate::testing::app();
@@ -542,11 +556,22 @@ mod tests {
                 "machine_state": "idle",
                 "machine_status": "idle",
                 "firmware_version": null,
+                "firmware_flash_held": false,
+                "firmware_flashing": false,
                 "image_version": "2026M1446-beta",
                 "post_update_shot_completed": false,
                 "post_update_shot_completed_at": null,
                 "post_update_shot_completed_version": null,
             })
+        );
+        app.machine.state.lock().flash_hold = Some(crate::machine::flash_hold::Hold::new(
+            std::time::Instant::now(),
+        ));
+        let reply =
+            crate::testing::call(&app, http::Method::GET, "/api/v1/smoke-validation", "").await;
+        assert_eq!(
+            crate::testing::json(&reply)["firmware_flash_held"],
+            json!(true)
         );
         let remote = crate::testing::call_with_headers(
             &app,

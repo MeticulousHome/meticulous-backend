@@ -2,7 +2,7 @@
 //! checks and effects.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use serialport::SerialPort;
@@ -14,6 +14,7 @@ use crate::config::keys;
 use crate::notifications::{Notification, now_seconds, responses};
 use crate::sounds::SoundEvent;
 
+use super::flash_hold;
 use super::link::LineReader;
 use super::{
     ESP_INFO_RETRY_INTERVAL_SECONDS, MILEAGE_RETRY_INTERVAL_SECONDS, STABLE_TIME_THRESHOLD,
@@ -103,6 +104,10 @@ fn handle_line(app: &Arc<App>, data_str: &str) -> Option<(&'static str, Option<S
             state.info_requested_at = None;
             state.info_ready = false;
             state.profile_ready = false;
+            // What it reported before the reset says nothing now. The ESPInfo
+            // asked for again decides on a flash anew; it comes during boot.
+            state.activity = flash_hold::Activity::default();
+            state.flash_hold = None;
         }
         machine.reset_device_uuid_enrollment();
         is_valid_message = false;
@@ -181,6 +186,7 @@ fn handle_line(app: &Arc<App>, data_str: &str) -> Option<(&'static str, Option<S
                     let previous = {
                         let mut state = machine.state.lock();
                         state.heater_timeout_info = Some(heater);
+                        state.activity.preheating = remaining > 0.0;
                         state.previous_preheat_remaining.replace(remaining)
                     };
                     app.sio
@@ -253,7 +259,10 @@ fn handle_line(app: &Arc<App>, data_str: &str) -> Option<(&'static str, Option<S
     let old_ready = machine.state.lock().info_ready;
 
     if let Some(data) = data {
+        let frame =
+            flash_hold::Frame::of(data_str, data.status.as_deref(), data.profile.as_deref());
         handle_shot_data(app, data);
+        machine.state.lock().activity.frame = Some(frame);
     }
     if let Some(sensor) = sensor {
         let (shot, time_flag) = {
@@ -270,8 +279,9 @@ fn handle_line(app: &Arc<App>, data_str: &str) -> Option<(&'static str, Option<S
         }
     }
     let info_firmware = info.as_ref().map(|i| i.firmware_v.clone());
+    let mut hold_began = false;
     if let Some(info) = info {
-        handle_esp_info(app, info);
+        hold_began = handle_esp_info(app, info);
     }
     if let Some(button) = button {
         if button.event != ButtonEvent::EncoderClockwise
@@ -299,6 +309,7 @@ fn handle_line(app: &Arc<App>, data_str: &str) -> Option<(&'static str, Option<S
     if let Some(notify) = notify {
         handle_notify(app, notify);
     }
+    run_held_flash(app, hold_began);
 
     match valid_message_type {
         Some(kind) if is_valid_message => Some((kind, info_firmware)),
@@ -332,6 +343,11 @@ fn handle_shot_data(app: &Arc<App>, data: esp::ShotData) {
     let mut effects = Vec::new();
     let (time_flag, retracting_extraction) = {
         let mut state = machine.state.lock();
+        if !is_idle {
+            state.idle_since = None;
+        } else if state.idle_since.is_none() {
+            state.idle_since = Some(Instant::now());
+        }
         state.is_idle = is_idle;
         let old_status = state.old_status.clone();
         let was_preparing = old_status == MachineStatus::CLOSING_VALVE;
@@ -455,8 +471,8 @@ fn handle_shot_data(app: &Arc<App>, data: esp::ShotData) {
     app.smoke.observe_status(&new_status, time_flag);
 }
 
-/// The `if info is not None` block.
-fn handle_esp_info(app: &Arc<App>, info: esp::EspInfo) {
+/// The `if info is not None` block. True when it put off a flash.
+fn handle_esp_info(app: &Arc<App>, info: esp::EspInfo) -> bool {
     let machine = &app.machine;
     let running = esp::parse_version_string(Some(&info.firmware_v));
     {
@@ -549,24 +565,61 @@ fn handle_esp_info(app: &Arc<App>, info: esp::EspInfo) {
         machine.state.lock().emulated_firmware = machine.emulated;
     }
     let update_in_progress = machine.state.lock().observability.update_in_progress();
-    if esp::should_start_firmware_update(
+    if !esp::should_start_firmware_update(
         available.as_ref(),
         running.as_ref(),
         update_in_progress,
         app.config
             .get_bool(keys::USER, keys::DISALLOW_FIRMWARE_FLASHING),
     ) {
+        return false;
+    }
+    // Deliberate change: the Python flashed here at once, whatever the
+    // machine was doing. The flash waits until the machine rests
+    // (`flash_hold`); `run_held_flash` starts it, on this line already when
+    // the ESP32 just booted.
+    let mut state = machine.state.lock();
+    if state.flash_hold.is_some() {
+        return false;
+    }
+    state.flash_hold = Some(flash_hold::Hold::new(Instant::now()));
+    true
+}
+
+/// Start the held flash once the machine rests (`flash_hold::due`).
+/// `hold_began`: the flash was put off on this line, which says so in the
+/// log unless the flash starts all the same.
+fn run_held_flash(app: &Arc<App>, hold_began: bool) {
+    let machine = &app.machine;
+    let (due, running, status) = {
+        let mut guard = machine.state.lock();
+        let state = &mut *guard;
+        let Some(hold) = state.flash_hold.as_mut() else {
+            return;
+        };
+        let due = flash_hold::due(&state.activity, hold, Instant::now());
+        let status = match state.activity.frame {
+            Some(_) => state.data_sensors.status.clone(),
+            None => None,
+        };
+        (due, state.firmware_running.clone(), status)
+    };
+    if due {
+        machine.start_held_update(app);
+        return;
+    }
+    if hold_began {
+        let status = status.as_deref().unwrap_or("not reported yet");
         match &running {
             Some(running) => tracing::info!(
-                "Firmware {}-{} is outdated, upgrading",
+                "Firmware {}-{} will be upgraded once the machine rests (status: {status})",
                 running.release,
                 running.extra_commits
             ),
-            // Deliberate fix: Python raises AttributeError here, ending the
-            // UART thread, when the running version did not parse.
-            None => tracing::info!("Firmware of unknown version is outdated, upgrading"),
+            None => tracing::info!(
+                "Firmware of unknown version will be upgraded once the machine rests (status: {status})"
+            ),
         }
-        machine.start_update(app);
     }
 }
 
@@ -663,4 +716,391 @@ fn python_bytes_repr(bytes: &[u8]) -> String {
     }
     out.push('\'');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::app;
+
+    /// A data frame as the firmware sends it, with `status` in its place.
+    fn data(status: &str) -> String {
+        format!(
+            "Data,0.00,0.00,0.00,S,21.93,{status},idle,none,0.00,none,0.00,false,0.00,none,0.00,none,0.00,Idle\n"
+        )
+    }
+
+    /// An app update the user wants "soon" starts only after the machine
+    /// has been idle a while (`app_update`'s settle), so it must not count a
+    /// silent ESP as idle, and every busy status must start the count anew
+    /// from the next idle one. Statuses are the firmware's
+    /// (`MachineStatus::IDLE`, `HEATING`).
+    #[tokio::test]
+    async fn idle_time_counts_from_the_last_busy_status() {
+        let (_dir, app) = app();
+        assert_eq!(app.machine.idle_for(), None, "no status yet");
+
+        handle_line(&app, &data(MachineStatus::IDLE));
+        assert!(app.machine.idle_for().is_some());
+        let first = app.machine.state.lock().idle_since;
+        handle_line(&app, &data(MachineStatus::IDLE));
+        assert_eq!(
+            app.machine.state.lock().idle_since,
+            first,
+            "still the same stretch"
+        );
+
+        handle_line(&app, &data(MachineStatus::HEATING));
+        assert_eq!(app.machine.idle_for(), None);
+        let busy_until = Instant::now();
+        handle_line(&app, &data(MachineStatus::IDLE));
+        let since = app.machine.state.lock().idle_since.expect("idle again");
+        assert!(
+            since >= busy_until,
+            "counted from the end of the busy status"
+        );
+    }
+
+    /// A Data frame with the profile and the firmware's machine state
+    /// (field 17) as well.
+    fn frame(status: &str, profile: &str, machine_state: &str) -> String {
+        format!(
+            "Data,0.00,0.00,0.00,S,21.93,{status},{profile},none,0.00,none,0.00,false,0.00,none,0.00,none,0.00,{machine_state}\n"
+        )
+    }
+
+    /// The firmware's frames while it waits for the purge click after a
+    /// shot, with the piston at the top (`EspressoProfileEngine.cpp`).
+    fn click_to_purge() -> String {
+        frame("click%20to%20purge", "My%20Espresso", "Brewing")
+    }
+
+    fn resting() -> String {
+        frame(MachineStatus::IDLE, MachineStatus::IDLE, "Idle")
+    }
+
+    /// A Sensors line as the firmware sends it (`FikaUart::send_data_sensors`,
+    /// the UART contract's Sensors: 25 values and a trailing comma), with
+    /// the piston at `mm` from the top (field 9, `motor_position`).
+    fn sensors(mm: f64) -> String {
+        let values: Vec<String> = (0..25)
+            .map(|index| match index {
+                9 => format!("{mm:.2}"),
+                20 => "true".to_string(),
+                _ => "1.00".to_string(),
+            })
+            .collect();
+        format!("Sensors,{},\n", values.join(","))
+    }
+
+    /// Where Home leaves the piston (`FikaMachineManager.cpp`), as the purge
+    /// prompt does.
+    const TOP: f64 = 0.0;
+    const OUTDATED_INFO: &str = "ESPInfo,1.0.0,1,24.0\n";
+
+    /// The firmware file the backend carries is newer than the ESP32's.
+    fn newer_firmware_on_disk(app: &App) {
+        let mut state = app.machine.state.lock();
+        state.firmware_available = esp::parse_version_string(Some("2.0.0"));
+        state.firmware_available_string = Some("2.0.0".into());
+    }
+
+    /// Flashes started: the test app has no link, so each one fails at once
+    /// with this notification (`Machine::update_firmware`).
+    fn flashes(app: &App) -> usize {
+        app.notifications
+            .all()
+            .iter()
+            .filter(|n| n.message.starts_with("Realtime core upgrade failed"))
+            .count()
+    }
+
+    fn lines(app: &Arc<App>, lines: &[&str]) {
+        for line in lines {
+            handle_line(app, line);
+        }
+    }
+
+    /// The machine rested `SETTLE` already.
+    fn settled(app: &App) {
+        let mut state = app.machine.state.lock();
+        let hold = state.flash_hold.as_mut().expect("a held flash");
+        hold.resting_since = Some(Instant::now() - flash_hold::SETTLE);
+    }
+
+    fn logged(logs: &crate::bug_report::test_support::LogCapture) -> Vec<String> {
+        let mut all = logs.messages(tracing::Level::INFO, "machine::reader");
+        all.extend(logs.messages(tracing::Level::INFO, "machine"));
+        all
+    }
+
+    /// A backend that finds the machine at "click to purge" (restarted by an
+    /// app update, or after a crash) must not flash: the reset's boot purge
+    /// would purge while the machine waits for the user to. The flash starts
+    /// once the machine rested idle for `flash_hold::SETTLE`, and once only. The log says "outdated,
+    /// upgrading" only then: the app-update installer and its bench checks
+    /// read that line as the start of a flash. Values: the firmware's
+    /// statuses, the failure notification of `Machine::update_firmware`.
+    /// Catches: flashing on the ESPInfo as the Python did, flashing at the
+    /// first idle frame after a purge, or announcing a flash that waits.
+    #[tokio::test]
+    async fn a_flash_waits_at_click_to_purge_until_the_machine_rested() {
+        let (_dir, app) = app();
+        let logs = crate::bug_report::test_support::capture_logs();
+        newer_firmware_on_disk(&app);
+        lines(&app, &[&click_to_purge(), &sensors(TOP), OUTDATED_INFO]);
+        assert_eq!(flashes(&app), 0);
+        assert!(app.machine.firmware_flash_held());
+        let said = logged(&logs);
+        assert!(
+            said.iter().any(|m| m.starts_with("Firmware 1.0.0-")
+                && m.ends_with(
+                    " will be upgraded once the machine rests (status: click to purge)"
+                )),
+            "{said:?}"
+        );
+        assert!(
+            !said.iter().any(|m| m.contains("outdated, upgrading")),
+            "{said:?}"
+        );
+
+        lines(&app, &[&frame("purge", "Purge", "Purge")]);
+        lines(&app, &[&resting()]);
+        assert_eq!(
+            flashes(&app),
+            0,
+            "the machine was busy: it rests a while first"
+        );
+        settled(&app);
+        lines(&app, &[&resting()]);
+        assert_eq!(flashes(&app), 1);
+        assert!(!app.machine.firmware_flash_held());
+        assert!(
+            logged(&logs)
+                .iter()
+                .any(|m| m.starts_with("Firmware 1.0.0-") && m.ends_with(" is outdated, upgrading")),
+            "the start of the flash is announced"
+        );
+        lines(&app, &[&resting(), &resting()]);
+        assert_eq!(flashes(&app), 1, "once");
+    }
+
+    /// At start the backend asks for the ESPInfo before any Data frame, and
+    /// its defaults say "idle": the flash waits for the first frame. A
+    /// machine found resting flashes at once, as it always did. Values:
+    /// `State::new`'s status "idle". Catches: trusting the defaults.
+    #[tokio::test]
+    async fn at_start_the_flash_waits_for_what_the_machine_reports() {
+        let (_dir, app) = app();
+        newer_firmware_on_disk(&app);
+        handle_line(&app, OUTDATED_INFO);
+        assert_eq!(flashes(&app), 0, "nothing reported yet");
+        handle_line(&app, &resting());
+        assert_eq!(flashes(&app), 1, "found resting: at once");
+    }
+
+    /// An abort at "click to purge" ends with `home`: the machine is idle
+    /// with the piston at the top, and waits for nobody. The flash runs there
+    /// once the machine rested, though its boot purge brings the piston down:
+    /// the user accepted the update and is not at the machine. Values: Home
+    /// moves the piston up, reports "home" with the profile "Home" and then
+    /// goes Idle (`FikaMachineManager.cpp`); the purge prompt runs inside
+    /// the Brewing state, so its frames end with "Brewing". Catches: holding
+    /// until the piston is down, which never comes for someone who always
+    /// aborts.
+    #[tokio::test]
+    async fn after_an_abort_the_flash_runs_with_the_piston_at_the_top() {
+        let (_dir, app) = app();
+        newer_firmware_on_disk(&app);
+        lines(&app, &[&click_to_purge(), &sensors(TOP), OUTDATED_INFO]);
+        lines(&app, &[&frame("home", "Home", "Home"), &sensors(TOP)]);
+        lines(&app, &[&resting(), &sensors(TOP)]);
+        assert_eq!(flashes(&app), 0, "it rests a while first");
+        settled(&app);
+        lines(&app, &[&resting(), &sensors(TOP)]);
+        assert_eq!(flashes(&app), 1);
+    }
+
+    /// A profile stage named "idle" is the status mid-shot; the profile and
+    /// the machine state tell it apart, so the flash keeps waiting. A
+    /// preheat (status "idle") ends with a reset, so it waits too. Values:
+    /// the status is the stage name (`EspressoProfileEngine`); the UART
+    /// contract's HeaterTimeoutInfo puts `preheat_remaining` third. Catches:
+    /// keying on the status.
+    #[tokio::test]
+    async fn a_stage_named_idle_or_a_preheat_does_not_count_as_rest() {
+        let (_dir, app) = app();
+        newer_firmware_on_disk(&app);
+        lines(
+            &app,
+            &[&frame("idle", "My%20Espresso", "Brewing"), OUTDATED_INFO],
+        );
+        lines(&app, &[&frame("idle", "My%20Espresso", "Brewing")]);
+        assert_eq!(flashes(&app), 0);
+        handle_line(&app, "HeaterTimeoutInfo,0.0,0.0,300.0,600.0\n");
+        lines(&app, &[&resting()]);
+        settled(&app);
+        lines(&app, &[&resting()]);
+        assert_eq!(flashes(&app), 0, "preheating");
+        handle_line(&app, "HeaterTimeoutInfo,0.0,0.0,0.0,600.0\n");
+        lines(&app, &[&resting()]);
+        settled(&app);
+        lines(&app, &[&resting()]);
+        assert_eq!(flashes(&app), 1);
+    }
+
+    /// A running version that does not parse used to be flashed at once,
+    /// mid-shot included; it waits like any other. Values: "notaversion" is
+    /// no `release[-commits]` (`esp::parse_version_string`), so
+    /// `should_start_firmware_update` flashes it. Catches: the old
+    /// unknown-version shortcut.
+    #[tokio::test]
+    async fn a_firmware_of_unknown_version_waits_too() {
+        let (_dir, app) = app();
+        newer_firmware_on_disk(&app);
+        lines(
+            &app,
+            &[
+                &click_to_purge(),
+                &sensors(TOP),
+                "ESPInfo,notaversion,1,24.0\n",
+            ],
+        );
+        assert_eq!(flashes(&app), 0);
+        assert!(app.machine.firmware_flash_held());
+    }
+
+    /// Right after a reset the ESP32 is in its boot purge, driving the
+    /// piston down anyway, and the backend asks for its info then: the
+    /// flash starts at once, as it did (a firmware that crashes during boot
+    /// must still get flashed). A reset also drops a held flash, and a
+    /// firmware that sends no status is flashed at once. Values: "boot" and
+    /// "Bootup" (`FikaMachineManager.cpp`), the ROM banner the reader knows.
+    /// Catches: holding through boot, or keeping a hold across a reset.
+    #[tokio::test]
+    async fn after_a_reset_or_without_a_status_the_flash_does_not_wait() {
+        let (_dir, app) = app();
+        newer_firmware_on_disk(&app);
+        lines(&app, &[&click_to_purge(), &sensors(TOP), OUTDATED_INFO]);
+        assert!(app.machine.firmware_flash_held());
+        handle_line(
+            &app,
+            "rst:0x1 (POWERON_RESET),boot:0x8 (SPI_FAST_FLASH_BOOT)\n",
+        );
+        assert!(!app.machine.firmware_flash_held(), "the reset drops it");
+        lines(&app, &[&frame("boot", "Bootup", "Unknown"), OUTDATED_INFO]);
+        assert_eq!(flashes(&app), 1);
+
+        let (_dir, app) = crate::testing::app();
+        newer_firmware_on_disk(&app);
+        lines(&app, &["Data,0.00,0.00,0.00,S,21.93\n", OUTDATED_INFO]);
+        assert_eq!(flashes(&app), 1, "a firmware that cannot report");
+    }
+
+    /// Another flash (an upload, a recovery) ends the hold: no second flash
+    /// follows at rest. A user who switches flashing off meanwhile gets
+    /// none. Values: `disallow_firmware_flashing`, the user setting
+    /// `should_start_firmware_update` reads. Catches: a hold that outlives
+    /// the flash or the setting.
+    #[tokio::test]
+    async fn a_held_flash_gives_way_to_another_flash_and_to_the_setting() {
+        let (_dir, app) = app();
+        newer_firmware_on_disk(&app);
+        lines(&app, &[&click_to_purge(), &sensors(TOP), OUTDATED_INFO]);
+        app.machine.start_update(&app);
+        assert_eq!(flashes(&app), 1);
+        assert!(!app.machine.firmware_flash_held());
+        lines(&app, &[&resting()]);
+        assert_eq!(flashes(&app), 1);
+
+        let (_dir, app) = crate::testing::app();
+        newer_firmware_on_disk(&app);
+        lines(&app, &[&click_to_purge(), &sensors(TOP), OUTDATED_INFO]);
+        app.config.set(
+            keys::USER,
+            keys::DISALLOW_FIRMWARE_FLASHING,
+            serde_json::Value::Bool(true),
+        );
+        lines(&app, &[&resting()]);
+        settled(&app);
+        lines(&app, &[&resting()]);
+        assert_eq!(flashes(&app), 0);
+        assert!(!app.machine.firmware_flash_held());
+    }
+
+    /// What SIGTERM runs (`flash_hold::finish_flash_on_sigterm`, whose exit
+    /// the boot harness checks): a flash that writes the ESP32 is waited
+    /// for, and none starts after it, since a flash cut short leaves the
+    /// ESP32 without a firmware. Values: the refusal text of
+    /// `Machine::update_firmware`. Catches: a `stop_flashing` that does not
+    /// wait, or a flash that starts after it.
+    #[tokio::test]
+    async fn a_stop_waits_for_a_flash_and_starts_none() {
+        let (_dir, app) = app();
+        app.machine
+            .stop_comm
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let machine = app.clone();
+        let ends = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            machine
+                .machine
+                .stop_comm
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        assert!(app.machine.stop_flashing(Duration::from_secs(5)));
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        ends.join().expect("ends");
+
+        newer_firmware_on_disk(&app);
+        lines(&app, &[&resting(), OUTDATED_INFO]);
+        assert_eq!(
+            app.machine.start_update(&app).as_deref(),
+            Some("the backend is stopping")
+        );
+        assert_eq!(flashes(&app), 0);
+    }
+
+    /// An ESP32 on firmware older than the stable-weight flag (before March
+    /// 2025, on a machine that skipped updates) sends Data lines the backend
+    /// reads one field off: they never look idle or booting. Its flash must
+    /// not wait for a rest it cannot report: it starts at once, as before the
+    /// hold. Values: the Data line of `FikaUart.cpp` before the flag
+    /// (`Data,p,f,w,T,status,profile,...`). Catches: holding a firmware
+    /// whose frames the hold cannot judge, which would never be flashed.
+    #[tokio::test]
+    async fn a_firmware_older_than_the_stable_weight_flag_is_flashed_at_once() {
+        let (_dir, app) = app();
+        newer_firmware_on_disk(&app);
+        lines(
+            &app,
+            &[
+                "Data,0.00,0.00,0.00,92.10,idle,idle,none,0.00,none,0.00,false,0.00\n",
+                "ESPInfo,0.3.0,1,24.0\n",
+            ],
+        );
+        assert_eq!(flashes(&app), 1);
+    }
+
+    /// One flash at a time: an upload while the automatic flash writes
+    /// waits for it, and does not start with the port in use. Values: the
+    /// failure notification each flash ends with here. Catches: running two
+    /// flashes on one port at once, as the Python did.
+    #[tokio::test]
+    async fn a_second_flash_waits_for_the_first() {
+        let (_dir, app) = app();
+        newer_firmware_on_disk(&app);
+        let first = app.machine.flash_lock.lock();
+        let second = {
+            let app = app.clone();
+            std::thread::spawn(move || app.machine.start_update(&app))
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(flashes(&app), 0, "the first still writes");
+        assert!(!app.machine.flashing_firmware());
+        drop(first);
+        second.join().expect("the second flash");
+        assert_eq!(flashes(&app), 1);
+    }
 }

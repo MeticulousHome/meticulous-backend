@@ -560,6 +560,22 @@
     ]
   },
   {
+    "path": "/api/v1/update/app",
+    "handler": "AppUpdateHandler",
+    "module": "api.update",
+    "methods": [
+      "get"
+    ]
+  },
+  {
+    "path": "/api/v1/update/app/apply",
+    "handler": "AppUpdateApplyHandler",
+    "module": "api.update",
+    "methods": [
+      "post"
+    ]
+  },
+  {
     "path": "/api/v1/update/firmware",
     "handler": "UpdateFirmwareWithZipHandler",
     "module": "api.update",
