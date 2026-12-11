@@ -44,6 +44,11 @@ const AUTO_FINISH_YIELD_STABLE_MS: f64 = 2000.0;
 const AUTO_FINISH_YIELD_STABLE_RANGE_G: f64 = 0.8;
 const AUTO_FINISH_MIN_WATER_G: f64 = 20.0;
 const AUTO_FINISH_MIN_ELAPSED_MS: f64 = 15_000.0;
+const AUTO_FINISH_EMPTY_SCALE_MS: f64 = 15_000.0;
+const AUTO_FINISH_EMPTY_MIN_ELAPSED_MS: f64 = 45_000.0;
+const AUTO_FINISH_EMPTY_MIN_WATER_G: f64 = 40.0;
+const READY_LIFT_RESET_MS: f64 = 2500.0;
+const PREP_IDLE_TIMEOUT_MS: f64 = 5.0 * 60.0 * 1000.0;
 
 // ---- Unified Setup: Brewer + Server latch & Add Coffee auto-arm ------------
 const PREP_RIG_MIN_WEIGHT_G: f64 = 20.0;
@@ -690,6 +695,7 @@ pub struct PourOverLiveState {
     pub prep_coffee_g: Option<f64>,
     pub prep_suspicious_hardware: bool,
     pub prep_auto_arm_progress: f64,
+    pub pause_auto_save_sec: Option<u32>,
 }
 
 impl PourOverLiveState {
@@ -729,6 +735,7 @@ impl PourOverLiveState {
             prep_coffee_g: None,
             prep_suspicious_hardware: false,
             prep_auto_arm_progress: 0.0,
+            pause_auto_save_sec: None,
         }
     }
 
@@ -798,6 +805,7 @@ impl PourOverLiveState {
                 field("prepCoffeeG", Ts::nullable(Ts::Number)),
                 field("prepSuspiciousHardware", Ts::Boolean),
                 field("prepAutoArmProgress", Ts::Number),
+                field("pauseAutoSaveSec", Ts::nullable(Ts::Number)),
             ]),
         )
     }
@@ -834,6 +842,10 @@ struct LiveSession {
     prep_auto_arm_progress: f64,
     prep_auto_arm_suppressed: bool,
     prep_suppressed_raw_g: Option<f64>,
+    ready_lift_since_ms: Option<f64>,
+    last_activity_ms: Option<f64>,
+    last_activity_weight_g: f64,
+    pause_auto_save_sec: Option<u32>,
     water_baseline_raw_g: Option<f64>,
     last_valid_load_raw_g: Option<f64>,
     lift_candidate_ms: Option<f64>,
@@ -848,6 +860,7 @@ struct LiveSession {
     stability: StabilityWindow,
     prep_hardware_stability: StabilityWindow,
     prep_coffee_stability: StabilityWindow,
+    empty_pause_stability: StabilityWindow,
     yield_stability: StabilityWindow,
     active_pour: Option<ActivePour>,
     pours: Vec<CompletedPour>,
@@ -926,10 +939,13 @@ impl LiveSession {
         self.prep_auto_arm_progress = 0.0;
         self.prep_auto_arm_suppressed = false;
         self.prep_suppressed_raw_g = None;
+        self.ready_lift_since_ms = None;
+        self.pause_auto_save_sec = None;
         self.detector.reset();
         self.stability.reset();
         self.prep_hardware_stability.reset();
         self.prep_coffee_stability.reset();
+        self.empty_pause_stability.reset();
     }
 
     fn advance_completed_targets(&mut self) {
@@ -978,6 +994,7 @@ impl LiveSession {
             prep_coffee_g: self.prep_coffee_g,
             prep_suspicious_hardware: self.prep_suspicious_hardware,
             prep_auto_arm_progress: round_tenth(self.prep_auto_arm_progress * 10.0) / 10.0,
+            pause_auto_save_sec: self.pause_auto_save_sec,
         }
     }
 
@@ -1226,6 +1243,10 @@ impl PourOverSessionManager {
                 prep_auto_arm_progress: 0.0,
                 prep_auto_arm_suppressed: false,
                 prep_suppressed_raw_g: None,
+                ready_lift_since_ms: None,
+                last_activity_ms: None,
+                last_activity_weight_g: 0.0,
+                pause_auto_save_sec: None,
                 water_baseline_raw_g: None,
                 last_valid_load_raw_g: None,
                 lift_candidate_ms: None,
@@ -1240,6 +1261,7 @@ impl PourOverSessionManager {
                 stability: StabilityWindow::default(),
                 prep_hardware_stability: StabilityWindow::default(),
                 prep_coffee_stability: StabilityWindow::default(),
+                empty_pause_stability: StabilityWindow::default(),
                 yield_stability: StabilityWindow::default(),
                 active_pour: None,
                 pours: Vec::new(),
@@ -1297,6 +1319,8 @@ impl PourOverSessionManager {
                 session.apply_scaled_dose(new_dose);
                 session.prep_target_dose_g = session.dose_g;
             }
+            // Any explicit user interaction refreshes the pre-brew idle timer.
+            session.last_activity_ms = None;
             if let Some(temp) = req.temperature_c
                 && temp.is_finite()
                 && (50.0..=100.0).contains(&temp)
@@ -1512,6 +1536,29 @@ impl PourOverSessionManager {
             session.flow_gps = flow_gps;
             let mut auto_record: Option<Value> = None;
 
+            // Pre-brew idle timeout: auto-abort untouched Setup/Ready after 5 minutes so OLED sleeps.
+            if session.brew_start_ms.is_none() {
+                match session.last_activity_ms {
+                    None => {
+                        session.last_activity_ms = Some(now);
+                        session.last_activity_weight_g = raw_weight_g;
+                    }
+                    Some(last_ms) => {
+                        if (raw_weight_g - session.last_activity_weight_g).abs() >= 1.5 {
+                            session.last_activity_ms = Some(now);
+                            session.last_activity_weight_g = raw_weight_g;
+                        } else if now - last_ms >= PREP_IDLE_TIMEOUT_MS {
+                            guard.session = None;
+                            let idle = PourOverLiveState::idle();
+                            drop(guard);
+                            app.sio.emit("pour_over", &json!(idle));
+                            app.community.tap_pour_over_snapshot(&idle);
+                            return;
+                        }
+                    }
+                }
+            }
+
             // Phase 0: Unified Setup (`waiting_for_rig` | `weigh_coffee`)
             // Auto-latches Brewer + Server once settled (>= 20g for 0.6s), shows live coffee delta
             // as grounds are added, auto-re-zeros heavy/known hardware, flags uncalibrated
@@ -1703,6 +1750,47 @@ impl PourOverSessionManager {
                 }
 
                 if !auto_finished {
+                    // Whole-mug lift auto-save: if scale stays empty (< 15g) for 15s after a real
+                    // brew (>= 45s elapsed, >= 40g poured) with no calibrated server yield, save cleanly.
+                    if session.beverage_g.is_none()
+                        && raw_weight_g < 15.0
+                        && session.peak_water_g >= AUTO_FINISH_EMPTY_MIN_WATER_G
+                        && lift_brew_elapsed_ms >= AUTO_FINISH_EMPTY_MIN_ELAPSED_MS
+                    {
+                        let empty_done = session.empty_pause_stability.update(
+                            now,
+                            raw_weight_g,
+                            LIFT_RETURN_STABLE_RANGE_G,
+                            AUTO_FINISH_EMPTY_SCALE_MS,
+                        );
+                        let prog = session
+                            .empty_pause_stability
+                            .progress(now, AUTO_FINISH_EMPTY_SCALE_MS);
+                        let rem = ((1.0 - prog) * (AUTO_FINISH_EMPTY_SCALE_MS / 1000.0)).ceil() as u32;
+                        session.pause_auto_save_sec = Some(rem.max(1));
+                        if empty_done {
+                            if let Some(lift_ms) = session.lift_candidate_ms
+                                && let Some(start_ms) = session.brew_start_ms
+                            {
+                                session.elapsed_ms =
+                                    (lift_ms - start_ms).clamp(0.0, MAX_BREW_DURATION_MS);
+                            }
+                            session.active_pour = None;
+                            session.pause_auto_save_sec = None;
+                            session.stage = "result".into();
+                            if !session.saved {
+                                session.saved = true;
+                                auto_record = Some(session.to_history_record("skipped"));
+                            }
+                            auto_finished = true;
+                        }
+                    } else {
+                        session.empty_pause_stability.reset();
+                        session.pause_auto_save_sec = None;
+                    }
+                }
+
+                if !auto_finished {
                     let is_stable = session.stability.update(
                         now,
                         raw_weight_g,
@@ -1718,9 +1806,11 @@ impl PourOverSessionManager {
                         session.lift_candidate_ms = None;
                         session.beverage_g = None;
                         session.retained_g = None;
+                        session.pause_auto_save_sec = None;
                         session.detector.reset();
                         session.stability.reset();
                         session.yield_stability.reset();
+                        session.empty_pause_stability.reset();
                         let all_done = !session.pour_targets.is_empty()
                             && session.completed_target_count >= session.pour_targets.len();
                         session.stage = if all_done {
@@ -1737,8 +1827,40 @@ impl PourOverSessionManager {
                 let signed_water_g = raw_weight_g - water_base;
                 let weight_g = signed_water_g.max(0.0);
 
-                // Detect abrupt lift once brewing has started (swirl, reposition, or dripper removal).
-                if session.brew_start_ms.is_some()
+                // Pre-pour lift in `ready`:
+                // - Short lift (< 2.5s, e.g. shake/tap to level the coffee bed): stay in `ready`
+                //   and reset `PourDetector` so setting it back down never triggers a phantom pour!
+                // - Sustained removal (>= 2.5s, e.g. dumping rinse water or starting over):
+                //   drop cleanly back to Setup (`waiting_for_rig`).
+                if session.stage == "ready"
+                    && session.brew_start_ms.is_none()
+                    && signed_water_g < -LIFT_DROP_THRESHOLD_G
+                {
+                    session.detector.reset();
+                    session.weight_g = 0.0;
+                    let since = *session.ready_lift_since_ms.get_or_insert(now);
+                    if now - since >= READY_LIFT_RESET_MS {
+                        session.stage = "waiting_for_rig".into();
+                        session.water_baseline_raw_g = None;
+                        session.ready_lift_since_ms = None;
+                        session.reset_prep_state(true);
+                        session.apply_scaled_dose(session.prep_target_dose_g);
+                        session.weight_g = raw_weight_g;
+                    }
+                    Some(session.snapshot())
+                } else if session.stage == "ready"
+                    && session.brew_start_ms.is_none()
+                    && session.ready_lift_since_ms.is_some()
+                {
+                    // Returned after a quick shake-to-level -> re-anchor baseline cleanly
+                    // without triggering a phantom pour!
+                    session.ready_lift_since_ms = None;
+                    session.water_baseline_raw_g = Some(raw_weight_g);
+                    session.last_valid_load_raw_g = Some(raw_weight_g);
+                    session.detector.reset();
+                    session.weight_g = 0.0;
+                    Some(session.snapshot())
+                } else if session.brew_start_ms.is_some()
                     && (signed_water_g < session.peak_water_g - LIFT_DROP_THRESHOLD_G
                         || signed_water_g < -10.0)
                 {

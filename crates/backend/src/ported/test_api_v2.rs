@@ -952,3 +952,97 @@ async fn pour_over_unified_setup_handles_rinse_plastic_brewer_two_scoop_and_auto
     assert!(!after_tare.prep_suspicious_hardware);
     assert_eq!(after_tare.prep_coffee_g, Some(0.0));
 }
+
+/// Regression tests for shake-to-level in Ready, sustained lift reset, whole-mug 15s auto-save,
+/// and 5-minute untouched Setup auto-abort (OLED burn-in protection).
+#[tokio::test]
+async fn pour_over_handles_shake_to_level_ready_lift_mug_autosave_and_idle_timeout() {
+    let (_dir, app) = app();
+
+    // 1. Start Free Pour, settle rig, arm Ready (`START BREW`).
+    let started = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 15.0 }).to_string(),
+    )
+    .await;
+    assert_eq!(started.status_code(), 200);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1000.0), 300.0, 0.0);
+    let armed = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "armReady": true }).to_string(),
+    )
+    .await;
+    assert_eq!(armed.status_code(), 200);
+
+    // 2. Quick 1-second shake-to-level lift in Ready -> stays cleanly in Ready with 0g & no phantom pour!
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(2000.0), 150.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(3000.0), 300.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(3500.0), 300.0, 0.0);
+    let after_shake = app.pour_over_session.snapshot();
+    assert_eq!(after_shake.stage, "ready");
+    assert_eq!(after_shake.weight_g, 0.0);
+
+    // 3. Sustained lift (>= 2.5s) in Ready -> drops cleanly back to Setup (`waiting_for_rig`).
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(4000.0), 0.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(6600.0), 0.0, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().stage, "waiting_for_rig");
+
+    // 4. Whole-mug lift auto-save after a real brew (>= 45s, >= 40g poured, scale empty 15s).
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(7000.0), 300.0, 0.0);
+    let _ = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "armReady": true }).to_string(),
+    )
+    .await;
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(10_000.0), 300.0, 0.0);
+    for step in 1..=60 {
+        let t = 10_000.0 + (step as f64) * 800.0; // 48s total
+        let w = 300.0 + (step as f64) * 3.0; // 180g water
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), w, 3.75);
+    }
+    // Lift entire mug off scale (0g) -> enters paused with countdown, auto-saves after 15s!
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(60_000.0), 0.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(63_000.0), 0.0, 0.0);
+    let paused = app.pour_over_session.snapshot();
+    assert_eq!(paused.stage, "paused");
+    assert!(paused.pause_auto_save_sec.is_some());
+
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(78_500.0), 0.0, 0.0);
+    let auto_saved = app.pour_over_session.snapshot();
+    assert_eq!(auto_saved.stage, "result");
+    assert!(auto_saved.saved_file.is_some());
+
+    // 5. Untouched Setup for 5 minutes auto-aborts back to `idle` so OLED sleeps normally.
+    let _ = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 15.0 }).to_string(),
+    )
+    .await;
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(100_000.0), 0.0, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().stage, "waiting_for_rig");
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(401_000.0), 0.0, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().stage, "idle");
+    assert!(!app.pour_over_session.snapshot().active);
+}

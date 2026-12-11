@@ -94,6 +94,7 @@ export interface PourOverLiveState {
   prepCoffeeG: number | null;
   prepSuspiciousHardware: boolean;
   prepAutoArmProgress: number;
+  pauseAutoSaveSec: number | null;
 }
 
 /** Target pour stage in a live Pour Over session. */
