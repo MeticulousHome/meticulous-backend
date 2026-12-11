@@ -34,6 +34,8 @@ use crate::pour_over_session::PourOverLiveState;
 pub const TAP_CAPACITY: usize = 32;
 const WS_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 const HTTP_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+const PRE_EXTRACT_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+const PRE_EXTRACT_BREAKER_COOLDOWN: Duration = Duration::from_secs(30);
 const KEYFRAME_INTERVAL: Duration = Duration::from_secs(3);
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -66,7 +68,8 @@ const NON_BREW_ESPRESSO_STATES: &[&str] = &[
     "home",
     "purge",
     "purging",
-    "click to start",
+    "click to purge",
+    "remove cup",
     "done",
     "finished",
     "error",
@@ -76,8 +79,9 @@ const NON_BREW_ESPRESSO_STATES: &[&str] = &[
 
 /// Activates an espresso live relay as soon as a brew begins — including
 /// initial piston retraction (`retracting`, `starting...`, `closing valve`,
-/// `preheating`) so the persistent bottom "Live Brew" toast appears early
-/// enough for the user to tap before extraction starts.
+/// `heating`, `preheating`, `Pour water and click to continue`, and
+/// `click to start` while heated and waiting up to 10+ minutes to pull) so
+/// the persistent bottom "Live Brew" pill never disappears before the shot.
 pub fn is_active_espresso_status(status: &Value) -> bool {
     if status
         .get("extracting")
@@ -370,6 +374,8 @@ struct ActiveEspressoRelay {
     pending_batch: Vec<Value>,
     last_flush: Instant,
     last_keyframe: Instant,
+    dirty_stage: bool,
+    breaker_cooldown_until: Option<Instant>,
     ws_rx: watch::Receiver<Option<DirectWsHandle>>,
     http_in_flight: Arc<AtomicBool>,
     consecutive_failures: Arc<AtomicU32>,
@@ -385,6 +391,8 @@ struct ActivePourOverRelay {
     pending_batch: Vec<Value>,
     last_flush: Instant,
     last_keyframe: Instant,
+    dirty_stage: bool,
+    breaker_cooldown_until: Option<Instant>,
     ws_rx: watch::Receiver<Option<DirectWsHandle>>,
     http_in_flight: Arc<AtomicBool>,
     consecutive_failures: Arc<AtomicU32>,
@@ -580,8 +588,10 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                     elapsed_ms,
                                     ring: Vec::with_capacity(64),
                                     pending_batch: Vec::with_capacity(MAX_BATCH_SAMPLES),
-                                    last_flush: now - HTTP_FLUSH_INTERVAL,
+                                    last_flush: now - PRE_EXTRACT_FLUSH_INTERVAL,
                                     last_keyframe: now - KEYFRAME_INTERVAL,
+                                    dirty_stage: true,
+                                    breaker_cooldown_until: None,
                                     ws_rx,
                                     http_in_flight: Arc::new(AtomicBool::new(false)),
                                     consecutive_failures: Arc::new(AtomicU32::new(0)),
@@ -602,12 +612,42 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                 relay.breaker_tripped.store(false, Ordering::Relaxed);
                             }
 
+                            let became_extracting = !relay.last_extracting && extracting;
+                            let stage_changed = relay.last_state != state_str
+                                || relay.last_stage_name != stage_name
+                                || became_extracting;
+
+                            if became_extracting {
+                                // A long preheat/hold (5-15 min) may have closed the initial WS or
+                                // tripped the HTTP breaker on a transient Wi-Fi hiccup. Always
+                                // recover cleanly when extraction actually begins.
+                                relay.consecutive_failures.store(0, Ordering::Relaxed);
+                                relay.breaker_tripped.store(false, Ordering::Relaxed);
+                                relay.breaker_cooldown_until = None;
+                                let ws_alive = relay
+                                    .ws_rx
+                                    .borrow()
+                                    .as_ref()
+                                    .map(DirectWsHandle::is_alive)
+                                    .unwrap_or(false);
+                                if !ws_alive {
+                                    relay.ws_rx = spawn_direct_ws_opener(
+                                        app.clone(),
+                                        relay.session_id.clone(),
+                                        "espresso",
+                                    );
+                                }
+                            }
+
                             relay.profile_id = profile_id;
                             relay.profile_name = profile_name;
                             relay.last_state = state_str;
                             relay.last_stage_name = stage_name;
                             relay.last_extracting = extracting;
                             relay.elapsed_ms = elapsed_ms;
+                            if stage_changed {
+                                relay.dirty_stage = true;
+                            }
 
                             if extracting {
                                 if relay.ring.len() >= MAX_RING_SAMPLES {
@@ -681,8 +721,10 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                     last_state: (*snap).clone(),
                                     ring: Vec::with_capacity(64),
                                     pending_batch: Vec::with_capacity(MAX_BATCH_SAMPLES),
-                                    last_flush: now - HTTP_FLUSH_INTERVAL,
+                                    last_flush: now - PRE_EXTRACT_FLUSH_INTERVAL,
                                     last_keyframe: now - KEYFRAME_INTERVAL,
+                                    dirty_stage: true,
+                                    breaker_cooldown_until: None,
                                     ws_rx,
                                     http_in_flight: Arc::new(AtomicBool::new(false)),
                                     consecutive_failures: Arc::new(AtomicU32::new(0)),
@@ -745,57 +787,85 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
             }
             _ = ticker.tick() => {
                 let now = Instant::now();
-                if let Some(relay) = espresso.as_mut()
-                    && !relay.breaker_tripped.load(Ordering::Relaxed)
-                    && let Some((_api_base, _token, machine_name, serial)) =
-                        app.community.live_relay_credentials(&app).await
-                {
-                    let ws_topic = relay
-                        .ws_rx
-                        .borrow()
-                        .as_ref()
-                        .filter(|w| w.is_alive())
-                        .map(|w| w.stream_topic.clone());
-                    let interval = if ws_topic.is_some() { WS_FLUSH_INTERVAL } else { HTTP_FLUSH_INTERVAL };
-                    if now.duration_since(relay.last_flush) >= interval {
-                        relay.seq += 1;
-                        let include_keyframe =
-                            relay.seq == 1 || now.duration_since(relay.last_keyframe) >= KEYFRAME_INTERVAL;
-                        let payload = build_espresso_payload(
-                            relay,
-                            &machine_name,
-                            serial.as_deref(),
-                            ws_topic.as_deref(),
-                            include_keyframe,
-                            false,
-                        );
-                        relay.pending_batch.clear();
-                        relay.last_flush = now;
-                        if include_keyframe {
-                            relay.last_keyframe = now;
+                if let Some(relay) = espresso.as_mut() {
+                    // During long pre-extraction (heating + click-to-start hold can last 15 min),
+                    // allow the circuit breaker to auto-recover after a 30s cooldown so a brief
+                    // Wi-Fi blip never permanently kills the pill before the shot starts.
+                    if !relay.last_extracting && relay.breaker_tripped.load(Ordering::Relaxed) {
+                        match relay.breaker_cooldown_until {
+                            None => {
+                                relay.breaker_cooldown_until = Some(now + PRE_EXTRACT_BREAKER_COOLDOWN);
+                            }
+                            Some(until) if now >= until => {
+                                relay.consecutive_failures.store(0, Ordering::Relaxed);
+                                relay.breaker_tripped.store(false, Ordering::Relaxed);
+                                relay.breaker_cooldown_until = None;
+                                relay.dirty_stage = true;
+                            }
+                            _ => {}
                         }
+                    }
 
-                        let sent_over_ws = relay
+                    if !relay.breaker_tripped.load(Ordering::Relaxed)
+                        && let Some((_api_base, _token, machine_name, serial)) =
+                            app.community.live_relay_credentials(&app).await
+                    {
+                        let ws_topic = relay
                             .ws_rx
                             .borrow()
                             .as_ref()
-                            .map(|ws| ws.try_broadcast(&payload, relay.seq))
-                            .unwrap_or(false);
-
-                        // When direct WS is live, only send 1 lightweight HTTP keyframe every 3 s
-                        // on private `live-brew:<userId>` so mid-shot joiners pick up `streamTopic`.
-                        // Otherwise fall back seamlessly to non-blocking 4 Hz HTTP.
-                        if !sent_over_ws || include_keyframe {
-                            spawn_http_relay(
-                                app.clone(),
-                                payload,
-                                relay.http_in_flight.clone(),
-                                relay.consecutive_failures.clone(),
-                                relay.breaker_tripped.clone(),
-                                "espresso",
-                                relay.session_id.clone(),
+                            .filter(|w| w.is_alive())
+                            .map(|w| w.stream_topic.clone());
+                        let interval = if !relay.last_extracting {
+                            PRE_EXTRACT_FLUSH_INTERVAL
+                        } else if ws_topic.is_some() {
+                            WS_FLUSH_INTERVAL
+                        } else {
+                            HTTP_FLUSH_INTERVAL
+                        };
+                        if relay.dirty_stage || now.duration_since(relay.last_flush) >= interval {
+                            relay.seq += 1;
+                            let include_keyframe = relay.seq == 1
+                                || relay.dirty_stage
+                                || !relay.last_extracting
+                                || now.duration_since(relay.last_keyframe) >= KEYFRAME_INTERVAL;
+                            let payload = build_espresso_payload(
+                                relay,
+                                &machine_name,
+                                serial.as_deref(),
+                                ws_topic.as_deref(),
+                                include_keyframe,
                                 false,
                             );
+                            relay.pending_batch.clear();
+                            relay.dirty_stage = false;
+                            relay.last_flush = now;
+                            if include_keyframe {
+                                relay.last_keyframe = now;
+                            }
+
+                            let sent_over_ws = relay
+                                .ws_rx
+                                .borrow()
+                                .as_ref()
+                                .map(|ws| ws.try_broadcast(&payload, relay.seq))
+                                .unwrap_or(false);
+
+                            // When direct WS is live, only send 1 lightweight HTTP keyframe every 3 s
+                            // (or 5 s keepalive during pre-extraction) on private `live-brew:<userId>`
+                            // so mid-shot joiners pick up `streamTopic`.
+                            if !sent_over_ws || include_keyframe {
+                                spawn_http_relay(
+                                    app.clone(),
+                                    payload,
+                                    relay.http_in_flight.clone(),
+                                    relay.consecutive_failures.clone(),
+                                    relay.breaker_tripped.clone(),
+                                    "espresso",
+                                    relay.session_id.clone(),
+                                    false,
+                                );
+                            }
                         }
                     }
                 }
@@ -956,8 +1026,23 @@ mod tests {
         assert!(!is_active_espresso_status(
             &json!({"state": "home", "extracting": false, "name": "home"})
         ));
+        assert!(!is_active_espresso_status(
+            &json!({"state": "brewing", "extracting": false, "name": "remove cup"})
+        ));
+        assert!(!is_active_espresso_status(
+            &json!({"state": "brewing", "extracting": false, "name": "click to purge"})
+        ));
         assert!(is_active_espresso_status(
             &json!({"state": "brewing", "extracting": false, "name": "starting..."})
+        ));
+        assert!(is_active_espresso_status(
+            &json!({"state": "brewing", "extracting": false, "name": "heating"})
+        ));
+        assert!(is_active_espresso_status(
+            &json!({"state": "brewing", "extracting": false, "name": "Pour water and click to continue"})
+        ));
+        assert!(is_active_espresso_status(
+            &json!({"state": "brewing", "extracting": false, "name": "click to start"})
         ));
         assert!(is_active_espresso_status(
             &json!({"state": "brewing", "extracting": false, "name": "Preheating"})
