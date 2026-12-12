@@ -1046,3 +1046,61 @@ async fn pour_over_handles_shake_to_level_ready_lift_mug_autosave_and_idle_timeo
     assert_eq!(app.pour_over_session.snapshot().stage, "idle");
     assert!(!app.pour_over_session.snapshot().active);
 }
+
+/// Regression caught by the `pour-over-brew` Dial journey on real `fika-sil` firmware:
+/// 1. Regression without it: after finishing a pour at high status frame rates (50–100 Hz),
+///    tiny ±0.03 g load-cell quantization jitter amplified by `1 / 0.01s` keeps `PourDetector`
+///    trapped in `pouring` (`POUR 1`) indefinitely instead of transitioning to `waiting` /
+///    `PRESS DIAL TO FINISH`.
+/// 2. Expected values: `STOP_HOLD_MS` (950 ms) in `pour_over_session.rs` and the 250 g pour
+///    in `test_dial_modes.py`.
+/// 3. Bug caught: fails immediately if `PourDetector` evaluates 10–20 ms raw frames without
+///    windowing or resets `stop_candidate` on sub-0.05 g scale jitter.
+#[tokio::test]
+async fn high_rate_scale_jitter_does_not_trap_pour_detector_in_pouring() {
+    let (_dir, app) = app();
+    let _ = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 15.0 }).to_string(),
+    )
+    .await;
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1000.0), 415.0, 0.0);
+    let _ = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "armReady": true }).to_string(),
+    )
+    .await;
+
+    // Pour 250g at 10 g/s with 100 Hz (10 ms) frames, matching SIL_SPEED=5 firmware cadence.
+    let mut t = 2000.0;
+    for step in 1..=2500 {
+        t += 10.0;
+        let w = 415.0 + (step as f64) * 0.1;
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), w, 10.0);
+    }
+    assert_eq!(app.pour_over_session.snapshot().stage, "pouring");
+
+    // Hold steady at +250g with ±0.03 g 100 Hz ADC jitter and 0.2 g/s residual filtered flow.
+    // Even a single +0.02 g jump over 10 ms would be 2.0 g/s without windowing!
+    let jitter = [0.0, 0.02, -0.02, 0.03, -0.01, 0.01, -0.03, 0.02];
+    for step in 1..=200 {
+        t += 10.0;
+        let noise = jitter[step % jitter.len()];
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), 665.0 + noise, 0.2);
+    }
+
+    let snap = app.pour_over_session.snapshot();
+    assert_eq!(
+        snap.stage, "waiting",
+        "PourDetector must settle into waiting within 2s despite 100 Hz ±0.03g scale jitter"
+    );
+    assert_eq!(snap.pours.len(), 1);
+    assert!((snap.water_poured_g - 250.0).abs() < 0.5);
+}
