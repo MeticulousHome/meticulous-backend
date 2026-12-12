@@ -77,8 +77,9 @@ pub struct CommunityService {
     poll_override_ms: Option<u64>,
     live_tap_tx: mpsc::Sender<LiveTapEvent>,
     live_tap_rx: Mutex<Option<mpsc::Receiver<LiveTapEvent>>>,
-    espresso_tap_active: AtomicBool,
+    espresso_relay_open: AtomicBool,
     pour_over_tap_active: AtomicBool,
+    active_espresso_brew_id: Mutex<Option<String>>,
 }
 
 fn unix_now() -> i64 {
@@ -168,8 +169,9 @@ impl CommunityService {
             poll_override_ms,
             live_tap_tx,
             live_tap_rx: Mutex::new(Some(live_tap_rx)),
-            espresso_tap_active: AtomicBool::new(false),
+            espresso_relay_open: AtomicBool::new(false),
             pour_over_tap_active: AtomicBool::new(false),
+            active_espresso_brew_id: Mutex::new(None),
         })
     }
 
@@ -303,11 +305,40 @@ impl CommunityService {
         &self.http
     }
 
+    pub(crate) fn set_espresso_relay_open(&self, open: bool) {
+        self.espresso_relay_open.store(open, Ordering::Release);
+    }
+
+    pub fn active_espresso_brew_id(&self) -> Option<String> {
+        self.active_espresso_brew_id.lock().clone()
+    }
+
+    pub(crate) fn set_active_espresso_brew_id(&self, id: Option<String>) {
+        *self.active_espresso_brew_id.lock() = id;
+    }
+
+    pub(crate) fn ensure_active_espresso_brew_id(&self) -> String {
+        let mut guard = self.active_espresso_brew_id.lock();
+        if let Some(existing) = guard.as_ref() {
+            return existing.clone();
+        }
+        let fresh = format!("esp-{}", Uuid::new_v4());
+        *guard = Some(fresh.clone());
+        fresh
+    }
+
     /// Non-blocking, zero-allocation-when-idle tap for Espresso status frames.
+    /// Once an espresso brew opens the relay, continues forwarding frames
+    /// (including consecutive non-active frames) until `live_relay` finishes
+    /// its termination debounce and marks the relay closed.
     pub fn tap_espresso_status(&self, status: &Value) {
         let active = is_active_espresso_status(status);
-        let was_active = self.espresso_tap_active.swap(active, Ordering::Relaxed);
-        if active || was_active {
+        let relay_open = self.espresso_relay_open.load(Ordering::Acquire);
+        if active || relay_open {
+            if active && !relay_open {
+                let _ = self.ensure_active_espresso_brew_id();
+                self.espresso_relay_open.store(true, Ordering::Release);
+            }
             let _ = self
                 .live_tap_tx
                 .try_send(LiveTapEvent::Espresso(status.clone()));

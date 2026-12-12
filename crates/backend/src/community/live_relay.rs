@@ -18,9 +18,9 @@
 //!   brew so flaky Wi-Fi never burns CPU or radio bandwidth mid-shot.
 //! - **Strictly unidirectional:** Never accepts or dispatches machine commands.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -36,7 +36,15 @@ const WS_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 const HTTP_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 const PRE_EXTRACT_WS_INTERVAL: Duration = Duration::from_secs(2);
 const PRE_EXTRACT_HTTP_INTERVAL: Duration = Duration::from_secs(5);
-const PRE_EXTRACT_BREAKER_COOLDOWN: Duration = Duration::from_secs(30);
+const BREAKER_BACKOFF_SECS: &[u64] = &[2, 4, 8];
+const PRIORITY_RETRY_DELAYS: &[Duration] = &[
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+const NON_ACTIVE_DEBOUNCE: Duration = Duration::from_secs(3);
+const NON_ACTIVE_MIN_OBSERVATIONS: u32 = 2;
+const IDLE_RECONCILE_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const KEYFRAME_INTERVAL: Duration = Duration::from_secs(3);
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -45,6 +53,123 @@ const MAX_RING_SAMPLES: usize = 256;
 const MAX_KEYFRAME_POINTS: usize = 120;
 const MAX_BATCH_SAMPLES: usize = 20;
 const CIRCUIT_BREAKER_FAILURES: u32 = 3;
+
+static PRODUCER_GENERATION: OnceLock<u64> = OnceLock::new();
+
+fn producer_generation() -> u64 {
+    *PRODUCER_GENERATION.get_or_init(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs().max(1))
+            .unwrap_or(1)
+    })
+}
+
+fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn format_observed_at_iso(ms: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+        .unwrap_or_else(chrono::Utc::now)
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn next_breaker_cooldown(trip_count: u32, jitter_seed: u64) -> Duration {
+    let idx = (trip_count.saturating_sub(1) as usize).min(BREAKER_BACKOFF_SECS.len() - 1);
+    Duration::from_secs(BREAKER_BACKOFF_SECS[idx]) + Duration::from_millis(jitter_seed % 1000)
+}
+
+#[derive(Debug, Default, Clone)]
+struct NonActiveDebounce {
+    first_seen_at: Option<Instant>,
+    observed_frames: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EspressoTerminationDecision {
+    KeepActive,
+    Terminate {
+        lifecycle_state: &'static str,
+        reason: &'static str,
+    },
+}
+
+/// Decides whether an observed non-active espresso status frame should end
+/// the live relay immediately or wait for sustained non-active confirmation.
+///
+/// Never terminates on silence alone — callers only invoke this when a real
+/// ESP32 status frame arrived.
+fn classify_espresso_non_active(
+    status: &Value,
+    has_extracted: bool,
+    debounce: &mut NonActiveDebounce,
+    now: Instant,
+) -> EspressoTerminationDecision {
+    let state = status
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let stage = status
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    if state == "error" || stage == "error" {
+        return EspressoTerminationDecision::Terminate {
+            lifecycle_state: "aborted",
+            reason: "machine_error",
+        };
+    }
+
+    if matches!(state.as_str(), "done" | "finished")
+        || matches!(stage.as_str(), "done" | "finished")
+    {
+        return EspressoTerminationDecision::Terminate {
+            lifecycle_state: "completed",
+            reason: "finished",
+        };
+    }
+
+    if has_extracted
+        && (matches!(
+            stage.as_str(),
+            "remove cup" | "click to purge" | "purge" | "purging"
+        ) || matches!(state.as_str(), "purge" | "purging"))
+    {
+        return EspressoTerminationDecision::Terminate {
+            lifecycle_state: "completed",
+            reason: "extraction_completed",
+        };
+    }
+
+    debounce.observed_frames = debounce.observed_frames.saturating_add(1);
+    let first = *debounce.first_seen_at.get_or_insert(now);
+    if debounce.observed_frames >= NON_ACTIVE_MIN_OBSERVATIONS
+        && now.duration_since(first) >= NON_ACTIVE_DEBOUNCE
+    {
+        if has_extracted {
+            EspressoTerminationDecision::Terminate {
+                lifecycle_state: "completed",
+                reason: "idle_after_extraction",
+            }
+        } else {
+            EspressoTerminationDecision::Terminate {
+                lifecycle_state: "aborted",
+                reason: "aborted_to_idle",
+            }
+        }
+    } else {
+        EspressoTerminationDecision::KeepActive
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum LiveTapEvent {
@@ -263,9 +388,11 @@ fn spawn_direct_ws_opener(
         let ws_url = ws_url.to_string();
         let stream_topic = stream_topic.to_string();
 
-        let Ok(Ok((mut ws_stream, _))) =
-            tokio::time::timeout(WS_CONNECT_TIMEOUT, tokio_tungstenite::connect_async(&ws_url))
-                .await
+        let Ok(Ok((mut ws_stream, _))) = tokio::time::timeout(
+            WS_CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async(&ws_url),
+        )
+        .await
         else {
             tracing::debug!("Direct live WebSocket connect failed; keeping HTTP fallback");
             return;
@@ -287,9 +414,12 @@ fn spawn_direct_ws_opener(
         let Ok(join_text) = serde_json::to_string(&join_frame) else {
             return;
         };
-        if tokio::time::timeout(WS_CONNECT_TIMEOUT, ws_stream.send(Message::Text(join_text.into())))
-            .await
-            .is_err()
+        if tokio::time::timeout(
+            WS_CONNECT_TIMEOUT,
+            ws_stream.send(Message::Text(join_text.into())),
+        )
+        .await
+        .is_err()
         {
             return;
         }
@@ -386,6 +516,7 @@ fn spawn_direct_ws_opener(
 struct ActiveEspressoRelay {
     session_id: String,
     seq: u64,
+    source_observed_at_ms: i64,
     profile_id: Option<String>,
     profile_name: String,
     target_weight_g: Option<f64>,
@@ -395,16 +526,19 @@ struct ActiveEspressoRelay {
     last_state: String,
     last_stage_name: Option<String>,
     last_extracting: bool,
+    has_extracted: bool,
     elapsed_ms: u64,
     ring: Vec<Value>,
     pending_batch: Vec<Value>,
     last_flush: Instant,
     last_keyframe: Instant,
     dirty_stage: bool,
+    non_active_debounce: NonActiveDebounce,
     breaker_cooldown_until: Option<Instant>,
     ws_rx: watch::Receiver<Option<DirectWsHandle>>,
     http_in_flight: Arc<AtomicBool>,
     consecutive_failures: Arc<AtomicU32>,
+    breaker_trip_count: Arc<AtomicU32>,
     breaker_tripped: Arc<AtomicBool>,
 }
 
@@ -412,6 +546,7 @@ struct ActiveEspressoRelay {
 struct ActivePourOverRelay {
     session_id: String,
     seq: u64,
+    source_observed_at_ms: i64,
     last_state: PourOverLiveState,
     ring: Vec<Value>,
     pending_batch: Vec<Value>,
@@ -422,6 +557,7 @@ struct ActivePourOverRelay {
     ws_rx: watch::Receiver<Option<DirectWsHandle>>,
     http_in_flight: Arc<AtomicBool>,
     consecutive_failures: Arc<AtomicU32>,
+    breaker_trip_count: Arc<AtomicU32>,
     breaker_tripped: Arc<AtomicBool>,
 }
 
@@ -520,23 +656,23 @@ async fn send_live_packet(
 
 /// Non-blocking HTTP POST helper (at most 1 in-flight request per brew so the
 /// telemetry select loop NEVER stalls waiting for a serverless round-trip).
+#[allow(clippy::too_many_arguments)]
 fn spawn_http_relay(
     app: Arc<App>,
     payload: Value,
     in_flight: Arc<AtomicBool>,
     failures: Arc<AtomicU32>,
+    trip_count: Arc<AtomicU32>,
     breaker: Arc<AtomicBool>,
     label: &'static str,
     session_id: String,
-    force: bool,
 ) {
     if breaker.load(Ordering::Relaxed) {
         return;
     }
-    if !force
-        && in_flight
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
+    if in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
     {
         return;
     }
@@ -546,28 +682,90 @@ fn spawn_http_relay(
         {
             if send_live_packet(app.community.http_client(), &api_base, &token, &payload).await {
                 failures.store(0, Ordering::Relaxed);
+                trip_count.store(0, Ordering::Relaxed);
             } else {
                 let count = failures.fetch_add(1, Ordering::Relaxed) + 1;
                 if count >= CIRCUIT_BREAKER_FAILURES {
+                    let trips = trip_count.fetch_add(1, Ordering::Relaxed) + 1;
                     breaker.store(true, Ordering::Relaxed);
                     tracing::warn!(
-                        "Community live relay circuit breaker tripped after {} failures ({} {})",
+                        "Community live relay circuit breaker tripped after {} failures (trip #{}, {} {})",
                         count,
+                        trips,
                         label,
                         session_id
                     );
                 }
             }
         }
-        if !force {
-            in_flight.store(false, Ordering::Release);
-        }
+        in_flight.store(false, Ordering::Release);
     });
+}
+
+/// Priority HTTP delivery for terminal (`ended: true`) transitions and idle
+/// reconciliation. Completely independent of the telemetry circuit breaker
+/// and in-flight guard, with bounded 1s -> 2s -> 4s retry backoff.
+fn spawn_priority_http_relay(
+    app: Arc<App>,
+    payload: Value,
+    label: &'static str,
+    session_id: String,
+) {
+    tokio::spawn(async move {
+        for attempt in 0..=PRIORITY_RETRY_DELAYS.len() {
+            if let Some((api_base, token, _machine_name, _serial)) =
+                app.community.live_relay_credentials(&app).await
+                && send_live_packet(app.community.http_client(), &api_base, &token, &payload).await
+            {
+                return;
+            }
+            if let Some(delay) = PRIORITY_RETRY_DELAYS.get(attempt) {
+                tokio::time::sleep(*delay).await;
+            }
+        }
+        tracing::warn!(
+            "Community priority live relay exhausted retries ({} {})",
+            label,
+            session_id
+        );
+    });
+}
+
+fn maybe_recover_breaker(
+    breaker_tripped: &AtomicBool,
+    consecutive_failures: &AtomicU32,
+    breaker_trip_count: &AtomicU32,
+    breaker_cooldown_until: &mut Option<Instant>,
+    dirty_stage: &mut bool,
+    now: Instant,
+    jitter_seed: u64,
+) {
+    if !breaker_tripped.load(Ordering::Relaxed) {
+        *breaker_cooldown_until = None;
+        return;
+    }
+    match *breaker_cooldown_until {
+        None => {
+            let trips = breaker_trip_count.load(Ordering::Relaxed).max(1);
+            *breaker_cooldown_until = Some(now + next_breaker_cooldown(trips, jitter_seed));
+        }
+        Some(until) if now >= until => {
+            consecutive_failures.store(0, Ordering::Relaxed);
+            breaker_tripped.store(false, Ordering::Relaxed);
+            *breaker_cooldown_until = None;
+            *dirty_stage = true;
+        }
+        _ => {}
+    }
 }
 
 pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>) {
     let mut espresso: Option<ActiveEspressoRelay> = None;
     let mut pour_over: Option<ActivePourOverRelay> = None;
+    let mut idle_reconcile_done = false;
+    let mut last_idle_reconcile_attempt: Option<Instant> = None;
+    let idle_reconcile_in_flight = Arc::new(AtomicBool::new(false));
+    let idle_reconcile_succeeded = Arc::new(AtomicBool::new(false));
     let mut ticker = tokio::time::interval(WS_FLUSH_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -579,9 +777,11 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                 };
                 match event {
                     LiveTapEvent::Espresso(status) => {
+                        let now = Instant::now();
+                        let observed_at_ms = unix_now_ms();
                         let active = is_active_espresso_status(&status);
                         if active {
-                            let now = Instant::now();
+                            idle_reconcile_done = true;
                             let sample = build_espresso_sample(&status);
                             let elapsed_ms = sample.get("time").and_then(Value::as_u64).unwrap_or(0);
                             let profile_id = status.get("id").and_then(Value::as_str).map(String::from);
@@ -607,7 +807,7 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                             let relay = espresso.get_or_insert_with(|| {
                                 let (target_weight_g, hint_target_temp_c, stage_names) = read_loaded_profile_hints(&app);
                                 let resolved_target_temp = live_target_temp_c.or(hint_target_temp_c);
-                                let session_id = format!("esp-{}", Uuid::new_v4());
+                                let session_id = app.community.ensure_active_espresso_brew_id();
                                 let ws_rx = spawn_direct_ws_opener(
                                     app.clone(),
                                     session_id.clone(),
@@ -622,6 +822,7 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                 ActiveEspressoRelay {
                                     session_id,
                                     seq: 0,
+                                    source_observed_at_ms: observed_at_ms,
                                     profile_id: profile_id.clone(),
                                     profile_name: profile_name.clone(),
                                     target_weight_g,
@@ -631,19 +832,25 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                     last_state: state_str.clone(),
                                     last_stage_name: stage_name.clone(),
                                     last_extracting: extracting,
+                                    has_extracted: extracting,
                                     elapsed_ms,
                                     ring: Vec::with_capacity(64),
                                     pending_batch: Vec::with_capacity(MAX_BATCH_SAMPLES),
                                     last_flush: now - PRE_EXTRACT_HTTP_INTERVAL,
                                     last_keyframe: now - PRE_EXTRACT_HTTP_INTERVAL,
                                     dirty_stage: true,
+                                    non_active_debounce: NonActiveDebounce::default(),
                                     breaker_cooldown_until: None,
                                     ws_rx,
                                     http_in_flight: Arc::new(AtomicBool::new(false)),
                                     consecutive_failures: Arc::new(AtomicU32::new(0)),
+                                    breaker_trip_count: Arc::new(AtomicU32::new(0)),
                                     breaker_tripped: Arc::new(AtomicBool::new(false)),
                                 }
                             });
+
+                            relay.non_active_debounce = NonActiveDebounce::default();
+                            relay.source_observed_at_ms = observed_at_ms;
 
                             // Reset ring if a back-to-back shot restarted at time 0.
                             if let Some(prev_t) = relay.ring.last().and_then(|v| v.get("time")).and_then(Value::as_u64)
@@ -651,8 +858,11 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                             {
                                 relay.ring.clear();
                                 relay.pending_batch.clear();
-                                relay.session_id = format!("esp-{}", Uuid::new_v4());
+                                let next_session_id = format!("esp-{}", Uuid::new_v4());
+                                app.community.set_active_espresso_brew_id(Some(next_session_id.clone()));
+                                relay.session_id = next_session_id;
                                 relay.seq = 0;
+                                relay.has_extracted = extracting;
                                 relay.ws_rx = spawn_direct_ws_opener(
                                     app.clone(),
                                     relay.session_id.clone(),
@@ -665,7 +875,9 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                     }),
                                 );
                                 relay.consecutive_failures.store(0, Ordering::Relaxed);
+                                relay.breaker_trip_count.store(0, Ordering::Relaxed);
                                 relay.breaker_tripped.store(false, Ordering::Relaxed);
+                                relay.breaker_cooldown_until = None;
                             }
 
                             let became_extracting = !relay.last_extracting && extracting;
@@ -678,6 +890,7 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                 // tripped the HTTP breaker on a transient Wi-Fi hiccup. Always
                                 // recover cleanly when extraction actually begins.
                                 relay.consecutive_failures.store(0, Ordering::Relaxed);
+                                relay.breaker_trip_count.store(0, Ordering::Relaxed);
                                 relay.breaker_tripped.store(false, Ordering::Relaxed);
                                 relay.breaker_cooldown_until = None;
                                 let ws_alive = relay
@@ -707,6 +920,9 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                             relay.last_state = state_str;
                             relay.last_stage_name = stage_name;
                             relay.last_extracting = extracting;
+                            if extracting {
+                                relay.has_extracted = true;
+                            }
                             relay.elapsed_ms = elapsed_ms;
                             if stage_changed {
                                 relay.dirty_stage = true;
@@ -722,44 +938,64 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                 }
                                 relay.pending_batch.push(sample);
                             }
-                        } else if let Some(mut finished) = espresso.take()
-                            && !finished.breaker_tripped.load(Ordering::Relaxed)
-                            && let Some((_api_base, _token, machine_name, serial)) =
-                                app.community.live_relay_credentials(&app).await
-                        {
-                            finished.seq += 1;
-                            let ws_topic = finished
-                                .ws_rx
-                                .borrow()
-                                .as_ref()
-                                .filter(|w| w.is_alive())
-                                .map(|w| w.stream_topic.clone());
-                            let payload = build_espresso_payload(
-                                &finished,
-                                &machine_name,
-                                serial.as_deref(),
-                                ws_topic.as_deref(),
-                                !finished.ring.is_empty(),
-                                true,
-                            );
-                            if let Some(ws) = finished.ws_rx.borrow().as_ref() {
-                                ws.try_broadcast(&payload, finished.seq);
+                        } else if let Some(relay) = espresso.as_mut() {
+                            relay.source_observed_at_ms = observed_at_ms;
+                            if let EspressoTerminationDecision::Terminate {
+                                lifecycle_state,
+                                reason,
+                            } = classify_espresso_non_active(
+                                &status,
+                                relay.has_extracted,
+                                &mut relay.non_active_debounce,
+                                now,
+                            ) && let Some(mut finished) = espresso.take()
+                            {
+                                app.community.set_active_espresso_brew_id(None);
+                                app.community.set_espresso_relay_open(false);
+                                finished.seq += 1;
+                                finished.source_observed_at_ms = observed_at_ms;
+                                let ws_topic = finished
+                                    .ws_rx
+                                    .borrow()
+                                    .as_ref()
+                                    .filter(|w| w.is_alive())
+                                    .map(|w| w.stream_topic.clone());
+                                let (machine_name, serial) = app
+                                    .community
+                                    .live_relay_credentials(&app)
+                                    .await
+                                    .map(|(_, _, m, s)| (m, s))
+                                    .unwrap_or_else(|| ("Meticulous".into(), None));
+                                let payload = build_espresso_payload(
+                                    &finished,
+                                    &machine_name,
+                                    serial.as_deref(),
+                                    ws_topic.as_deref(),
+                                    !finished.ring.is_empty(),
+                                    true,
+                                    lifecycle_state,
+                                    Some(reason),
+                                );
+                                if let Some(ws) = finished.ws_rx.borrow().as_ref() {
+                                    ws.try_broadcast(&payload, finished.seq);
+                                }
+                                spawn_priority_http_relay(
+                                    app.clone(),
+                                    payload,
+                                    "espresso",
+                                    finished.session_id.clone(),
+                                );
                             }
-                            spawn_http_relay(
-                                app.clone(),
-                                payload,
-                                finished.http_in_flight.clone(),
-                                finished.consecutive_failures.clone(),
-                                finished.breaker_tripped.clone(),
-                                "espresso",
-                                finished.session_id.clone(),
-                                true,
-                            );
+                        } else {
+                            app.community.set_active_espresso_brew_id(None);
+                            app.community.set_espresso_relay_open(false);
                         }
                     }
                     LiveTapEvent::PourOver(snap) => {
+                        let observed_at_ms = unix_now_ms();
                         let active = is_active_pour_over_stage(&snap);
                         if active {
+                            idle_reconcile_done = true;
                             let now = Instant::now();
                             let run_id = snap
                                 .run_id
@@ -781,6 +1017,7 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                 pour_over = Some(ActivePourOverRelay {
                                     session_id: run_id,
                                     seq: 0,
+                                    source_observed_at_ms: observed_at_ms,
                                     last_state: (*snap).clone(),
                                     ring: Vec::with_capacity(64),
                                     pending_batch: Vec::with_capacity(MAX_BATCH_SAMPLES),
@@ -791,10 +1028,38 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                     ws_rx,
                                     http_in_flight: Arc::new(AtomicBool::new(false)),
                                     consecutive_failures: Arc::new(AtomicU32::new(0)),
+                                    breaker_trip_count: Arc::new(AtomicU32::new(0)),
                                     breaker_tripped: Arc::new(AtomicBool::new(false)),
                                 });
                             }
                             if let Some(relay) = pour_over.as_mut() {
+                                let stage_changed = relay.last_state.stage != snap.stage;
+                                let started_pouring =
+                                    relay.last_state.stage == "ready" && snap.stage == "pouring";
+                                relay.source_observed_at_ms = observed_at_ms;
+                                if stage_changed {
+                                    relay.dirty_stage = true;
+                                }
+                                if started_pouring {
+                                    relay.consecutive_failures.store(0, Ordering::Relaxed);
+                                    relay.breaker_trip_count.store(0, Ordering::Relaxed);
+                                    relay.breaker_tripped.store(false, Ordering::Relaxed);
+                                    relay.breaker_cooldown_until = None;
+                                    let ws_alive = relay
+                                        .ws_rx
+                                        .borrow()
+                                        .as_ref()
+                                        .map(DirectWsHandle::is_alive)
+                                        .unwrap_or(false);
+                                    if !ws_alive {
+                                        relay.ws_rx = spawn_direct_ws_opener(
+                                            app.clone(),
+                                            relay.session_id.clone(),
+                                            "pour_over",
+                                            None,
+                                        );
+                                    }
+                                }
                                 if snap.stage == "ready" {
                                     relay.ring.clear();
                                     relay.pending_batch.clear();
@@ -810,12 +1075,19 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                 }
                                 relay.last_state = *snap;
                             }
-                        } else if let Some(mut finished) = pour_over.take()
-                            && !finished.breaker_tripped.load(Ordering::Relaxed)
-                            && let Some((_api_base, _token, machine_name, serial)) =
-                                app.community.live_relay_credentials(&app).await
-                        {
+                        } else if let Some(mut finished) = pour_over.take() {
+                            let lifecycle_state = if snap.stage.eq_ignore_ascii_case("result") {
+                                "completed"
+                            } else {
+                                "aborted"
+                            };
+                            let terminal_reason = if lifecycle_state == "completed" {
+                                "pour_over_completed"
+                            } else {
+                                "pour_over_aborted"
+                            };
                             finished.last_state = *snap;
+                            finished.source_observed_at_ms = observed_at_ms;
                             finished.seq += 1;
                             let ws_topic = finished
                                 .ws_rx
@@ -823,6 +1095,12 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                 .as_ref()
                                 .filter(|w| w.is_alive())
                                 .map(|w| w.stream_topic.clone());
+                            let (machine_name, serial) = app
+                                .community
+                                .live_relay_credentials(&app)
+                                .await
+                                .map(|(_, _, m, s)| (m, s))
+                                .unwrap_or_else(|| ("Meticulous".into(), None));
                             let payload = build_pour_over_payload(
                                 &finished,
                                 &machine_name,
@@ -830,19 +1108,17 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                 ws_topic.as_deref(),
                                 true,
                                 true,
+                                lifecycle_state,
+                                Some(terminal_reason),
                             );
                             if let Some(ws) = finished.ws_rx.borrow().as_ref() {
                                 ws.try_broadcast(&payload, finished.seq);
                             }
-                            spawn_http_relay(
+                            spawn_priority_http_relay(
                                 app.clone(),
                                 payload,
-                                finished.http_in_flight.clone(),
-                                finished.consecutive_failures.clone(),
-                                finished.breaker_tripped.clone(),
                                 "pour-over",
                                 finished.session_id.clone(),
-                                true,
                             );
                         }
                     }
@@ -850,24 +1126,62 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
             }
             _ = ticker.tick() => {
                 let now = Instant::now();
-                if let Some(relay) = espresso.as_mut() {
-                    // During long pre-extraction (heating + click-to-start hold can last 15 min),
-                    // allow the circuit breaker to auto-recover after a 30s cooldown so a brief
-                    // Wi-Fi blip never permanently kills the pill before the shot starts.
-                    if !relay.last_extracting && relay.breaker_tripped.load(Ordering::Relaxed) {
-                        match relay.breaker_cooldown_until {
-                            None => {
-                                relay.breaker_cooldown_until = Some(now + PRE_EXTRACT_BREAKER_COOLDOWN);
-                            }
-                            Some(until) if now >= until => {
-                                relay.consecutive_failures.store(0, Ordering::Relaxed);
-                                relay.breaker_tripped.store(false, Ordering::Relaxed);
-                                relay.breaker_cooldown_until = None;
-                                relay.dirty_stage = true;
-                            }
-                            _ => {}
+                if !idle_reconcile_done {
+                    if espresso.is_some()
+                        || pour_over.is_some()
+                        || idle_reconcile_succeeded.load(Ordering::Relaxed)
+                    {
+                        idle_reconcile_done = true;
+                    } else if !idle_reconcile_in_flight.load(Ordering::Acquire)
+                        && last_idle_reconcile_attempt
+                            .is_none_or(|t| now.duration_since(t) >= IDLE_RECONCILE_POLL_INTERVAL)
+                        && app.machine.is_idle()
+                        && !app.pour_over_session.has_active_session()
+                    {
+                        last_idle_reconcile_attempt = Some(now);
+                        if idle_reconcile_in_flight
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                            .is_ok()
+                        {
+                            let app_clone = app.clone();
+                            let in_flight = idle_reconcile_in_flight.clone();
+                            let succeeded = idle_reconcile_succeeded.clone();
+                            tokio::spawn(async move {
+                                if let Some((api_base, token, _machine_name, _serial)) =
+                                    app_clone.community.live_relay_credentials(&app_clone).await
+                                {
+                                    let body = json!({
+                                        "action": "idle_reconcile",
+                                        "producerGeneration": producer_generation(),
+                                        "sourceObservedAt": format_observed_at_iso(unix_now_ms()),
+                                    });
+                                    if send_live_packet(
+                                        app_clone.community.http_client(),
+                                        &api_base,
+                                        &token,
+                                        &body,
+                                    )
+                                    .await
+                                    {
+                                        succeeded.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                                in_flight.store(false, Ordering::Release);
+                            });
                         }
                     }
+                }
+
+                if let Some(relay) = espresso.as_mut() {
+                    maybe_recover_breaker(
+                        &relay.breaker_tripped,
+                        &relay.consecutive_failures,
+                        &relay.breaker_trip_count,
+                        &mut relay.breaker_cooldown_until,
+                        &mut relay.dirty_stage,
+                        now,
+                        relay.seq.wrapping_add(relay.source_observed_at_ms as u64),
+                    );
 
                     if !relay.breaker_tripped.load(Ordering::Relaxed)
                         && let Some((_api_base, _token, machine_name, serial)) =
@@ -907,6 +1221,8 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                 ws_topic.as_deref(),
                                 include_keyframe,
                                 false,
+                                "active",
+                                None,
                             );
                             relay.pending_batch.clear();
                             relay.dirty_stage = false;
@@ -924,71 +1240,86 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
 
                             // When direct WS is live, only send 1 lightweight HTTP keyframe every 3 s
                             // (or 5 s keepalive during pre-extraction) on private `live-brew:<userId>`
-                            // so mid-shot joiners pick up `streamTopic`.
+                            // so mid-shot joiners pick up `streamTopic` and durable checkpoints stay fresh.
                             if !sent_over_ws || include_keyframe {
                                 spawn_http_relay(
                                     app.clone(),
                                     payload,
                                     relay.http_in_flight.clone(),
                                     relay.consecutive_failures.clone(),
+                                    relay.breaker_trip_count.clone(),
                                     relay.breaker_tripped.clone(),
                                     "espresso",
                                     relay.session_id.clone(),
-                                    false,
                                 );
                             }
                         }
                     }
                 }
 
-                if let Some(relay) = pour_over.as_mut()
-                    && !relay.breaker_tripped.load(Ordering::Relaxed)
-                    && let Some((_api_base, _token, machine_name, serial)) =
-                        app.community.live_relay_credentials(&app).await
-                {
-                    let ws_topic = relay
-                        .ws_rx
-                        .borrow()
-                        .as_ref()
-                        .filter(|w| w.is_alive())
-                        .map(|w| w.stream_topic.clone());
-                    let interval = if ws_topic.is_some() { WS_FLUSH_INTERVAL } else { HTTP_FLUSH_INTERVAL };
-                    if now.duration_since(relay.last_flush) >= interval {
-                        relay.seq += 1;
-                        let include_keyframe =
-                            relay.seq == 1 || now.duration_since(relay.last_keyframe) >= KEYFRAME_INTERVAL;
-                        let payload = build_pour_over_payload(
-                            relay,
-                            &machine_name,
-                            serial.as_deref(),
-                            ws_topic.as_deref(),
-                            include_keyframe,
-                            false,
-                        );
-                        relay.pending_batch.clear();
-                        relay.last_flush = now;
-                        if include_keyframe {
-                            relay.last_keyframe = now;
-                        }
+                if let Some(relay) = pour_over.as_mut() {
+                    maybe_recover_breaker(
+                        &relay.breaker_tripped,
+                        &relay.consecutive_failures,
+                        &relay.breaker_trip_count,
+                        &mut relay.breaker_cooldown_until,
+                        &mut relay.dirty_stage,
+                        now,
+                        relay.seq.wrapping_add(relay.source_observed_at_ms as u64),
+                    );
 
-                        let sent_over_ws = relay
+                    if !relay.breaker_tripped.load(Ordering::Relaxed)
+                        && let Some((_api_base, _token, machine_name, serial)) =
+                            app.community.live_relay_credentials(&app).await
+                    {
+                        let ws_topic = relay
                             .ws_rx
                             .borrow()
                             .as_ref()
-                            .map(|ws| ws.try_broadcast(&payload, relay.seq))
-                            .unwrap_or(false);
-
-                        if !sent_over_ws || include_keyframe {
-                            spawn_http_relay(
-                                app.clone(),
-                                payload,
-                                relay.http_in_flight.clone(),
-                                relay.consecutive_failures.clone(),
-                                relay.breaker_tripped.clone(),
-                                "pour-over",
-                                relay.session_id.clone(),
+                            .filter(|w| w.is_alive())
+                            .map(|w| w.stream_topic.clone());
+                        let interval = if ws_topic.is_some() { WS_FLUSH_INTERVAL } else { HTTP_FLUSH_INTERVAL };
+                        if relay.dirty_stage || now.duration_since(relay.last_flush) >= interval {
+                            relay.seq += 1;
+                            let include_keyframe = relay.seq == 1
+                                || relay.dirty_stage
+                                || now.duration_since(relay.last_keyframe) >= KEYFRAME_INTERVAL;
+                            let payload = build_pour_over_payload(
+                                relay,
+                                &machine_name,
+                                serial.as_deref(),
+                                ws_topic.as_deref(),
+                                include_keyframe,
                                 false,
+                                "active",
+                                None,
                             );
+                            relay.pending_batch.clear();
+                            relay.dirty_stage = false;
+                            relay.last_flush = now;
+                            if include_keyframe {
+                                relay.last_keyframe = now;
+                            }
+
+                            let sent_over_ws = relay
+                                .ws_rx
+                                .borrow()
+                                .as_ref()
+                                .map(|ws| ws.try_broadcast(&payload, relay.seq))
+                                .unwrap_or(false);
+
+                            if !sent_over_ws || include_keyframe {
+                                spawn_http_relay(
+                                    app.clone(),
+                                    payload,
+                                    relay.http_in_flight.clone(),
+                                    relay.consecutive_failures.clone(),
+                                    relay.breaker_trip_count.clone(),
+                                    relay.breaker_tripped.clone(),
+                                    "pour-over",
+                                    relay.session_id.clone(),
+                                );
+                            }
                         }
                     }
                 }
@@ -997,6 +1328,7 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_espresso_payload(
     relay: &ActiveEspressoRelay,
     machine_name: &str,
@@ -1004,6 +1336,8 @@ fn build_espresso_payload(
     stream_topic: Option<&str>,
     include_keyframe: bool,
     ended: bool,
+    lifecycle_state: &str,
+    terminal_reason: Option<&str>,
 ) -> Value {
     let mut esp = json!({
         "meta": {
@@ -1033,18 +1367,27 @@ fn build_espresso_payload(
         "brewType": "espresso",
         "sessionId": relay.session_id,
         "seq": relay.seq,
+        "producerGeneration": producer_generation(),
+        "sourceObservedAt": format_observed_at_iso(relay.source_observed_at_ms),
+        "lifecycleState": lifecycle_state,
         "elapsedMs": relay.elapsed_ms,
         "machineName": machine_name,
         "machineSerial": serial,
         "ended": ended,
         "espresso": esp,
     });
-    if let (Some(topic), Some(obj)) = (stream_topic, root.as_object_mut()) {
-        obj.insert("streamTopic".into(), json!(topic));
+    if let Some(obj) = root.as_object_mut() {
+        if let Some(topic) = stream_topic {
+            obj.insert("streamTopic".into(), json!(topic));
+        }
+        if let Some(reason) = terminal_reason {
+            obj.insert("terminalReason".into(), json!(reason));
+        }
     }
     root
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_pour_over_payload(
     relay: &ActivePourOverRelay,
     machine_name: &str,
@@ -1052,6 +1395,8 @@ fn build_pour_over_payload(
     stream_topic: Option<&str>,
     include_keyframe: bool,
     ended: bool,
+    lifecycle_state: &str,
+    terminal_reason: Option<&str>,
 ) -> Value {
     let mut po = json!({
         "state": relay.last_state,
@@ -1071,14 +1416,22 @@ fn build_pour_over_payload(
         "brewType": "pour_over",
         "sessionId": relay.session_id,
         "seq": relay.seq,
+        "producerGeneration": producer_generation(),
+        "sourceObservedAt": format_observed_at_iso(relay.source_observed_at_ms),
+        "lifecycleState": lifecycle_state,
         "elapsedMs": relay.last_state.elapsed_ms.max(0.0).round() as u64,
         "machineName": machine_name,
         "machineSerial": serial,
         "ended": ended,
         "pourOver": po,
     });
-    if let (Some(topic), Some(obj)) = (stream_topic, root.as_object_mut()) {
-        obj.insert("streamTopic".into(), json!(topic));
+    if let Some(obj) = root.as_object_mut() {
+        if let Some(topic) = stream_topic {
+            obj.insert("streamTopic".into(), json!(topic));
+        }
+        if let Some(reason) = terminal_reason {
+            obj.insert("terminalReason".into(), json!(reason));
+        }
     }
     root
 }
@@ -1152,5 +1505,126 @@ mod tests {
         assert!(sampled.len() <= 121);
         assert_eq!(sampled.first(), pts.first());
         assert_eq!(sampled.last(), pts.last());
+    }
+
+    #[test]
+    fn transient_idle_glitch_during_preheat_does_not_terminate_session() {
+        let mut debounce = NonActiveDebounce::default();
+        let t0 = Instant::now();
+        let idle = json!({"state": "idle", "extracting": false, "name": "idle"});
+
+        // Single glitch frame must keep the session active.
+        assert_eq!(
+            classify_espresso_non_active(&idle, false, &mut debounce, t0),
+            EspressoTerminationDecision::KeepActive
+        );
+        // Second frame within 2.5s must still keep active.
+        assert_eq!(
+            classify_espresso_non_active(
+                &idle,
+                false,
+                &mut debounce,
+                t0 + Duration::from_millis(2500)
+            ),
+            EspressoTerminationDecision::KeepActive
+        );
+        // Sustained non-active frame at >= 3s terminates as aborted pre-extraction.
+        assert_eq!(
+            classify_espresso_non_active(&idle, false, &mut debounce, t0 + Duration::from_secs(3)),
+            EspressoTerminationDecision::Terminate {
+                lifecycle_state: "aborted",
+                reason: "aborted_to_idle",
+            }
+        );
+    }
+
+    #[test]
+    fn explicit_remove_cup_after_extraction_terminates_immediately_as_completed() {
+        let mut debounce = NonActiveDebounce::default();
+        let t0 = Instant::now();
+        let remove_cup = json!({"state": "brewing", "extracting": false, "name": "remove cup"});
+
+        assert_eq!(
+            classify_espresso_non_active(&remove_cup, true, &mut debounce, t0),
+            EspressoTerminationDecision::Terminate {
+                lifecycle_state: "completed",
+                reason: "extraction_completed",
+            }
+        );
+    }
+
+    #[test]
+    fn explicit_error_terminates_immediately_as_aborted() {
+        let mut debounce = NonActiveDebounce::default();
+        let t0 = Instant::now();
+        let err = json!({"state": "error", "extracting": false, "name": "error"});
+
+        assert_eq!(
+            classify_espresso_non_active(&err, false, &mut debounce, t0),
+            EspressoTerminationDecision::Terminate {
+                lifecycle_state: "aborted",
+                reason: "machine_error",
+            }
+        );
+    }
+
+    #[test]
+    fn breaker_cooldown_is_bounded_between_2s_and_9s() {
+        assert_eq!(next_breaker_cooldown(1, 0), Duration::from_secs(2));
+        assert_eq!(next_breaker_cooldown(2, 500), Duration::from_millis(4500));
+        assert_eq!(next_breaker_cooldown(3, 999), Duration::from_millis(8999));
+        assert_eq!(next_breaker_cooldown(10, 250), Duration::from_millis(8250));
+    }
+
+    #[test]
+    fn espresso_payload_preserves_source_observed_timestamp_and_generation() {
+        let (_tx, ws_rx) = watch::channel(None);
+        let now = Instant::now();
+        let relay = ActiveEspressoRelay {
+            session_id: "esp-test-1".into(),
+            seq: 7,
+            source_observed_at_ms: 1_750_000_000_123,
+            profile_id: Some("prof-1".into()),
+            profile_name: "Light Roast".into(),
+            target_weight_g: Some(40.0),
+            target_temp_c: Some(92.0),
+            current_temp_c: Some(91.5),
+            stage_names: vec!["Fill".into(), "Bloom".into()],
+            last_state: "brewing".into(),
+            last_stage_name: Some("click to start".into()),
+            last_extracting: false,
+            has_extracted: false,
+            elapsed_ms: 0,
+            ring: Vec::new(),
+            pending_batch: Vec::new(),
+            last_flush: now,
+            last_keyframe: now,
+            dirty_stage: false,
+            non_active_debounce: NonActiveDebounce::default(),
+            breaker_cooldown_until: None,
+            ws_rx,
+            http_in_flight: Arc::new(AtomicBool::new(false)),
+            consecutive_failures: Arc::new(AtomicU32::new(0)),
+            breaker_trip_count: Arc::new(AtomicU32::new(0)),
+            breaker_tripped: Arc::new(AtomicBool::new(false)),
+        };
+
+        let payload = build_espresso_payload(
+            &relay,
+            "Meticulous",
+            None,
+            None,
+            true,
+            false,
+            "active",
+            None,
+        );
+        assert_eq!(
+            payload["sourceObservedAt"],
+            json!("2025-06-15T15:06:40.123Z")
+        );
+        assert_eq!(payload["lifecycleState"], json!("active"));
+        assert!(payload["producerGeneration"].as_u64().unwrap_or(0) > 0);
+        assert!(payload.get("terminalReason").is_none());
     }
 }
