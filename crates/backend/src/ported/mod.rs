@@ -10,6 +10,7 @@ mod test_api_notifications;
 mod test_api_profiles;
 mod test_api_settings;
 mod test_api_sounds;
+mod test_api_v2;
 mod test_config;
 mod test_local_access_policy;
 mod test_machine_device_uuid;

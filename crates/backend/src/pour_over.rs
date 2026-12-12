@@ -243,7 +243,10 @@ impl PourOverProfileManager {
             return Err(PourOverProfileError::Limit);
         }
         let free = nix::sys::statvfs::statvfs(&self.dir)
-            .map(|s| s.blocks_available() * s.fragment_size())
+            .map(|s| {
+                let bytes = u128::from(s.blocks_available()) * u128::from(s.fragment_size());
+                u64::try_from(bytes).unwrap_or(u64::MAX)
+            })
             .unwrap_or(u64::MAX);
         if free < MIN_FREE_PROFILE_BYTES + serialized.len() as u64 {
             return Err(PourOverProfileError::Storage(

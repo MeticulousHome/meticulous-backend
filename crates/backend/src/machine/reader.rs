@@ -1,11 +1,11 @@
 //! `Machine._read_data`: every line from the ESP32, in the Python's order of
 //! checks and effects.
 
+use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
-use serialport::SerialPort;
 
 use esp::{ButtonEvent, ClassifiedLine, EspLine, MachineStatus};
 
@@ -21,7 +21,7 @@ use super::{
 
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
 
-pub(super) fn run(app: Arc<App>, port: Box<dyn SerialPort>) {
+pub(super) fn run(app: Arc<App>, port: Box<dyn Read + Send>) {
     let machine = &app.machine;
     let mut reader = LineReader::new(port);
     {
@@ -425,7 +425,9 @@ fn handle_shot_data(app: &Arc<App>, data: esp::ShotData) {
 
     for effect in effects {
         match effect {
-            Effect::ShotStart(push_to_brew_ms) => app.shots.start(push_to_brew_ms),
+            Effect::ShotStart(push_to_brew_ms) => app
+                .shots
+                .start_with_live_brew_id(push_to_brew_ms, app.community.active_espresso_brew_id()),
             Effect::ShotStop => app.shots.stop(app),
             Effect::Sound(sound) => {
                 app.sounds.play_event(sound);

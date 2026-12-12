@@ -10,8 +10,10 @@
   "emits": [
     "OSUpdate",
     "button",
+    "community_status",
     "heater_status",
     "notification",
+    "pour_over",
     "profile",
     "profileHover",
     "report_progress",

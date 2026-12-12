@@ -87,6 +87,7 @@ pub struct Shot {
     pub extraction_time: Option<i64>,
     pub id: String,
     pub push_to_brew_time: i64,
+    pub live_brew_id: Option<String>,
 }
 
 /// Python `max(value, 0)` on a number from the ESP: a negative value gives
@@ -112,6 +113,7 @@ impl Shot {
             extraction_time: None,
             id: uuid::Uuid::new_v4().to_string(),
             push_to_brew_time,
+            live_brew_id: None,
         }
     }
 
@@ -192,6 +194,9 @@ impl Shot {
         shot.insert("data".into(), Value::Array(self.data.clone()));
         shot.insert("id".into(), json!(self.id));
         shot.insert("push_to_brew_time".into(), json!(self.push_to_brew_time));
+        if let Some(live_brew_id) = &self.live_brew_id {
+            shot.insert("live_brew_id".into(), json!(live_brew_id));
+        }
         if let Some(profile) = &self.profile
             && crate::config::python_truthy(profile)
         {
@@ -241,7 +246,13 @@ impl ShotManager {
     }
 
     pub fn start(&self, push_to_brew_time: i64) {
-        self.state.lock().current = Some(Shot::new(push_to_brew_time));
+        self.start_with_live_brew_id(push_to_brew_time, None);
+    }
+
+    pub fn start_with_live_brew_id(&self, push_to_brew_time: i64, live_brew_id: Option<String>) {
+        let mut shot = Shot::new(push_to_brew_time);
+        shot.live_brew_id = live_brew_id;
+        self.state.lock().current = Some(shot);
     }
 
     /// `ShotManager._current_shot.startTime = ...`: the start time names the
@@ -336,6 +347,11 @@ impl ShotManager {
             return;
         };
         let mut data = shot.to_json();
+        if !data.contains_key("live_brew_id")
+            && let Some(live_brew_id) = app.community.active_espresso_brew_id()
+        {
+            data.insert("live_brew_id".into(), json!(live_brew_id));
+        }
         if !data.contains_key("profile")
             && let Some(last) = app.profiles.last_profile()
         {
@@ -376,6 +392,13 @@ impl ShotManager {
                             pyfmt::repr_f64(started.elapsed().as_secs_f64() * 1000.0)
                         );
                         tracing::info!("Shot ingested with history id: {history_id}");
+                        let _ = app
+                            .brew_events
+                            .send(crate::unified_profiles::BrewCompletedEvent {
+                                id: shot.id.clone(),
+                                brew_type: crate::unified_profiles::BrewType::Espresso,
+                                file: file.clone(),
+                            });
                     }
                     Err(error) => tracing::error!("Failed to insert shot into sqlite: {error}"),
                 }
@@ -407,5 +430,13 @@ mod tests {
         assert_eq!(py_max_zero(&PyNum::Float(0.0)), json!(0.0));
         assert_eq!(py_max_zero(&PyNum::Float(2.5)), json!(2.5));
         assert_eq!(py_max_zero(&PyNum::Int(-3)), json!(0));
+    }
+
+    #[test]
+    fn shot_to_json_includes_live_brew_id_only_when_present() {
+        let mut shot = Shot::new(150);
+        assert!(!shot.to_json().contains_key("live_brew_id"));
+        shot.live_brew_id = Some("esp-1234-5678".into());
+        assert_eq!(shot.to_json()["live_brew_id"], json!("esp-1234-5678"));
     }
 }

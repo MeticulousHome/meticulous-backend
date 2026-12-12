@@ -15,6 +15,7 @@ mod ble;
 mod bug_report;
 mod bundled;
 mod clock;
+mod community;
 mod config;
 mod contract;
 mod dbus_monitor;
@@ -41,6 +42,7 @@ mod ota;
 #[cfg(test)]
 mod ported;
 mod pour_over;
+mod pour_over_session;
 mod profiles;
 mod py;
 mod qr;
@@ -60,6 +62,7 @@ mod system_services;
 #[cfg(test)]
 mod testing;
 mod timezone;
+mod unified_profiles;
 mod usb;
 mod wifi;
 mod zeroconf;
@@ -256,5 +259,8 @@ fn after_listen(app: &Arc<app::App>) {
         app.wifi.start_in_background();
     }
     tokio::spawn(events::live(app.clone()));
+    if !app.env.hooks.fake_hardware || app.community.has_explicit_api_base() {
+        tokio::spawn(community::run_worker(app.clone()));
+    }
     app.imager.flash_if_required();
 }

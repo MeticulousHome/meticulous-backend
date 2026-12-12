@@ -23,6 +23,19 @@ export interface ButtonPayload {
 
 export type ButtonEventType = "ENCODER_CLOCKWISE" | "ENCODER_COUNTERCLOCKWISE" | "ENCODER_PUSH" | "ENCODER_DOUBLE" | "ENCODER_LONG" | "TARE" | "TARE_DOUBLE" | "TARE_LONG" | "TARE_SUPER_LONG" | "CONTEXT" | "ENCODER_PRESSED" | "ENCODER_RELEASED" | "TARE_PRESSED" | "TARE_RELEASED" | "CONTEXT_PRESSED" | "CONTEXT_RELEASED" | "UNKNOWN";
 
+/** The `community_status` event emitted when Community pairing, pause, queue, or profile-sync state changes. */
+export interface CommunityStatusPayload {
+  state: "not_connected" | "connected" | "upload_paused";
+  connected: boolean;
+  paused: boolean;
+  pendingCount: number;
+  profileSyncEnabled: boolean;
+  lastSuccessAt: number | null;
+  lastError: string | null;
+  lastRetryAt: number | null;
+  enrollmentExpiresAt: number | null;
+}
+
 /**
  * The `heater_status` event: the preheat time remaining; null for a value that is not
  * finite (Python wrote the invalid JSON tokens `NaN` and `Infinity`).
@@ -43,6 +56,68 @@ export interface NotificationMessage {
   responses: string[];
   /** Local time, `datetime.isoformat()` without an offset. */
   timestamp: string;
+}
+
+/** The `pour_over` event emitted during an active backend-owned Pour Over session. */
+export interface PourOverLiveState {
+  active: boolean;
+  runId: string | null;
+  mode: string;
+  profileId: string | null;
+  profileName: string;
+  stage: string;
+  doseG: number;
+  baseDoseG: number;
+  temperatureC: number;
+  targetWaterG: number | null;
+  targetDurationMs: number | null;
+  brewerId: string | null;
+  brewerLabel: string | null;
+  brewerWeightG: number;
+  brewerIsEstimate: boolean;
+  vesselId: string | null;
+  vesselName: string | null;
+  serverWeightG: number | null;
+  elapsedMs: number;
+  weightG: number;
+  flowGps: number;
+  stable: boolean;
+  activePourNumber: number | null;
+  activeTarget: PourOverTarget | null;
+  pourTargets: PourOverTarget[];
+  pours: PourOverCompletedPour[];
+  beverageG: number | null;
+  retainedG: number | null;
+  waterPouredG: number;
+  savedFile: string | null;
+  prepRigSettled: boolean;
+  prepCoffeeG: number | null;
+  prepSuspiciousHardware: boolean;
+  prepAutoArmProgress: number;
+  pauseAutoSaveSec: number | null;
+}
+
+/** Target pour stage in a live Pour Over session. */
+export interface PourOverTarget {
+  number: number;
+  startTimeMs: number;
+  waterG: number;
+  stopWeightG: number;
+  flowGps: number | null;
+  flowRangeGps: number[] | null;
+  pattern: string | null;
+}
+
+/** A completed pour recorded in a live Pour Over session. */
+export interface PourOverCompletedPour {
+  number: number;
+  startTimeMs: number;
+  endTimeMs: number;
+  startWeightG: number;
+  endWeightG: number;
+  waterG: number;
+  averageFlowGps: number;
+  peakFlowGps: number;
 }
 
 /**
@@ -209,8 +284,10 @@ export interface UploadReportPayload {
 export interface SocketIoPayloads {
   OSUpdate: OSUpdatePayload;
   button: ButtonPayload;
+  community_status: CommunityStatusPayload;
   heater_status: HeaterStatusPayload;
   notification: NotificationPayload;
+  pour_over: PourOverLiveState;
   profile: ProfilePayload;
   profileHover: ProfileHoverPayload;
   report_progress: ReportProgressPayload;
