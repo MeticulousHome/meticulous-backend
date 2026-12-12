@@ -44,6 +44,34 @@ pub fn app_custom(
     (dir, app)
 }
 
+/// Like [`app`], pointed at a local loopback mock Community HTTP/WS server
+/// without touching process environment variables (shuffle-safe).
+pub fn app_with_community(
+    api_base: &str,
+    wake_ws_url: Option<&str>,
+    poll_ms: Option<u64>,
+) -> (tempfile::TempDir, Arc<App>) {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let env = Env::for_tests(dir.path(), BackendMode::Emulator);
+    let log = Arc::new(crate::logging::LogHooks::default());
+    let api_base = api_base.to_string();
+    let wake_ws_url = wake_ws_url.map(str::to_string);
+    let poll_ms = poll_ms.map(|ms| ms.to_string());
+    let app = App::new_with_lookup(
+        env,
+        log,
+        crate::sentry_reporting::Reporting::init(false),
+        move |name| match name {
+            "COMMUNITY_API_BASE" => Some(api_base.clone()),
+            "COMMUNITY_WAKE_WS_URL" => wake_ws_url.clone(),
+            "COMMUNITY_SYNC_POLL_MS" => poll_ms.clone(),
+            _ => None,
+        },
+    );
+    app.history.init();
+    (dir, app)
+}
+
 /// Send one request through the real route table.
 pub async fn call(
     app: &Arc<App>,

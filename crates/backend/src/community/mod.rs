@@ -8,5 +8,7 @@ pub mod doorbell;
 pub mod live_relay;
 pub mod service;
 pub mod state;
+#[cfg(test)]
+mod tests;
 
 pub use service::{CommunityService, run_worker};

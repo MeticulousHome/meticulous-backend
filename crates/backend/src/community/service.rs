@@ -76,7 +76,7 @@ pub struct CommunityService {
     doorbell_state_changed: Arc<Notify>,
     poll_override_ms: Option<u64>,
     live_tap_tx: mpsc::Sender<LiveTapEvent>,
-    live_tap_rx: Mutex<Option<mpsc::Receiver<LiveTapEvent>>>,
+    pub(super) live_tap_rx: Mutex<Option<mpsc::Receiver<LiveTapEvent>>>,
     espresso_relay_open: AtomicBool,
     pour_over_tap_active: AtomicBool,
     active_espresso_brew_id: Mutex<Option<String>>,
@@ -587,7 +587,7 @@ impl CommunityService {
         Ok((status, text))
     }
 
-    async fn step_enrollment(&self, app: &App) -> bool {
+    pub(super) async fn step_enrollment(&self, app: &App) -> bool {
         let pending = {
             let rt = self.runtime.lock();
             let Some(enrollment) = rt.persistent.enrollment.clone() else {
@@ -914,7 +914,7 @@ impl CommunityService {
         }
     }
 
-    async fn drain_brew_queue(&self, app: &App) -> bool {
+    pub(super) async fn drain_brew_queue(&self, app: &App) -> bool {
         let mut delivery_hint = false;
         loop {
             let now = unix_now();
@@ -1055,7 +1055,7 @@ impl CommunityService {
     }
 
     /// Run one unified Espresso + Pour Over profile sync pass (deliveries + machine edits).
-    async fn step_profile_sync(&self, app: &App) {
+    pub(super) async fn step_profile_sync(&self, app: &App) {
         let now = unix_now();
         if self.is_sleeping(app) {
             return;
@@ -1582,7 +1582,7 @@ impl CommunityService {
         }
     }
 
-    fn next_sleep_duration(&self) -> Duration {
+    pub(super) fn next_sleep_duration(&self) -> Duration {
         let rt = self.runtime.lock();
         if rt.persistent.enrollment.is_some() {
             return Duration::from_millis(self.poll_override_ms.unwrap_or(ENROLLMENT_POLL_MS));

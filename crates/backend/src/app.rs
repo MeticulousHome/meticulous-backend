@@ -101,6 +101,23 @@ impl App {
     /// Build the services in the order the Python imports and initializes
     /// them. Nothing here touches hardware or starts tasks; `start` does.
     pub fn new(env: Env, log: Arc<LogHooks>, reporting: Arc<Reporting>) -> Arc<App> {
+        // Tests never read the developer's environment.
+        let lookup = |name: &str| {
+            if cfg!(test) {
+                None
+            } else {
+                std::env::var(name).ok()
+            }
+        };
+        Self::new_with_lookup(env, log, reporting, lookup)
+    }
+
+    pub(crate) fn new_with_lookup(
+        env: Env,
+        log: Arc<LogHooks>,
+        reporting: Arc<Reporting>,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Arc<App> {
         let redaction = Redaction::new(env.paths.redaction_key.clone());
         let config = Arc::new(ConfigStore::open(
             env.paths.config_file(),
@@ -221,23 +238,15 @@ impl App {
             mdns_announcer(),
         );
         let gatt = GattServer::new(wifi.clone(), hostname.clone(), config.clone(), env.port);
-        // Tests never read the developer's environment.
-        let lookup = |name: &str| {
-            if cfg!(test) {
-                None
-            } else {
-                std::env::var(name).ok()
-            }
-        };
-        let reports = BugReports::new(ReportsConfig::from_lookup(&env.paths, lookup));
-        let shot_sharing = ShotDataSharing::new(SharingTarget::from_lookup(lookup));
+        let reports = BugReports::new(ReportsConfig::from_lookup(&env.paths, &lookup));
+        let shot_sharing = ShotDataSharing::new(SharingTarget::from_lookup(&lookup));
         let pour_over_session =
             crate::pour_over_session::PourOverSessionManager::new(env.paths.config_dir.clone());
         let community = crate::community::CommunityService::new(
             env.paths.config_dir.clone(),
             env.emulated(),
             env.hooks.fake_hardware,
-            lookup,
+            &lookup,
         );
         Arc::new(App {
             env,

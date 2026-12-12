@@ -920,9 +920,8 @@ impl LiveSession {
             }
         }
         if self.brewer_weight_g > 0.0 && self.raw_weight_g > self.brewer_weight_g {
-            let est_server_g = round_tenth(
-                (self.raw_weight_g - self.brewer_weight_g - self.dose_g).max(0.0),
-            );
+            let est_server_g =
+                round_tenth((self.raw_weight_g - self.brewer_weight_g - self.dose_g).max(0.0));
             if est_server_g > 10.0 {
                 self.server_weight_g = Some(est_server_g);
                 if let Some(vessel) = equipment.match_vessel(est_server_g) {
@@ -1596,10 +1595,11 @@ impl PourOverSessionManager {
                     };
                     session.stable = session.stability.update(now, coffee_g, 0.5, 400.0);
 
-                    let upper_dose_bound =
-                        (session.prep_target_dose_g * PREP_COFFEE_MAX_RATIO).max(PREP_SUSPICIOUS_MIN_G);
+                    let upper_dose_bound = (session.prep_target_dose_g * PREP_COFFEE_MAX_RATIO)
+                        .max(PREP_SUSPICIOUS_MIN_G);
                     let matches_known_brewer = session.brewer_weight_g >= 30.0
-                        && (coffee_g - session.brewer_weight_g).abs() <= PREP_KNOWN_BREWER_TOLERANCE_G
+                        && (coffee_g - session.brewer_weight_g).abs()
+                            <= PREP_KNOWN_BREWER_TOLERANCE_G
                         && coffee_g > session.prep_target_dose_g * PREP_COFFEE_MAX_RATIO;
 
                     if coffee_g > PREP_HARDWARE_MAX_DOSE_G || matches_known_brewer {
@@ -1638,7 +1638,8 @@ impl PourOverSessionManager {
                             session.apply_scaled_dose(session.prep_target_dose_g);
                         }
 
-                        let min_auto = (session.prep_target_dose_g * PREP_COFFEE_MIN_RATIO).max(5.0);
+                        let min_auto =
+                            (session.prep_target_dose_g * PREP_COFFEE_MIN_RATIO).max(5.0);
                         let max_auto = (session.prep_target_dose_g * PREP_COFFEE_MAX_RATIO)
                             .min(PREP_HARDWARE_MAX_DOSE_G);
                         if !session.prep_auto_arm_suppressed
@@ -1766,7 +1767,8 @@ impl PourOverSessionManager {
                         let prog = session
                             .empty_pause_stability
                             .progress(now, AUTO_FINISH_EMPTY_SCALE_MS);
-                        let rem = ((1.0 - prog) * (AUTO_FINISH_EMPTY_SCALE_MS / 1000.0)).ceil() as u32;
+                        let rem =
+                            ((1.0 - prog) * (AUTO_FINISH_EMPTY_SCALE_MS / 1000.0)).ceil() as u32;
                         session.pause_auto_save_sec = Some(rem.max(1));
                         if empty_done {
                             if let Some(lift_ms) = session.lift_candidate_ms
