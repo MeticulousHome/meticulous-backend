@@ -425,7 +425,9 @@ fn handle_shot_data(app: &Arc<App>, data: esp::ShotData) {
 
     for effect in effects {
         match effect {
-            Effect::ShotStart(push_to_brew_ms) => app.shots.start(push_to_brew_ms),
+            Effect::ShotStart(push_to_brew_ms) => app
+                .shots
+                .start_with_live_brew_id(push_to_brew_ms, app.community.active_espresso_brew_id()),
             Effect::ShotStop => app.shots.stop(app),
             Effect::Sound(sound) => {
                 app.sounds.play_event(sound);
