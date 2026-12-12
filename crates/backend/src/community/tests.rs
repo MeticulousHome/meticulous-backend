@@ -768,8 +768,10 @@ async fn doorbell_connects_when_awake_handles_ping_and_wake_and_closes_on_sleep(
     }
 
     let ws_handle = tokio::spawn(async move {
-        if let Ok((stream, _)) = ws_listener.accept().await {
-            let callback = AuthHeaderCheck { saw_auth: auth_c };
+        while let Ok((stream, _)) = ws_listener.accept().await {
+            let callback = AuthHeaderCheck {
+                saw_auth: auth_c.clone(),
+            };
             if let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, callback).await {
                 let _ = ws.send(Message::Ping(vec![1, 2, 3].into())).await;
                 let _ = ws.send(Message::Text("wake".into())).await;
@@ -782,6 +784,9 @@ async fn doorbell_connects_when_awake_handles_ping_and_wake_and_closes_on_sleep(
                         }
                         _ => {}
                     }
+                }
+                if *close_c.lock() {
+                    break;
                 }
             }
         }
