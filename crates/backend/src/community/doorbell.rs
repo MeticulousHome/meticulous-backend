@@ -57,7 +57,14 @@ pub async fn run_doorbell(app: Arc<App>) {
 
         let connect_result = tokio::select! {
             res = connect_async(req) => Some(res),
-            () = state_changed.notified() => None,
+            () = async {
+                loop {
+                    state_changed.notified().await;
+                    if !app.community.should_doorbell_stay_open(&app) {
+                        break;
+                    }
+                }
+            } => None,
         };
 
         let Some(res) = connect_result else {
