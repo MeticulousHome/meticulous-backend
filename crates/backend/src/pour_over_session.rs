@@ -32,6 +32,9 @@ const START_MAX_NEGATIVE_TRAVEL_G: f64 = 1.0;
 const START_CANDIDATE_TIMEOUT_MS: f64 = 8000.0;
 const START_MIN_RISING_SAMPLES: u32 = 3;
 const STOP_HOLD_MS: f64 = 950.0;
+const DETECTOR_MIN_WINDOW_MS: f64 = 150.0;
+const STOP_CANCEL_WEIGHT_GAIN_G: f64 = 0.35;
+const STOP_CANCEL_FLOW_GPS: f64 = 0.45;
 const MIN_RETAINED_POUR_G: f64 = 1.5;
 const MAX_REPORTED_POUR_FLOW_GPS: f64 = 15.0;
 
@@ -385,7 +388,15 @@ impl PourDetector {
         let mut weight_delta = 0.0;
         let mut elapsed_s = 0.0;
         if let Some(prev) = previous {
-            elapsed_s = (sample.time_ms - prev.time_ms) / 1000.0;
+            let elapsed_ms = sample.time_ms - prev.time_ms;
+            // Real ESP32 / SIL status streams arrive at 20-100 Hz (10-50 ms). Computing a
+            // finite-difference flow over 10 ms amplifies 0.01 g ADC jitter into 1.0 g/s
+            // spikes that prevent `stop_candidate` from ever settling. Throttle detector
+            // evaluation to ~150 ms windows matching the original 5-7 Hz scale cadence.
+            if elapsed_ms < DETECTOR_MIN_WINDOW_MS {
+                return None;
+            }
+            elapsed_s = elapsed_ms / 1000.0;
             if elapsed_s > 0.0 {
                 weight_delta = sample.weight_g - prev.weight_g;
                 derived_flow = weight_delta / elapsed_s;
@@ -451,15 +462,21 @@ impl PourDetector {
         }
 
         let effective_flow = sample.flow_gps.max(derived_flow);
-        if effective_flow <= STOP_FLOW_GPS {
-            let stop = *self.stop_candidate.get_or_insert(sample);
-            if sample.time_ms - stop.time_ms >= STOP_HOLD_MS {
+        if let Some(stop) = self.stop_candidate {
+            // Only cancel an active stop hold when genuine pouring resumes (real retained
+            // weight gain or sustained flow above both thresholds), not single-frame ADC jitter.
+            let real_weight_resume = sample.weight_g - stop.weight_g > STOP_CANCEL_WEIGHT_GAIN_G;
+            let real_flow_resume =
+                sample.flow_gps > STOP_CANCEL_FLOW_GPS && derived_flow > STOP_FLOW_GPS;
+            if real_weight_resume || real_flow_resume {
+                self.stop_candidate = None;
+            } else if sample.time_ms - stop.time_ms >= STOP_HOLD_MS {
                 self.pouring = false;
                 self.stop_candidate = None;
                 return Some(DetectorEvent::PourEnd(stop));
             }
-        } else {
-            self.stop_candidate = None;
+        } else if effective_flow <= STOP_FLOW_GPS {
+            self.stop_candidate = Some(sample);
         }
         None
     }
