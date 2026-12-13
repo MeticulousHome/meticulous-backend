@@ -692,12 +692,37 @@ async fn live_relay_streams_direct_ws_debounces_glitch_and_delivers_priority_ter
         "priority terminal completed espresso packet must arrive"
     );
 
-    // 3. Pour-Over live relay: ready -> pouring -> result.
+    // 3. Pour-Over live relay: starts immediately in setup (`waiting_for_rig`) with live scale
+    //    readings + push notification (`open_stream`), then transitions ready -> pouring -> result.
     let run_id = format!("po-{}", Uuid::new_v4());
     let mut po = PourOverLiveState::idle();
     po.active = true;
     po.run_id = Some(run_id.clone());
+    po.profile_name = "April V60".into();
+    po.temperature_c = 93.0;
+    po.stage = "waiting_for_rig".into();
+    po.weight_g = 15.2;
+    app.community.tap_pour_over_snapshot(&po);
+    assert!(
+        wait_until(
+            || {
+                let st = mock_state.lock();
+                st.live_packets.iter().any(|p| {
+                    p.get("brewType").and_then(Value::as_str) == Some("pour_over")
+                        && p.pointer("/pourOver/state/stage").and_then(Value::as_str)
+                            == Some("waiting_for_rig")
+                        && p.pointer("/pourOver/state/weightG").and_then(Value::as_f64)
+                            == Some(15.2)
+                })
+            },
+            Duration::from_secs(3),
+        )
+        .await,
+        "pour-over setup frame with live scale weight must stream immediately on profile start"
+    );
+
     po.stage = "ready".into();
+    po.weight_g = 0.0;
     app.community.tap_pour_over_snapshot(&po);
     tokio::time::sleep(Duration::from_millis(180)).await;
 

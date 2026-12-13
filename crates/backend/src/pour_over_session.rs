@@ -1226,7 +1226,17 @@ impl PourOverSessionManager {
                 };
 
             // Always start in explicit setup (`waiting_for_rig`) — never auto-tare blindly.
+            // Seed initial weight from the live scale sensor so frame 0 immediately reports
+            // whatever is already on the scale (0.0 g when empty).
             let stage = "waiting_for_rig".to_string();
+            let initial_raw_weight_g = round_tenth(
+                app.machine
+                    .data_sensors()
+                    .weight
+                    .as_f64()
+                    .filter(|w| w.is_finite())
+                    .unwrap_or(0.0),
+            );
 
             let session = LiveSession {
                 run_id: Uuid::new_v4().to_string(),
@@ -1252,7 +1262,7 @@ impl PourOverSessionManager {
                 started_at_iso: String::new(),
                 brew_start_ms: None,
                 elapsed_ms: 0.0,
-                raw_weight_g: 0.0,
+                raw_weight_g: initial_raw_weight_g,
                 prep_baseline_raw_g: None,
                 prep_coffee_g: None,
                 prep_suspicious_hardware: false,
@@ -1261,13 +1271,13 @@ impl PourOverSessionManager {
                 prep_suppressed_raw_g: None,
                 ready_lift_since_ms: None,
                 last_activity_ms: None,
-                last_activity_weight_g: 0.0,
+                last_activity_weight_g: initial_raw_weight_g,
                 pause_auto_save_sec: None,
                 water_baseline_raw_g: None,
                 last_valid_load_raw_g: None,
                 lift_candidate_ms: None,
                 completed_target_count: 0,
-                weight_g: 0.0,
+                weight_g: initial_raw_weight_g,
                 flow_gps: 0.0,
                 stable: false,
                 peak_water_g: 0.0,

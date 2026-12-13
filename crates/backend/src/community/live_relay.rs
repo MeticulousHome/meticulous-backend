@@ -178,6 +178,8 @@ pub enum LiveTapEvent {
 }
 
 const ACTIVE_POUR_OVER_STAGES: &[&str] = &[
+    "waiting_for_rig",
+    "weigh_coffee",
     "ready",
     "pouring",
     "waiting",
@@ -1013,7 +1015,30 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                 .map(|r| r.session_id != run_id)
                                 .unwrap_or(true);
                             if needs_new {
-                                let ws_rx = spawn_direct_ws_opener(app.clone(), run_id.clone(), "pour_over", None);
+                                let profile_name = if snap.profile_name.trim().is_empty() {
+                                    if snap.mode == "free_pour" {
+                                        "Free Pour".to_string()
+                                    } else {
+                                        "Pour Over".to_string()
+                                    }
+                                } else {
+                                    snap.profile_name.trim().to_string()
+                                };
+                                let target_temp_c = (snap.temperature_c.is_finite()
+                                    && snap.temperature_c > 0.0
+                                    && snap.temperature_c < 150.0)
+                                    .then_some(snap.temperature_c);
+                                let ws_rx = spawn_direct_ws_opener(
+                                    app.clone(),
+                                    run_id.clone(),
+                                    "pour_over",
+                                    Some(OpenStreamNotifyMeta {
+                                        profile_name,
+                                        target_temp_c,
+                                        current_temp_c: None,
+                                        stage_name: Some(snap.stage.clone()),
+                                    }),
+                                );
                                 pour_over = Some(ActivePourOverRelay {
                                     session_id: run_id,
                                     seq: 0,
@@ -1034,13 +1059,27 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                             }
                             if let Some(relay) = pour_over.as_mut() {
                                 let stage_changed = relay.last_state.stage != snap.stage;
+                                let setup_milestone_changed =
+                                    relay.last_state.prep_rig_settled != snap.prep_rig_settled
+                                        || relay.last_state.prep_suspicious_hardware
+                                            != snap.prep_suspicious_hardware
+                                        || (relay.last_state.dose_g - snap.dose_g).abs() >= 0.05
+                                        || relay.last_state.brewer_id != snap.brewer_id
+                                        || (relay.last_state.temperature_c - snap.temperature_c)
+                                            .abs()
+                                            >= 0.5;
+                                let entered_ready =
+                                    matches!(
+                                        relay.last_state.stage.as_str(),
+                                        "waiting_for_rig" | "weigh_coffee"
+                                    ) && snap.stage == "ready";
                                 let started_pouring =
                                     relay.last_state.stage == "ready" && snap.stage == "pouring";
                                 relay.source_observed_at_ms = observed_at_ms;
-                                if stage_changed {
+                                if stage_changed || setup_milestone_changed {
                                     relay.dirty_stage = true;
                                 }
-                                if started_pouring {
+                                if entered_ready || started_pouring {
                                     relay.consecutive_failures.store(0, Ordering::Relaxed);
                                     relay.breaker_trip_count.store(0, Ordering::Relaxed);
                                     relay.breaker_tripped.store(false, Ordering::Relaxed);
@@ -1060,7 +1099,10 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                         );
                                     }
                                 }
-                                if snap.stage == "ready" {
+                                if matches!(
+                                    snap.stage.as_str(),
+                                    "waiting_for_rig" | "weigh_coffee" | "ready"
+                                ) {
                                     relay.ring.clear();
                                     relay.pending_batch.clear();
                                 } else if matches!(snap.stage.as_str(), "pouring" | "waiting" | "drawdown") {
@@ -1484,18 +1526,24 @@ mod tests {
     }
 
     #[test]
-    fn pour_over_allowlist_ignores_prep_and_result() {
+    fn pour_over_allowlist_activates_on_setup_through_brew_and_ignores_idle_or_result() {
         let mut snap = PourOverLiveState::idle();
         assert!(!is_active_pour_over_stage(&snap));
         snap.active = true;
         snap.stage = "waiting_for_rig".into();
-        assert!(!is_active_pour_over_stage(&snap));
-        snap.stage = "result".into();
-        assert!(!is_active_pour_over_stage(&snap));
+        assert!(is_active_pour_over_stage(&snap));
+        snap.stage = "weigh_coffee".into();
+        assert!(is_active_pour_over_stage(&snap));
+        snap.stage = "ready".into();
+        assert!(is_active_pour_over_stage(&snap));
         snap.stage = "pouring".into();
         assert!(is_active_pour_over_stage(&snap));
         snap.stage = "drawdown".into();
         assert!(is_active_pour_over_stage(&snap));
+        snap.stage = "result".into();
+        assert!(!is_active_pour_over_stage(&snap));
+        snap.stage = "idle".into();
+        assert!(!is_active_pour_over_stage(&snap));
     }
 
     #[test]
