@@ -17,6 +17,7 @@ use crate::notifications::Notification;
 /// `connect`: the new client gets the hovered profile, from the backend.
 pub fn on_connect(app: &Arc<App>, sid: &str) {
     app.profiles.emit_hover_to(sid);
+    app.pour_over_session.emit_active_to(app, sid);
 }
 
 /// `action`: ESP32 actions are forwarded, `abort` ends the profile, `reset`
@@ -78,6 +79,12 @@ pub fn on_profile_hover(app: &Arc<App>, sid: &str, data: Option<Value>) {
         pyfmt::dumps(&data, &pyfmt::DumpOpts::indented(1))
     );
     app.profiles.handle_hover(&data, sid);
+    if data.get("from").and_then(Value::as_str) == Some("dial")
+        && let Some(profile_id) = data.get("id").and_then(Value::as_str)
+        && !profile_id.is_empty()
+    {
+        app.community.notify_dial_profile_hover(app, profile_id);
+    }
 }
 
 /// `calibrate`: write the scale calibration command with the current weight.
@@ -103,7 +110,18 @@ pub async fn live(app: Arc<App>) {
             info_asked = Instant::now();
             app.machine.action(&app, "info");
         }
-        app.sio.emit("status", &status(&app));
+        let status_val = status(&app);
+        app.sio.emit("status", &status_val);
+        app.community.tap_espresso_status(&status_val);
+        if app.pour_over_session.has_active_session() {
+            let data = app.machine.data_sensors();
+            app.pour_over_session.tick_scale_frame(
+                &app,
+                None,
+                data.weight.as_f64().unwrap_or(0.0),
+                data.gravimetric_flow.as_f64().unwrap_or(0.0),
+            );
+        }
         if let Some(sensors) = app.machine.sensor_sensors() {
             app.sio.emit("sensors", &sensors.to_sio_sensors());
         }

@@ -204,6 +204,7 @@ async fn factory_reset(app: Arc<App>, req: Request) -> Reply {
     let rebooted = {
         let app = app.clone();
         tokio::task::spawn_blocking(move || {
+            let _ = app.community.factory_reset_local(&app);
             cleanup_factory_reset_data(&app.env.paths.system.factory_reset_root);
             app.host.run(&["reboot"]).is_ok()
         })

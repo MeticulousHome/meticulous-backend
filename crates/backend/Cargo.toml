@@ -21,14 +21,13 @@ crc32fast = "1.5.3"
 espflash = { version = "4.6.0", default-features = false, features = ["serialport"] }
 flate2 = "1.1.10"
 futures = "0.3.34"
-gpiocdev = "0.8.0"
 hex = "0.4.3"
 http = "1.5.0"
 md-5 = "0.11.0"
 mdns-sd = { version = "0.21.6", default-features = false }
 mime_guess = "2.0.5"
 multer = "3.1.0"
-nix = { version = "0.31.3", features = ["term", "fs", "process", "signal", "hostname", "time", "user"] }
+nix = { version = "0.31.3", features = ["term", "fs", "poll", "process", "signal", "hostname", "time", "user"] }
 parking_lot = "0.13"
 percent-encoding = "2.3.2"
 pyfmt = { path = "../pyfmt" }
@@ -39,6 +38,7 @@ qrcode = { version = "0.14.1", default-features = false }
 redactor = { path = "../redactor" }
 rand = "0.10.3"
 regex = "1.13.1"
+ring = "0.17.14"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots", "stream"] }
 # debug-images: events with a stack trace list the loaded binaries and their
 # build ids, which Sentry needs to symbolicate them with the uploaded debug file.
@@ -52,6 +52,7 @@ sha2 = "0.11.1"
 socketioxide = { version = "0.18", features = ["state", "extensions"] }
 thiserror.workspace = true
 tokio = { version = "1.54.1", features = ["full"] }
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"] }
 tokio-util = "0.7.20"
 tower = "0.5.3"
 tower-http = { version = "0.7.1", features = ["cors"] }
@@ -63,6 +64,9 @@ zbus = { version = "6.1.0", default-features = false, features = ["tokio", "prox
 zip = "9.0.5"
 zstd = "0.14.3"
 tempfile = "3.27.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpiocdev = "0.8.0"
 
 [lints]
 workspace = true

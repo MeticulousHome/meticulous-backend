@@ -1,0 +1,1106 @@
+//! Route-table and Community sync contract tests for `/api/v2/*` and
+//! `crate::community`.
+//!
+//! 1. **Customer/Dial regression prevented:** the Dial cannot pair, pause, or
+//!    disconnect Community sync; a remote LAN caller bypasses local-only
+//!    pairing endpoints; Pour Over or Espresso profiles lose `brew_type` or
+//!    `X-Change-Id` echo protection; or Ed25519 signatures / persisted state
+//!    break across restarts.
+//! 2. **Expected-value source:** the `/api/v2/*` route definitions in
+//!    `crates/backend/src/api/v2.rs`, `local_only` in `crates/backend/src/api/mod.rs`
+//!    (`403`), and the `meticulous-dial` proxy contract (`qt/src/community.cpp`).
+//! 3. **Bug caught:** any route registration drift, missing `local_only` guard,
+//!    broken `brew_type` filter validation, or broken Ed25519/state round-trip
+//!    that `/api/v1/*` ported tests do not exercise.
+
+use http::Method;
+use ring::signature::{ED25519, UnparsedPublicKey};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::community::{crypto, state};
+use crate::testing::{app, call, call_with_headers, json};
+
+#[tokio::test]
+async fn capabilities_advertises_unified_v2_and_community_sync() {
+    let (_dir, app) = app();
+    let reply = call(&app, Method::GET, "/api/v2/capabilities", "").await;
+    assert_eq!(reply.status_code(), 200);
+    let body = json(&reply);
+    assert_eq!(body["api_version"], 2);
+    assert_eq!(body["profiles_v2"], true);
+    assert_eq!(body["brews_v2"], true);
+    assert_eq!(body["community_sync"], true);
+    let brew_types = body["brew_types"].as_array().expect("brew_types array");
+    assert!(brew_types.iter().any(|v| v == "espresso"));
+}
+
+#[tokio::test]
+async fn community_local_only_routes_reject_remote_x_real_ip_and_allow_loopback() {
+    let (_dir, app) = app();
+
+    // Non-loopback X-Real-IP must receive 403 from local_only.
+    for (method, path, body) in [
+        (Method::GET, "/api/v2/community/status", ""),
+        (Method::POST, "/api/v2/community/enroll", "{}"),
+        (
+            Method::POST,
+            "/api/v2/community/pause",
+            r#"{"paused":true}"#,
+        ),
+        (Method::POST, "/api/v2/community/disconnect", "{}"),
+    ] {
+        let remote =
+            call_with_headers(&app, method, path, body, &[("X-Real-IP", "192.168.1.50")]).await;
+        assert_eq!(remote.status_code(), 403, "{path} must reject remote IP");
+    }
+
+    // Loopback status and enrollment succeed cleanly.
+    let status = call(&app, Method::GET, "/api/v2/community/status", "").await;
+    assert_eq!(status.status_code(), 200);
+    assert_eq!(json(&status)["state"], "not_connected");
+    assert_eq!(json(&status)["connected"], false);
+
+    let enroll = call(
+        &app,
+        Method::POST,
+        "/api/v2/community/enroll",
+        r#"{"machineSerial":"TEST-0001"}"#,
+    )
+    .await;
+    assert_eq!(enroll.status_code(), 200);
+    let enroll_body = json(&enroll);
+    assert!(
+        enroll_body["qrUrl"]
+            .as_str()
+            .unwrap_or("")
+            .contains("/connect?")
+    );
+    assert!(enroll_body["expiresAt"].as_i64().unwrap_or(0) > 0);
+
+    let disconnect = call(&app, Method::POST, "/api/v2/community/disconnect", "{}").await;
+    assert_eq!(disconnect.status_code(), 200);
+    assert_eq!(json(&disconnect)["state"], "not_connected");
+}
+
+#[tokio::test]
+async fn v2_profiles_and_brews_validate_brew_type_and_preserve_change_id() {
+    let (_dir, app) = app();
+    app.profiles.init(&app);
+    app.pour_over.init();
+
+    // Invalid brew_type query returns 400 on both profiles and brews.
+    let bad_profiles = call(
+        &app,
+        Method::GET,
+        "/api/v2/profiles?brew_type=aeropress",
+        "",
+    )
+    .await;
+    assert_eq!(bad_profiles.status_code(), 400);
+    let bad_brews = call(&app, Method::GET, "/api/v2/brews?brew_type=aeropress", "").await;
+    assert_eq!(bad_brews.status_code(), 400);
+
+    // Valid empty brews listing returns 200 with array.
+    let brews = call(
+        &app,
+        Method::GET,
+        "/api/v2/brews?brew_type=espresso,pour_over",
+        "",
+    )
+    .await;
+    assert_eq!(brews.status_code(), 200);
+    assert!(json(&brews)["brews"].is_array());
+
+    // Save + get + delete a Pour Over profile through /api/v2/profiles with X-Change-Id.
+    let pour_over_id = Uuid::new_v4().to_string();
+    let payload = json!({
+        "version": 1,
+        "brew_type": "pour_over",
+        "id": pour_over_id,
+        "name": "V60 Test Recipe",
+        "author": "Test",
+        "author_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        "display": {
+            "accentColor": "#23383F",
+            "shortDescription": "Test pour over recipe",
+            "description": "Single pour test."
+        },
+        "recipe": {
+            "coffee_dose_g": 15,
+            "total_water_g": 225,
+            "water_temperature_c": 92,
+            "target_total_time_s": 135,
+            "target_total_time_max_s": 180
+        },
+        "stages": [
+            {
+                "key": "pour-1",
+                "name": "Bloom",
+                "starts_at_s": 0,
+                "pour": {
+                    "water_g": 45,
+                    "duration_s": 15,
+                    "target_cumulative_water_g": 45,
+                    "flow_rate_g_s": 3.0,
+                    "pattern": "spiral_out"
+                }
+            },
+            {
+                "key": "pour-2",
+                "name": "Main",
+                "starts_at_s": 45,
+                "pour": {
+                    "water_g": 180,
+                    "duration_s": 45,
+                    "target_cumulative_water_g": 225,
+                    "flow_rate_g_s": 4.0
+                }
+            }
+        ]
+    })
+    .to_string();
+    let saved = call_with_headers(
+        &app,
+        Method::PUT,
+        &format!("/api/v2/profiles/{pour_over_id}"),
+        payload,
+        &[("X-Change-Id", "community-sync:test-delivery")],
+    )
+    .await;
+    assert_eq!(saved.status_code(), 200);
+    let saved_body = json(&saved);
+    assert_eq!(saved_body["id"], pour_over_id);
+    assert_eq!(saved_body["brew_type"], "pour_over");
+    assert_eq!(saved_body["change_id"], "community-sync:test-delivery");
+
+    let fetched = call(
+        &app,
+        Method::GET,
+        &format!("/api/v2/profiles/{pour_over_id}"),
+        "",
+    )
+    .await;
+    assert_eq!(fetched.status_code(), 200);
+    assert_eq!(json(&fetched)["brew_type"], "pour_over");
+
+    let deleted = call_with_headers(
+        &app,
+        Method::DELETE,
+        &format!("/api/v2/profiles/{pour_over_id}"),
+        "",
+        &[("X-Change-Id", "community-sync:test-delete")],
+    )
+    .await;
+    assert_eq!(deleted.status_code(), 200);
+    assert_eq!(json(&deleted)["change_id"], "community-sync:test-delete");
+}
+
+#[test]
+fn community_crypto_ed25519_signatures_verify_and_idempotency_keys_are_deterministic() {
+    let (seed_b64, pub_b64) = crypto::generate_keypair_strings().expect("keypair");
+    let canonical = crypto::canonicalize_enrollment_exchange(
+        "POST",
+        crypto::PATH_EXCHANGE,
+        Uuid::nil(),
+        1_700_000_000,
+        "nonce-123",
+        Uuid::nil(),
+        &crypto::sha256_hex(b"{}"),
+    );
+    let sig_b64 = crypto::sign_string(&seed_b64, &canonical).expect("sign");
+    let pub_bytes = crypto::base64url_decode(&pub_b64).expect("pub bytes");
+    let sig_bytes = crypto::base64url_decode(&sig_b64).expect("sig bytes");
+    UnparsedPublicKey::new(&ED25519, &pub_bytes)
+        .verify(canonical.as_bytes(), &sig_bytes)
+        .expect("Ed25519 signature must verify");
+
+    let install_id = Uuid::new_v4();
+    let k1 = crypto::deterministic_profile_change_idempotency_key(install_id, "slot-1", "abc");
+    let k2 = crypto::deterministic_profile_change_idempotency_key(install_id, "slot-1", "abc");
+    let k3 = crypto::deterministic_profile_change_idempotency_key(install_id, "slot-1", "def");
+    assert_eq!(k1, k2);
+    assert_ne!(k1, k3);
+}
+
+#[test]
+fn community_state_round_trips_and_factory_reset_clears_authorization() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = state::Storage::new(dir.path().join("community-upload"));
+    let mut persistent = state::PersistentState::fresh().expect("fresh state");
+    persistent.authorization_id = Some(Uuid::new_v4());
+    persistent.paused = true;
+    storage.save_state(&persistent).expect("save state");
+
+    let loaded = storage.load_state().expect("load state");
+    assert_eq!(loaded.installation_id, persistent.installation_id);
+    assert_eq!(loaded.authorization_id, persistent.authorization_id);
+    assert!(loaded.paused);
+
+    storage.wipe_all().expect("wipe storage");
+    let after_reset = storage.load_state().expect("reload after wipe");
+    assert!(after_reset.authorization_id.is_none());
+    assert!(!after_reset.paused);
+}
+
+#[test]
+fn community_state_preserves_legacy_qt_dial_pairing_and_queue_on_upgrade() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("community-upload");
+    std::fs::create_dir_all(&root).expect("create root");
+    let (seed, public_key) = crypto::generate_keypair_strings().expect("keypair");
+    let install_id = Uuid::new_v4();
+    let auth_id = Uuid::new_v4();
+    let key_id = Uuid::new_v4();
+    let queued_id = Uuid::new_v4();
+
+    // Verbatim legacy Qt Dial `state.json` shape (`qt/src/community/model.cpp`):
+    // `id`, `historyKind`, `attemptCount`, `historyPath`, `bodyFile`, and
+    // `enrollment` without `expiresAt`.
+    let legacy_json = json!({
+        "installationId": install_id.to_string(),
+        "privateSeed": seed,
+        "publicKey": public_key,
+        "enrollment": {
+            "challenge": "legacy-challenge",
+            "issuedAt": 1700000000,
+            "machineSerial": "TEST-0001"
+        },
+        "authorizationId": auth_id.to_string(),
+        "keyId": key_id.to_string(),
+        "keyVersion": 2,
+        "paused": false,
+        "historyBaselined": true,
+        "historyCursor": "2026-10-01/08-00-00.shot.json",
+        "pourOverHistoryBaselined": true,
+        "pourOverHistoryCursor": "2026-10-01/09-00-00.pour-over.json",
+        "queue": [
+            {
+                "id": queued_id.to_string(),
+                "sourceShotId": "2026-10-02/07-30-00.pour-over.json",
+                "historyPath": "2026-10-02/07-30-00.pour-over.json",
+                "historyKind": "pour_over",
+                "bodyFile": "queue/legacy.json",
+                "attemptCount": 3,
+                "nextAttemptAt": 1700000123,
+                "lastError": "network"
+            }
+        ],
+        "lastSuccessAt": 1700000000,
+        "lastError": null,
+        "lastRetryAt": null
+    });
+    std::fs::write(
+        root.join(state::STATE_FILE),
+        serde_json::to_vec_pretty(&legacy_json).expect("serialize legacy state"),
+    )
+    .expect("write legacy state");
+
+    let storage = state::Storage::new(root);
+    let loaded = storage
+        .load_state()
+        .expect("legacy state must load cleanly");
+    assert_eq!(loaded.installation_id, install_id);
+    assert_eq!(loaded.authorization_id, Some(auth_id));
+    assert_eq!(loaded.key_id, Some(key_id));
+    assert_eq!(loaded.key_version, Some(2));
+    assert_eq!(loaded.enrollment.as_ref().map(|e| e.expires_at), Some(0));
+    assert_eq!(loaded.queue.len(), 1);
+    assert_eq!(loaded.queue[0].queue_id, queued_id);
+    assert_eq!(loaded.queue[0].brew_type.as_deref(), Some("pour_over"));
+    assert_eq!(loaded.queue[0].attempts, 3);
+}
+
+#[tokio::test]
+async fn pour_over_session_handles_zero_click_rig_dose_scaling_pouring_and_beverage_calc() {
+    use crate::pour_over_session::{PourOverEquipmentContext, SyncedBrewer, SyncedVessel};
+
+    let (_dir, app) = app();
+    app.profiles.init(&app);
+    app.pour_over.init();
+
+    // Seed synced Community brewer + vessel weights.
+    app.pour_over_session
+        .update_equipment(PourOverEquipmentContext {
+            brewers: vec![SyncedBrewer {
+                id: "brewer-v60".into(),
+                variant_id: Some("var-v60-02".into()),
+                label: "Plastic V60 02".into(),
+                weight_g: 93.0,
+                wet_filter_offset_g: 5.0,
+                effective_weight_g: 98.0,
+                is_default: true,
+                weight_source: "measured".into(),
+                is_estimate: false,
+            }],
+            vessels: vec![SyncedVessel {
+                id: "vessel-range".into(),
+                name: "Range Server".into(),
+                weight_g: 215.0,
+                sample_count: 5,
+                auto_learned: false,
+            }],
+            default_brewer_id: Some("brewer-v60".into()),
+            updated_at: Some("2026-12-08T12:00:00Z".into()),
+        });
+
+    // Save a 2-pour profile (15g -> 45g / 225g).
+    let profile_id = Uuid::new_v4().to_string();
+    let profile_payload = json!({
+        "version": 1,
+        "brew_type": "pour_over",
+        "id": profile_id,
+        "name": "Lance 2 Pour",
+        "author": "Test",
+        "author_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        "display": {
+            "accentColor": "#23383F",
+            "shortDescription": "Two pour test",
+            "description": "Two pour test."
+        },
+        "recipe": {
+            "coffee_dose_g": 15,
+            "total_water_g": 225,
+            "water_temperature_c": 92,
+            "target_total_time_s": 150,
+            "target_total_time_max_s": 180
+        },
+        "stages": [
+            {
+                "key": "pour-1",
+                "name": "Bloom",
+                "starts_at_s": 0,
+                "pour": {
+                    "water_g": 45,
+                    "duration_s": 15,
+                    "target_cumulative_water_g": 45,
+                    "flow_rate_g_s": 3.0,
+                    "pattern": "spiral_out"
+                }
+            },
+            {
+                "key": "pour-2",
+                "name": "Main",
+                "starts_at_s": 45,
+                "pour": {
+                    "water_g": 180,
+                    "duration_s": 45,
+                    "target_cumulative_water_g": 225,
+                    "flow_rate_g_s": 4.0,
+                    "pattern": "center"
+                }
+            }
+        ]
+    })
+    .to_string();
+    let put = call(
+        &app,
+        Method::PUT,
+        &format!("/api/v2/profiles/{profile_id}"),
+        profile_payload,
+    )
+    .await;
+    assert_eq!(put.status_code(), 200);
+
+    // 1. Start profile session -> auto-selects V60 02 (98g) and waits for rig.
+    let started = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "profile", "profileId": profile_id }).to_string(),
+    )
+    .await;
+    assert_eq!(started.status_code(), 200);
+    let s_json = json(&started);
+    assert_eq!(s_json["stage"], "waiting_for_rig");
+    assert_eq!(s_json["brewerWeightG"], 98.0);
+    assert_eq!(s_json["targetWaterG"], 225.0);
+
+    // 2. Twist dial to scale dose 15g -> 18g via PUT -> stops scale to 54g / 270g.
+    let updated = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "doseG": 18.0 }).to_string(),
+    )
+    .await;
+    assert_eq!(updated.status_code(), 200);
+    let u_json = json(&updated);
+    assert_eq!(u_json["doseG"], 18.0);
+    assert_eq!(u_json["targetWaterG"], 270.0);
+    assert_eq!(u_json["pourTargets"][0]["stopWeightG"], 54.0);
+    assert_eq!(u_json["pourTargets"][1]["stopWeightG"], 270.0);
+
+    // 3. Place empty cup + dripper (313g) -> stays cleanly in `waiting_for_rig`
+    //    (NEVER blindly auto-tares an empty mug!).
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1000.0), 313.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1800.0), 313.0, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().stage, "waiting_for_rig");
+    assert_eq!(app.pour_over_session.snapshot().weight_g, 313.0);
+
+    // 3b. Press physical Tare button (`prepZero: true`) -> enters `weigh_coffee` at 0.0g,
+    //     pour 18.0g of coffee beans -> live weight 18.0g, then Press Dial (`armReady: true`)
+    //     captures atomic software baseline at 331.0g and enters `ready` at 0.0g water!
+    let zeroed = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "prepZero": true }).to_string(),
+    )
+    .await;
+    assert_eq!(zeroed.status_code(), 200);
+    assert_eq!(json(&zeroed)["stage"], "weigh_coffee");
+    assert_eq!(json(&zeroed)["weightG"], 0.0);
+
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1900.0), 331.0, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().weight_g, 18.0);
+
+    let armed = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "armReady": true }).to_string(),
+    )
+    .await;
+    assert_eq!(armed.status_code(), 200);
+    let ready = app.pour_over_session.snapshot();
+    assert_eq!(ready.stage, "ready");
+    assert_eq!(ready.weight_g, 0.0);
+    assert_eq!(ready.dose_g, 18.0);
+    assert_eq!(ready.server_weight_g, Some(215.0));
+    assert_eq!(ready.vessel_name.as_deref(), Some("Range Server"));
+
+    // 4. Simulate pour 1 (raw scale 331g -> 385g = 54g water) with atomic software baseline!
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(2000.0), 331.0, 0.0);
+    for step in 1..=54 {
+        let t = 2000.0 + (step as f64) * 250.0;
+        let w_raw = 331.0 + (step as f64);
+        let f_real = if step < 54 { 4.0 } else { 0.0 };
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), w_raw, f_real);
+    }
+    let end_t = 2000.0 + 54.0 * 250.0;
+    // Settle for > 950ms to end pour 1.
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(end_t + 250.0), 385.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(end_t + 1400.0), 385.0, 0.0);
+    let after_p1 = app.pour_over_session.snapshot();
+    assert_eq!(after_p1.stage, "waiting");
+    assert_eq!(after_p1.pours.len(), 1);
+    assert_eq!(after_p1.pours[0].water_g, 54.0);
+    assert_eq!(
+        after_p1.active_target.as_ref().map(|t| t.number),
+        Some(2),
+        "Pour 1 reached 54g target so active target advances to Pour 2"
+    );
+
+    // 4b. Simulate a split pour on Pour 2 (only +40g -> 94g of 270g) and verify
+    //     active_target stays locked on Pour 2 (never jumps past it prematurely!).
+    for step in 1..=40 {
+        let t = end_t + 2000.0 + (step as f64) * 250.0;
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), 385.0 + (step as f64), 4.0);
+    }
+    let split_end_t = end_t + 2000.0 + 40.0 * 250.0;
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(split_end_t + 250.0), 425.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(split_end_t + 1400.0), 425.0, 0.0);
+    let after_split = app.pour_over_session.snapshot();
+    assert_eq!(after_split.pours.len(), 2);
+    assert_eq!(
+        after_split.active_target.as_ref().map(|t| t.number),
+        Some(2),
+        "Split pour at 94g/270g must stay on Pour 2 instead of skipping ahead"
+    );
+
+    // 5. Simulate lifting ONLY the calibrated dripper + wet grounds off the server ->
+    //    immediately computes live beverage yield (66g) + retained water (28g).
+    //    Leaves 66g beverage in 215g server -> raw scale reads 281g (delta = -50g vs 331g baseline;
+    //    66g = -50g + 116g setup weight).
+    let mut brew_rx = app.brew_events.subscribe();
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(split_end_t + 3000.0), 281.0, 0.0);
+    let paused_snap = app.pour_over_session.snapshot();
+    assert_eq!(paused_snap.stage, "paused");
+    assert_eq!(paused_snap.beverage_g, Some(66.0));
+    assert_eq!(paused_snap.retained_g, Some(28.0));
+
+    // 5b. Holding steady for 2.0s AUTOMATICALLY finishes, saves, and triggers Community sync —
+    //     zero Dial button press needed!
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(split_end_t + 4000.0), 281.1, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().stage, "paused");
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(split_end_t + 5100.0), 281.0, 0.0);
+    let done = app.pour_over_session.snapshot();
+    assert_eq!(done.stage, "result");
+    assert_eq!(done.beverage_g, Some(66.0));
+    assert_eq!(done.retained_g, Some(28.0));
+    assert!(done.saved_file.is_some());
+    let event = brew_rx
+        .try_recv()
+        .expect("auto-finish on dripper removal must emit BrewCompletedEvent");
+    assert_eq!(event.brew_type, crate::unified_profiles::BrewType::PourOver);
+
+    // Confirm `pour_over` Socket.IO event was emitted.
+    let recorded = app.sio.take_recorded();
+    assert!(recorded.iter().any(|(ev, _)| ev == "pour_over"));
+
+    // Abort returns cleanly to idle.
+    let aborted = call(&app, Method::POST, "/api/v2/pour-over/session/abort", "").await;
+    assert_eq!(aborted.status_code(), 200);
+    assert_eq!(json(&aborted)["active"], false);
+}
+
+#[tokio::test]
+async fn apply_community_active_profile_emits_hover_without_deadlock_and_respects_busy() {
+    let (_dir, app) = app();
+    let profile_id = Uuid::new_v4().to_string();
+
+    // Busy machine defers without deadlocking or advancing seq.
+    app.community.set_busy_override(true);
+    app.community.apply_community_active_profile(
+        &app,
+        &json!({
+            "source": "community",
+            "seq": 1,
+            "machineProfileId": profile_id,
+        }),
+    );
+    assert!(
+        app.sio
+            .take_recorded()
+            .iter()
+            .all(|(ev, _)| ev != "profileHover")
+    );
+
+    // Idle machine applies the same seq cleanly and emits `profileHover`.
+    app.community.set_busy_override(false);
+    app.community.apply_community_active_profile(
+        &app,
+        &json!({
+            "source": "community",
+            "seq": 1,
+            "machineProfileId": profile_id,
+        }),
+    );
+    let recorded = app.sio.take_recorded();
+    assert!(recorded.iter().any(|(ev, val)| {
+        ev == "profileHover"
+            && val.get("id").and_then(serde_json::Value::as_str) == Some(profile_id.as_str())
+            && val.get("from").and_then(serde_json::Value::as_str) == Some("app")
+    }));
+    assert_eq!(app.profiles.hover().id, profile_id);
+
+    // Duplicate seq is ignored without emitting a second hover.
+    app.community.apply_community_active_profile(
+        &app,
+        &json!({
+            "source": "community",
+            "seq": 1,
+            "machineProfileId": profile_id,
+        }),
+    );
+    assert!(
+        app.sio
+            .take_recorded()
+            .iter()
+            .all(|(ev, _)| ev != "profileHover")
+    );
+}
+
+/// Regression test: finishing a Free Pour manually (without measured beverage yield)
+/// must still pass `PourOverSession::validate` (`measurements.status == "skipped"`,
+/// `completion == "dial_fallback"`), save to SQLite (`savedFile` populated), show up
+/// as the latest pour-over in `/api/v1/history/pour-over/last` and `/api/v2/brews`,
+/// emit `BrewCompletedEvent::PourOver`, and enqueue into the Community upload queue.
+#[tokio::test]
+async fn free_pour_manual_finish_persists_emits_brew_event_and_enqueues_community_sync() {
+    let (_dir, app) = app();
+    app.community.connect_for_test();
+    let mut brew_rx = app.brew_events.subscribe();
+
+    // Start a Free Pour session with no brewer weight calibrated.
+    let started = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 15.0 }).to_string(),
+    )
+    .await;
+    assert_eq!(started.status_code(), 200);
+
+    // Place cup + dripper (300g), press Tare (`prepZero`), scoop 19.8g coffee, press Dial (`armReady`).
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1000.0), 300.0, 0.0);
+    let weighed = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "prepZero": true }).to_string(),
+    )
+    .await;
+    assert_eq!(weighed.status_code(), 200);
+    assert_eq!(json(&weighed)["stage"], "weigh_coffee");
+
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(2000.0), 319.8, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().weight_g, 19.8);
+    assert_eq!(app.pour_over_session.snapshot().dose_g, 19.8);
+
+    let armed = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "armReady": true }).to_string(),
+    )
+    .await;
+    assert_eq!(armed.status_code(), 200);
+    assert_eq!(json(&armed)["stage"], "ready");
+
+    // Pour 240g of water cleanly and finish manually (still on scale -> unmeasured beverage yield).
+    let mut t = 10_000.0;
+    for i in 1..=25 {
+        t += 250.0;
+        let w = 319.8 + (i as f64) * 9.6;
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), w, 6.0);
+    }
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(t + 1500.0), 559.8, 0.0);
+
+    let finished = call(&app, Method::POST, "/api/v2/pour-over/session/finish", "").await;
+    assert_eq!(finished.status_code(), 200);
+    let done = app.pour_over_session.snapshot();
+    assert_eq!(done.stage, "result");
+    assert!(
+        done.saved_file.is_some(),
+        "Manual Free Pour finish must validate and save a .pour-over.json.zst file"
+    );
+
+    // 1. Latest pour-over history reflects this Free Pour (not a stale previous profile!).
+    let last = call(&app, Method::GET, "/api/v1/history/pour-over/last", "").await;
+    assert_eq!(last.status_code(), 200);
+    assert_eq!(json(&last)["name"], "Free Pour");
+    assert_eq!(json(&last)["id"], done.run_id.as_deref().unwrap());
+
+    // 2. Unified /api/v2/brews lists the new Pour Over brew.
+    let brews = call(&app, Method::GET, "/api/v2/brews?brew_type=pour_over", "").await;
+    assert_eq!(brews.status_code(), 200);
+    assert_eq!(
+        json(&brews)["brews"][0]["id"],
+        done.run_id.as_deref().unwrap()
+    );
+
+    // 3. BrewCompletedEvent::PourOver fired to wake the Community uploader immediately.
+    let event = brew_rx
+        .try_recv()
+        .expect("finishing a Pour Over must emit BrewCompletedEvent");
+    assert_eq!(event.brew_type, crate::unified_profiles::BrewType::PourOver);
+    assert_eq!(event.id, done.run_id.as_deref().unwrap());
+
+    // 4. Community uploader scans and enqueues the saved Pour Over brew for upload.
+    app.community.enqueue_new_unified_brews(&app);
+    let status = app.community.status();
+    assert_eq!(
+        status.pending_count, 1,
+        "Completed Free Pour must enter Community upload queue"
+    );
+}
+
+/// Regression test: lifting the brewer after a 1-second bump/weight spike in `ready`
+/// must NEVER auto-finish as a bogus 0:01 "BREW COMPLETE" shot, and pressing Back
+/// returns cleanly to Setup so the user can weigh coffee without getting stuck.
+#[tokio::test]
+async fn pour_over_short_bump_never_auto_finishes_as_one_second_brew() {
+    use crate::pour_over_session::{PourOverEquipmentContext, SyncedBrewer};
+
+    let (_dir, app) = app();
+    app.pour_over_session
+        .update_equipment(PourOverEquipmentContext {
+            brewers: vec![SyncedBrewer {
+                id: "brewer-v60".into(),
+                variant_id: None,
+                label: "V60 02".into(),
+                weight_g: 100.0,
+                wet_filter_offset_g: 0.0,
+                effective_weight_g: 100.0,
+                is_default: true,
+                weight_source: "measured".into(),
+                is_estimate: false,
+            }],
+            vessels: Vec::new(),
+            default_brewer_id: Some("brewer-v60".into()),
+            updated_at: None,
+        });
+
+    let started = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 15.0 }).to_string(),
+    )
+    .await;
+    assert_eq!(started.status_code(), 200);
+
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1000.0), 300.0, 0.0);
+    let armed = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "armReady": true }).to_string(),
+    )
+    .await;
+    assert_eq!(armed.status_code(), 200);
+
+    // Simulate putting 76g on the scale over 1 second (triggering PourStart), then lifting the brewer.
+    for step in 1..=5 {
+        app.pour_over_session.tick_scale_frame(
+            &app,
+            Some(1000.0 + (step as f64) * 200.0),
+            300.0 + (step as f64) * 15.2,
+            10.0,
+        );
+    }
+    // Lift brewer (~115g setup removed, leaving ~261g on scale -> signed_delta = -39g, plausible bev = 76g)
+    // and hold steady for 5 full seconds: must NOT auto-finish!
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(2200.0), 261.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(5000.0), 261.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(7500.0), 261.0, 0.0);
+
+    let snap = app.pour_over_session.snapshot();
+    assert_eq!(snap.stage, "paused");
+    assert_eq!(snap.beverage_g, None);
+    assert_eq!(snap.saved_file, None);
+
+    // Backing out from an accidental <5s pause returns cleanly to Setup (`waiting_for_rig`).
+    let back = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "backToPrep": true }).to_string(),
+    )
+    .await;
+    assert_eq!(back.status_code(), 200);
+    assert_eq!(json(&back)["stage"], "waiting_for_rig");
+}
+
+/// Scenario tests for unified Setup + Add Coffee auto-arm:
+/// 1. Non-rinser: place Brewer + Server -> settles -> add 15.2g coffee -> 2s steady -> auto-arms `ready`.
+/// 2. Rinser: place rig -> pour 100g rinse water -> lift & dump -> set wet rig down -> add 15g -> auto-arms `ready`.
+/// 3. Known lightweight plastic brewer (48g) placed on top of server -> auto-re-zeros back to ADD COFFEE.
+/// 4. Uncalibrated lightweight brewer (48g) -> flags `prepSuspiciousHardware = true` (never auto-arms); Tare resets cleanly.
+/// 5. Two-scoop dosing (8g + 7g) -> 8g does not arm early; full 15g arms cleanly; Back from Ready does not re-bounce.
+#[tokio::test]
+async fn pour_over_unified_setup_handles_rinse_plastic_brewer_two_scoop_and_auto_arm() {
+    use crate::pour_over_session::{PourOverEquipmentContext, SyncedBrewer};
+
+    let (_dir, app) = app();
+    app.pour_over_session
+        .update_equipment(PourOverEquipmentContext {
+            brewers: vec![SyncedBrewer {
+                id: "plastic-v60".into(),
+                variant_id: None,
+                label: "Plastic V60 02".into(),
+                weight_g: 48.0,
+                wet_filter_offset_g: 0.0,
+                effective_weight_g: 48.0,
+                is_default: true,
+                weight_source: "measured".into(),
+                is_estimate: false,
+            }],
+            vessels: Vec::new(),
+            default_brewer_id: Some("plastic-v60".into()),
+            updated_at: None,
+        });
+
+    // --- Scenarios 1, 2, 3 & 5 (known 48g plastic brewer) ---
+    let started = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 15.0 }).to_string(),
+    )
+    .await;
+    assert_eq!(started.status_code(), 200);
+
+    // Place Server (215g) -> settles after 600ms -> prep_rig_settled = true, prep_coffee_g = 0.0
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1000.0), 215.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1700.0), 215.0, 0.0);
+    let settled = app.pour_over_session.snapshot();
+    assert!(settled.prep_rig_settled);
+    assert_eq!(settled.prep_coffee_g, Some(0.0));
+
+    // Scenario 3: Place known 48g plastic V60 on top of server (263g) -> auto-re-zeros after 600ms!
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(2000.0), 263.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(2700.0), 263.0, 0.0);
+    let after_brewer = app.pour_over_session.snapshot();
+    assert_eq!(after_brewer.stage, "waiting_for_rig");
+    assert!(after_brewer.prep_rig_settled);
+    assert_eq!(after_brewer.prep_coffee_g, Some(0.0));
+    assert!(!after_brewer.prep_suspicious_hardware);
+
+    // Scenario 2: Rinse paper with 100g water (363g) -> never arms! Then lift (0g) -> resets!
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(3000.0), 363.0, 4.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(3800.0), 363.0, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().stage, "waiting_for_rig");
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(4200.0), 0.0, 0.0);
+    let lifted = app.pour_over_session.snapshot();
+    assert!(!lifted.prep_rig_settled);
+    assert_eq!(lifted.prep_coffee_g, None);
+    assert_eq!(lifted.dose_g, 15.0);
+
+    // Set rinsed wet Brewer + Server back down (270g) -> settles back to ADD COFFEE.
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(5000.0), 270.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(5700.0), 270.0, 0.0);
+    assert!(app.pour_over_session.snapshot().prep_rig_settled);
+    assert_eq!(app.pour_over_session.snapshot().prep_coffee_g, Some(0.0));
+
+    // Scenario 5: Two-scoop dosing -> first scoop 8g (< 75% of 15g) must NOT auto-arm even after 3s!
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(6000.0), 278.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(9500.0), 278.0, 0.0);
+    let scoop1 = app.pour_over_session.snapshot();
+    assert_eq!(scoop1.stage, "waiting_for_rig");
+    assert_eq!(scoop1.prep_coffee_g, Some(8.0));
+    assert_eq!(scoop1.prep_auto_arm_progress, 0.0);
+
+    // Second scoop brings coffee to 15.2g -> after 2.0s steady, auto-arms `ready` (`POUR WATER`)!
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(10_000.0), 285.2, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(11_000.0), 285.2, 0.0);
+    let midway = app.pour_over_session.snapshot();
+    assert_eq!(midway.stage, "waiting_for_rig");
+    assert!(midway.prep_auto_arm_progress >= 0.4);
+
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(12_100.0), 285.2, 0.0);
+    let armed = app.pour_over_session.snapshot();
+    assert_eq!(armed.stage, "ready");
+    assert_eq!(armed.dose_g, 15.2);
+    assert_eq!(armed.weight_g, 0.0);
+
+    // Backing out from Ready returns to Setup and must NOT immediately bounce back to Ready!
+    let back = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "backToPrep": true }).to_string(),
+    )
+    .await;
+    assert_eq!(back.status_code(), 200);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(15_000.0), 285.2, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().stage, "waiting_for_rig");
+
+    // --- Scenario 4: Uncalibrated lightweight plastic brewer (48g) flags amber prompt ---
+    let _ = call(&app, Method::POST, "/api/v2/pour-over/session/abort", "").await;
+    let started_uncal = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 15.0, "brewerWeightG": 0.0 }).to_string(),
+    )
+    .await;
+    assert_eq!(started_uncal.status_code(), 200);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(20_000.0), 215.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(20_700.0), 215.0, 0.0);
+    // Add uncalibrated 48g plastic brewer -> must flag suspicious hardware and NEVER auto-arm!
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(21_000.0), 263.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(24_500.0), 263.0, 0.0);
+    let suspicious = app.pour_over_session.snapshot();
+    assert_eq!(suspicious.stage, "waiting_for_rig");
+    assert!(suspicious.prep_suspicious_hardware);
+    assert_eq!(suspicious.prep_coffee_g, Some(48.0));
+    assert_eq!(suspicious.dose_g, 15.0);
+
+    // One tap on Tare (`prepZero: true`) zeroes it cleanly back to ADD COFFEE!
+    let tared = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "prepZero": true }).to_string(),
+    )
+    .await;
+    assert_eq!(tared.status_code(), 200);
+    let after_tare = app.pour_over_session.snapshot();
+    assert!(!after_tare.prep_suspicious_hardware);
+    assert_eq!(after_tare.prep_coffee_g, Some(0.0));
+}
+
+/// Regression tests for shake-to-level in Ready, sustained lift reset, whole-mug 15s auto-save,
+/// and 5-minute untouched Setup auto-abort (OLED burn-in protection).
+#[tokio::test]
+async fn pour_over_handles_shake_to_level_ready_lift_mug_autosave_and_idle_timeout() {
+    let (_dir, app) = app();
+
+    // 1. Start Free Pour, settle rig, arm Ready (`START BREW`).
+    let started = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 15.0 }).to_string(),
+    )
+    .await;
+    assert_eq!(started.status_code(), 200);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1000.0), 300.0, 0.0);
+    let armed = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "armReady": true }).to_string(),
+    )
+    .await;
+    assert_eq!(armed.status_code(), 200);
+
+    // 2. Quick 1-second shake-to-level lift in Ready -> stays cleanly in Ready with 0g & no phantom pour!
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(2000.0), 150.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(3000.0), 300.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(3500.0), 300.0, 0.0);
+    let after_shake = app.pour_over_session.snapshot();
+    assert_eq!(after_shake.stage, "ready");
+    assert_eq!(after_shake.weight_g, 0.0);
+
+    // 3. Sustained lift (>= 2.5s) in Ready -> drops cleanly back to Setup (`waiting_for_rig`).
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(4000.0), 0.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(6600.0), 0.0, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().stage, "waiting_for_rig");
+
+    // 4. Whole-mug lift auto-save after a real brew (>= 45s, >= 40g poured, scale empty 15s).
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(7000.0), 300.0, 0.0);
+    let _ = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "armReady": true }).to_string(),
+    )
+    .await;
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(10_000.0), 300.0, 0.0);
+    for step in 1..=60 {
+        let t = 10_000.0 + (step as f64) * 800.0; // 48s total
+        let w = 300.0 + (step as f64) * 3.0; // 180g water
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), w, 3.75);
+    }
+    // Lift entire mug off scale (0g) -> enters paused with countdown, auto-saves after 15s!
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(60_000.0), 0.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(63_000.0), 0.0, 0.0);
+    let paused = app.pour_over_session.snapshot();
+    assert_eq!(paused.stage, "paused");
+    assert!(paused.pause_auto_save_sec.is_some());
+
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(78_500.0), 0.0, 0.0);
+    let auto_saved = app.pour_over_session.snapshot();
+    assert_eq!(auto_saved.stage, "result");
+    assert!(auto_saved.saved_file.is_some());
+
+    // 5. Untouched Setup for 5 minutes auto-aborts back to `idle` so OLED sleeps normally.
+    let _ = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 15.0 }).to_string(),
+    )
+    .await;
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(100_000.0), 0.0, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().stage, "waiting_for_rig");
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(401_000.0), 0.0, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().stage, "idle");
+    assert!(!app.pour_over_session.snapshot().active);
+}
+
+/// Regression caught by the `pour-over-brew` Dial journey on real `fika-sil` firmware:
+/// 1. Regression without it: after finishing a pour at high status frame rates (50–100 Hz),
+///    tiny ±0.03 g load-cell quantization jitter amplified by `1 / 0.01s` keeps `PourDetector`
+///    trapped in `pouring` (`POUR 1`) indefinitely instead of transitioning to `waiting` /
+///    `PRESS DIAL TO FINISH`.
+/// 2. Expected values: `STOP_HOLD_MS` (950 ms) in `pour_over_session.rs` and the 250 g pour
+///    in `test_dial_modes.py`.
+/// 3. Bug caught: fails immediately if `PourDetector` evaluates 10–20 ms raw frames without
+///    windowing or resets `stop_candidate` on sub-0.05 g scale jitter.
+#[tokio::test]
+async fn high_rate_scale_jitter_does_not_trap_pour_detector_in_pouring() {
+    let (_dir, app) = app();
+    let _ = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 15.0 }).to_string(),
+    )
+    .await;
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1000.0), 415.0, 0.0);
+    let _ = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "armReady": true }).to_string(),
+    )
+    .await;
+
+    // Pour 250g at 10 g/s with 100 Hz (10 ms) frames, matching SIL_SPEED=5 firmware cadence.
+    let mut t = 2000.0;
+    for step in 1..=2500 {
+        t += 10.0;
+        let w = 415.0 + (step as f64) * 0.1;
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), w, 10.0);
+    }
+    assert_eq!(app.pour_over_session.snapshot().stage, "pouring");
+
+    // Hold steady at +250g with ±0.03 g 100 Hz ADC jitter and 0.2 g/s residual filtered flow.
+    // Even a single +0.02 g jump over 10 ms would be 2.0 g/s without windowing!
+    let jitter = [0.0, 0.02, -0.02, 0.03, -0.01, 0.01, -0.03, 0.02];
+    for step in 1..=200 {
+        t += 10.0;
+        let noise = jitter[step % jitter.len()];
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), 665.0 + noise, 0.2);
+    }
+
+    let snap = app.pour_over_session.snapshot();
+    assert_eq!(
+        snap.stage, "waiting",
+        "PourDetector must settle into waiting within 2s despite 100 Hz ±0.03g scale jitter"
+    );
+    assert_eq!(snap.pours.len(), 1);
+    assert!((snap.water_poured_g - 250.0).abs() < 0.5);
+}
