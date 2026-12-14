@@ -93,8 +93,9 @@ pub(crate) struct State {
     pub firmware_running: Option<FirmwareVersion>,
     start_time: f64,
     pub is_idle: bool,
-    /// Since when the ESP has reported idle without a break; `None` until
-    /// the first idle status, so a silent ESP never counts as idle a while.
+    /// Since when the ESP has reported idle without a break, or since the
+    /// end of a preheat in that stretch (`set_preheating`); `None` until the
+    /// first idle status, so a silent ESP never counts as idle a while.
     pub idle_since: Option<Instant>,
     /// What the ESP32 reported since the backend started or it last booted.
     pub(crate) activity: flash_hold::Activity,
@@ -172,6 +173,17 @@ impl State {
             emulated_firmware: false,
             previous_preheat_remaining: None,
         }
+    }
+
+    /// What the last HeaterTimeoutInfo said: whether preheat time is left.
+    /// The status stays idle through a preheat, yet the user is about to
+    /// brew, so the end of one starts the idle stretch anew: a staged app
+    /// update waits for the machine to rest a while after it too.
+    pub(crate) fn set_preheating(&mut self, preheating: bool) {
+        if self.activity.preheating && !preheating && self.idle_since.is_some() {
+            self.idle_since = Some(Instant::now());
+        }
+        self.activity.preheating = preheating;
     }
 }
 
@@ -1095,14 +1107,23 @@ impl Machine {
         self.state.lock().is_idle
     }
 
-    /// How long the ESP has reported idle without a break; `None` while it
-    /// is busy or before its first idle status.
+    /// How long the ESP has reported idle without a break, counted from the
+    /// end of a preheat in that stretch; `None` while it is busy or before
+    /// its first idle status. A preheat that still runs is in the stretch:
+    /// see `preheating`.
     pub fn idle_for(&self) -> Option<Duration> {
         let state = self.state.lock();
         if !state.is_idle {
             return None;
         }
         state.idle_since.map(|since| since.elapsed())
+    }
+
+    /// The last HeaterTimeoutInfo had preheat time left. The status stays
+    /// idle meanwhile, but the machine does not rest: the user is about to
+    /// brew.
+    pub fn preheating(&self) -> bool {
+        self.state.lock().activity.preheating
     }
 
     /// An automatic flash waits for the machine to rest (`flash_hold`).

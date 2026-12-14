@@ -73,7 +73,7 @@ pub struct App {
     pub os_update: Arc<OsUpdateStatus>,
     /// `UpdateManager` (`ota.py`).
     pub ota: Arc<UpdateManager>,
-    /// The approval of staged app updates.
+    /// Installs a staged app update once the machine rests.
     pub app_update: Arc<AppUpdate>,
     /// `DBusMonitor`.
     pub dbus: Arc<DbusMonitor>,
@@ -167,9 +167,7 @@ impl App {
         let ota = Arc::new(UpdateManager::new(config.clone(), system));
         let app_update = AppUpdate::new(
             system.app_update_status.clone(),
-            env.paths.app_update_prompt.clone(),
             system.scheduled_shutdown.clone(),
-            notifications.clone(),
             host.clone(),
         );
         let dbus = Arc::new(DbusMonitor::new(

@@ -186,7 +186,7 @@ fn handle_line(app: &Arc<App>, data_str: &str) -> Option<(&'static str, Option<S
                     let previous = {
                         let mut state = machine.state.lock();
                         state.heater_timeout_info = Some(heater);
-                        state.activity.preheating = remaining > 0.0;
+                        state.set_preheating(remaining > 0.0);
                         state.previous_preheat_remaining.replace(remaining)
                     };
                     app.sio
@@ -730,11 +730,11 @@ mod tests {
         )
     }
 
-    /// An app update the user wants "soon" starts only after the machine
-    /// has been idle a while (`app_update`'s settle), so it must not count a
-    /// silent ESP as idle, and every busy status must start the count anew
-    /// from the next idle one. Statuses are the firmware's
-    /// (`MachineStatus::IDLE`, `HEATING`).
+    /// A staged app update starts only after the machine has rested a
+    /// while (`app_update`'s settle), so it must not count a silent ESP as
+    /// idle, and every busy status must start the count anew from the next
+    /// idle one. Statuses are the firmware's (`MachineStatus::IDLE`,
+    /// `HEATING`).
     #[tokio::test]
     async fn idle_time_counts_from_the_last_busy_status() {
         let (_dir, app) = app();
@@ -759,6 +759,40 @@ mod tests {
             since >= busy_until,
             "counted from the end of the busy status"
         );
+    }
+
+    /// A preheat keeps the status idle, but the user is about to brew: a
+    /// staged app update must not start during one (`Machine::preheating`),
+    /// nor right after it ends, so its end starts the idle stretch anew.
+    /// Values: the UART contract's HeaterTimeoutInfo puts
+    /// `preheat_remaining` third. Catches: an update that starts the moment
+    /// a preheat ends because the machine was idle before it began.
+    #[tokio::test]
+    async fn the_end_of_a_preheat_starts_the_idle_stretch_anew() {
+        let (_dir, app) = app();
+        handle_line(&app, &data(MachineStatus::IDLE));
+        let first = app.machine.state.lock().idle_since;
+        assert!(!app.machine.preheating());
+
+        handle_line(&app, "HeaterTimeoutInfo,0.0,0.0,300.0,600.0\n");
+        assert!(app.machine.preheating());
+        handle_line(&app, "HeaterTimeoutInfo,0.0,0.0,290.0,600.0\n");
+        assert_eq!(
+            app.machine.state.lock().idle_since,
+            first,
+            "a preheat alone is no busy status"
+        );
+
+        let preheated_until = Instant::now();
+        handle_line(&app, "HeaterTimeoutInfo,0.0,0.0,0.0,600.0\n");
+        assert!(!app.machine.preheating());
+        let since = app.machine.state.lock().idle_since.expect("still idle");
+        assert!(
+            since >= preheated_until,
+            "counted from the end of the preheat"
+        );
+        handle_line(&app, "HeaterTimeoutInfo,0.0,0.0,0.0,600.0\n");
+        assert_eq!(app.machine.state.lock().idle_since, Some(since));
     }
 
     /// A Data frame with the profile and the firmware's machine state

@@ -2,8 +2,8 @@
 //! RAUC (install progress, errors, completion), rauc-hawkbit-updater
 //! (download progress and errors) and meticulous-machine's USB handlers
 //! (new USB stick, recovery update, app update). They drive the OS update
-//! status, the notifications a USB recovery update shows and the approval of
-//! staged app updates.
+//! status, the notifications a USB recovery update shows and the install of
+//! staged app updates once the machine rests.
 //!
 //! Like `AsyncDBUSClient`, every subscription adds a match rule and a
 //! callback keyed by (interface, member); events are handled one at a time,
@@ -648,7 +648,7 @@ impl DbusMonitor {
         }
         self.os_update.mark_as_recovery_update(false);
         self.clean_possible_updater();
-        // A stage that just ended may have left an update to ask about.
+        // A stage that just ended may have left an update to install.
         self.app_update.on_event();
         Ok(())
     }
@@ -1147,21 +1147,35 @@ mod tests {
 
     const OS_UPDATED: &str = "OS updated. Remove USB and reboot your machine";
 
+    /// The command `app_update` starts the image's apply unit with once the
+    /// machine rests (`APPLY_UNIT`, trigger `idle`).
+    const INSTALL: [&str; 3] = ["systemctl", "start", "meticulous-app-update@idle.service"];
+
+    fn installs(runner: &FakeRunner) -> usize {
+        runner
+            .argvs()
+            .iter()
+            .filter(|argv| argv.as_slice() == INSTALL)
+            .count()
+    }
+
     /// RAUC also runs the app update installer, and its `Completed` used to
     /// mean "OS updated, reboot" whatever ran. After a staged app bundle the
     /// clients must see no completed OS update (`OsStatus::Idle`, not
     /// `Complete`) and the user no reboot notice, even from a USB script
     /// that announced a recovery update before it knew the bundle's kind.
-    /// The installer's event also makes the service look at the status: the
-    /// prompt of `app_update` appears. The next RAUC run is an OS update
-    /// again.
+    /// The installer's event also makes the service look at the status: with
+    /// the machine rested it starts the install, and shows nothing about it.
+    /// The next RAUC run is an OS update again.
     #[tokio::test]
     async fn a_staged_app_bundle_is_not_a_completed_os_update() {
-        use crate::app_update::fixtures::{RELEASE, TRANSACTION, staged, write_status};
+        use crate::app_update::fixtures::{RELEASE, TRANSACTION, rested, staged, write_status};
 
         let (_dir, app) = app();
-        app.host.replace(Arc::new(FakeRunner::default()));
+        let runner = Arc::new(FakeRunner::default());
+        app.host.replace(runner.clone());
         app.app_update.attach(&app);
+        rested(&app, Duration::from_secs(3600));
         app.dbus.dispatch(&DbusEvent::new(
             "com.Meticulous.Handler.MassStorage",
             "RecoveryUpdate",
@@ -1170,6 +1184,8 @@ mod tests {
         app.dbus.dispatch(&rauc_property("LastError", text("")));
         write_status(&app, &staged(TRANSACTION, RELEASE));
         app.dbus.dispatch(&app_update_event("staged"));
+        app.app_update.run_queued();
+        assert_eq!(installs(&runner), 1);
         app.sio.clear_emitted();
         app.dbus.dispatch(&rauc_completed(0));
 
@@ -1189,9 +1205,9 @@ mod tests {
         let shown: Vec<String> = messages(&app).into_iter().map(|m| m.0).collect();
         assert!(!shown.iter().any(|message| message == OS_UPDATED));
         assert!(
-            shown
+            !shown
                 .iter()
-                .any(|message| message.starts_with("Update 2026M1603-nightly is ready.")),
+                .any(|message| message.contains("2026M1603-nightly")),
             "{shown:?}"
         );
 
@@ -1262,38 +1278,39 @@ mod tests {
         }
     }
 
-    /// The installer also reports the steps of an apply (at 03:00, after an
-    /// approval), which run without RAUC. Those must not turn a later OS
+    /// The installer also reports the steps of an apply (at 03:00, once the
+    /// machine rests), which run without RAUC. Those must not turn a later OS
     /// update into "nothing happened" (only the stage events of
-    /// `APP_BUNDLE_STAGE_EVENTS` mark a RAUC run), and every one of them must
-    /// reach the approval service: here the end of an approved install shows
-    /// its result.
+    /// `APP_BUNDLE_STAGE_EVENTS` mark a RAUC run), and none of them, the end
+    /// of the install included, shows anything: the user is never notified
+    /// about an app update.
     #[tokio::test]
-    async fn apply_events_leave_os_updates_alone_and_are_evaluated() {
-        use crate::app_update::fixtures::{RELEASE, TRANSACTION, claimed, write_status};
+    async fn apply_events_leave_os_updates_alone_and_show_nothing() {
+        use crate::app_update::fixtures::{RELEASE, TRANSACTION, claimed, rested, write_status};
 
         let (_dir, app) = app();
-        app.host.replace(Arc::new(FakeRunner::default()));
+        let runner = Arc::new(FakeRunner::default());
+        app.host.replace(runner.clone());
         app.app_update.attach(&app);
+        rested(&app, Duration::ZERO);
         for event in ["applying", "verifying", "committing"] {
+            write_status(&app, &claimed(TRANSACTION, RELEASE, event, "idle", None));
             app.dbus.dispatch(&app_update_event(event));
         }
-        assert!(app.notifications.all().is_empty());
         write_status(
             &app,
             &claimed(
                 TRANSACTION,
                 RELEASE,
                 "applied",
-                "dial",
+                "idle",
                 Some(crate::notifications::now_seconds()),
             ),
         );
         app.dbus.dispatch(&app_update_event("applied"));
-        assert_eq!(
-            messages(&app),
-            [("Update 2026M1603-nightly installed.".to_string(), None)]
-        );
+        app.app_update.run_queued();
+        assert!(app.notifications.all().is_empty());
+        assert_eq!(installs(&runner), 0);
 
         app.dbus.dispatch(&rauc_completed(0));
         assert_eq!(
@@ -1304,24 +1321,23 @@ mod tests {
 
     /// The installer sends its event best effort. If the one for a stage is
     /// lost, RAUC's `Completed` for the same run is the second chance to
-    /// notice what was staged: it makes the approval service read the status
-    /// too, and the prompt appears.
+    /// notice what was staged: it makes the app update service read the
+    /// status too, which starts the install once the machine rests, and
+    /// shows nothing.
     #[tokio::test]
     async fn rauc_completed_also_looks_for_a_staged_app_update() {
-        use crate::app_update::fixtures::{RELEASE, TRANSACTION, staged, write_status};
+        use crate::app_update::fixtures::{RELEASE, TRANSACTION, rested, staged, write_status};
 
         let (_dir, app) = app();
-        app.host.replace(Arc::new(FakeRunner::default()));
+        let runner = Arc::new(FakeRunner::default());
+        app.host.replace(runner.clone());
         app.app_update.attach(&app);
+        rested(&app, Duration::from_secs(3600));
         write_status(&app, &staged(TRANSACTION, RELEASE));
         app.dbus.dispatch(&rauc_completed(0));
-        let shown: Vec<String> = messages(&app).into_iter().map(|m| m.0).collect();
-        assert!(
-            shown
-                .iter()
-                .any(|message| message.starts_with("Update 2026M1603-nightly is ready.")),
-            "{shown:?}"
-        );
+        app.app_update.run_queued();
+        assert_eq!(installs(&runner), 1);
+        assert!(app.notifications.all().is_empty());
     }
 
     /// A stage without RAUC (the installer's return to the base release)

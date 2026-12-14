@@ -26,9 +26,9 @@ use esp::MachineStatus;
 use crate::app::App;
 
 /// How long the machine has to rest after it was busy before a held flash
-/// starts: the user is likely done with it by then. An app update the user
-/// wants "soon" waits as long (`app_update`'s `IDLE_SETTLE`); the flash must
-/// not wait longer, or that update could stop the backend as the flash starts.
+/// starts: the user is likely done with it by then. A staged app update
+/// waits as long (`app_update`'s `IDLE_SETTLE`); the flash must not wait
+/// longer, or that update could stop the backend as the flash starts.
 pub(crate) const SETTLE: Duration = Duration::from_secs(120);
 /// After a day on hold the flash no longer waits out `SETTLE`, only for the
 /// machine to rest: someone who always brews within two minutes of a purge
