@@ -189,21 +189,27 @@ async fn community_status(app: Arc<App>, _req: Request) -> Reply {
 }
 
 async fn community_enroll(app: Arc<App>, req: Request) -> Reply {
-    let serial = if req.body.is_empty() {
-        app.config
-            .get(
-                crate::config::keys::SYSTEM,
-                crate::config::keys::MACHINE_SERIAL_NUMBER,
-            )
-            .as_str()
-            .map(str::to_string)
-    } else {
-        req.json().ok().and_then(|v| {
+    let serial = req
+        .json()
+        .ok()
+        .and_then(|v| {
             v.get("machineSerial")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(str::to_string)
         })
-    };
+        .or_else(|| {
+            app.config
+                .get(
+                    crate::config::keys::SYSTEM,
+                    crate::config::keys::MACHINE_SERIAL_NUMBER,
+                )
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
     match app.community.begin_enrollment(&app, serial) {
         Ok(payload) => Reply::base().json(payload),
         Err(err) => error(500, err),

@@ -1004,3 +1004,65 @@ async fn api_v2_routes_cover_profiles_brews_equipment_and_pour_over_session_life
         404
     );
 }
+
+/// 1. **Customer/Dial regression prevented:** the Dial sends `{}` to
+///    `POST /api/v2/community/enroll` when `Device.info.serial` is empty, so
+///    enrollment QR codes must still inherit `MACHINE_SERIAL_NUMBER` from
+///    config rather than dropping the serial.
+/// 2. **Expected-value source:** `community_enroll` in `api/v2.rs` and
+///    `Community::beginEnrollment` in `meticulous-dial/qt/src/community.cpp`.
+/// 3. **Bug caught:** gating the config serial fallback on `req.body.is_empty()`
+///    skipped the fallback for `{}` or `{"machineSerial": ""}` bodies.
+#[tokio::test]
+async fn community_enroll_falls_back_to_config_serial_for_empty_json_body() {
+    let (_dir, app) = app_with_community("http://127.0.0.1:9", None, None);
+    app.config.set(
+        crate::config::keys::SYSTEM,
+        crate::config::keys::MACHINE_SERIAL_NUMBER,
+        json!("MET-FALLBACK-42"),
+    );
+
+    let decode_serial = |body: &Value| -> Option<String> {
+        let qr_url = body["qrUrl"].as_str().unwrap();
+        let encoded = qr_url.split("enrollment=").nth(1).unwrap();
+        let bytes = super::crypto::base64url_decode(encoded).unwrap();
+        let payload: Value = serde_json::from_slice(&bytes).unwrap();
+        payload["machineSerial"].as_str().map(str::to_string)
+    };
+
+    // Dial sends `{}` when no serial was supplied.
+    let empty_obj = call(&app, Method::POST, "/api/v2/community/enroll", "{}").await;
+    assert_eq!(empty_obj.status_code(), 200);
+    assert_eq!(
+        decode_serial(&reply_json(&empty_obj)).as_deref(),
+        Some("MET-FALLBACK-42")
+    );
+
+    // Blank serial also falls back to config.
+    let blank = call(
+        &app,
+        Method::POST,
+        "/api/v2/community/enroll",
+        r#"{"machineSerial":"   "}"#,
+    )
+    .await;
+    assert_eq!(blank.status_code(), 200);
+    assert_eq!(
+        decode_serial(&reply_json(&blank)).as_deref(),
+        Some("MET-FALLBACK-42")
+    );
+
+    // Explicit serial overrides config.
+    let explicit = call(
+        &app,
+        Method::POST,
+        "/api/v2/community/enroll",
+        r#"{"machineSerial":"MET-EXPLICIT-99"}"#,
+    )
+    .await;
+    assert_eq!(explicit.status_code(), 200);
+    assert_eq!(
+        decode_serial(&reply_json(&explicit)).as_deref(),
+        Some("MET-EXPLICIT-99")
+    );
+}
