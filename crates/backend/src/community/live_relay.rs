@@ -185,9 +185,6 @@ const ACTIVE_POUR_OVER_STAGES: &[&str] = &[
     "waiting",
     "drawdown",
     "paused",
-    "finish_requested",
-    "measuring",
-    "replace_server",
 ];
 
 const NON_BREW_ESPRESSO_STATES: &[&str] = &[
