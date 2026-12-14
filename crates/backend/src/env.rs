@@ -40,9 +40,6 @@ pub struct Paths {
     pub device_uuid_cache: PathBuf,
     pub smoke_validation_state: PathBuf,
     pub smoke_validation_version: PathBuf,
-    /// Which app update prompts were skipped and which results were shown,
-    /// kept across restarts (`app_update`).
-    pub app_update_prompt: PathBuf,
     pub redaction_key: PathBuf,
     /// The Dial's timezone table, generated here on first use from the
     /// image's tzdata (the package's `UI_timezones.json` is not read).
@@ -226,9 +223,6 @@ impl Env {
             smoke_validation_state: var("SMOKE_VALIDATION_STATE_FILE")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| config_dir.join("smoke-validation.json")),
-            app_update_prompt: var("APP_UPDATE_PROMPT_FILE")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| config_dir.join("app-update-prompt.json")),
             config_dir,
             log_dir: path("LOG_PATH", "/meticulous-user/logs"),
             debug_history: path("DEBUG_HISTORY_PATH", "/meticulous-user/history/debug"),
@@ -331,7 +325,6 @@ impl Env {
                 user_db_migrations: user.join(".dbmigrations"),
                 device_uuid_cache: user.join(".device-identity/device-uuid"),
                 smoke_validation_state: user.join("smoke-validation.json"),
-                app_update_prompt: user.join("config/app-update-prompt.json"),
                 smoke_validation_version: root.join("opt/image-build-version"),
                 redaction_key: root.join("root/.redaction_key"),
                 timezone_json: root.join("usr/share/zoneinfo/UI_timezones.json"),

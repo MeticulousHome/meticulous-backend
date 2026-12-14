@@ -201,6 +201,7 @@ async fn start(app: &Arc<app::App>) -> Result<(), String> {
         .get(config::keys::SYSTEM, config::keys::MACHINE_SERIAL_NUMBER);
     app.reporting.tag_build(&app.ota, &serial);
     app.alarms.init();
+    machine::flash_hold::finish_flash_on_sigterm(app);
     app.machine.init(app)?;
     let machine = Arc::downgrade(app);
     app.wifi.set_manufacturing_probe(Arc::new(move || {

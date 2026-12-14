@@ -276,13 +276,22 @@ class Backend:
         return records
 
     def stop(self):
-        if self.process.poll() is None:
-            self.process.send_signal(signal.SIGTERM)
-            try:
-                self.process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
+        """SIGTERM, then SIGKILL after 10 s. How a running backend ended, as
+        a failure; None when it died of SIGTERM or had ended already."""
+        if self.process.poll() is not None:
+            return None
+        self.process.send_signal(signal.SIGTERM)
+        try:
+            code = self.process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+            return "the backend did not end within 10 s of SIGTERM"
+        # systemd counts only a death by SIGTERM as a clean stop: an exit
+        # code would start the crash reporter on every stop.
+        if code != -signal.SIGTERM:
+            return f"the backend ended with {code} on SIGTERM, not by the signal"
+        return None
 
 
 def _http_get(url: str, timeout: float = 20):
@@ -592,7 +601,9 @@ def run(args) -> int:
         report["failures"].append("checks crashed:\n" + traceback.format_exc())
     finally:
         timer.cancel()
-        backend.stop()
+        stopped = backend.stop()
+        if stopped:
+            report["failures"].append(stopped)
     return _finish(report, backend, args.report, host_log)
 
 

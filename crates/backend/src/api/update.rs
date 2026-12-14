@@ -1,5 +1,6 @@
 //! `api/update.py`: upload a firmware for the ESP32 and flash it. Also the
-//! state of a staged app update and its approval, which the Python never had.
+//! state of a staged app update and a way to install it now, which the
+//! Python never had.
 
 use std::io::Cursor;
 use std::sync::Arc;
@@ -45,8 +46,8 @@ async fn app_status(app: Arc<App>, req: Request) -> Reply {
     }
 }
 
-/// Start the apply step for the staged app update: what `Update` on the
-/// Dial's prompt does.
+/// Start the apply step for the staged app update now, without waiting for
+/// the machine to rest a while as the backend does on its own.
 async fn app_apply(app: Arc<App>, req: Request) -> Reply {
     let service = app.app_update.clone();
     match tokio::task::spawn_blocking(move || service.apply()).await {
