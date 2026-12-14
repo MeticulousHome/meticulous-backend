@@ -402,7 +402,9 @@ impl Smoke {
     }
 }
 
-/// tests/test_api_notifications.py::TestSmokeValidationAPI::test_fresh_image_reports_no_post_update_shot_yet
+/// tests/test_api_notifications.py::TestSmokeValidationAPI::test_fresh_image_reports_no_post_update_shot_yet,
+/// plus `firmware_flash_held` and `firmware_flashing`, which the Python never
+/// had (`machine::flash_hold`).
 #[tokio::test]
 async fn fresh_image_reports_no_post_update_shot_yet() {
     let s = smoke();
@@ -418,6 +420,8 @@ async fn fresh_image_reports_no_post_update_shot_yet() {
             "machine_state": "idle",
             "machine_status": "idle",
             "firmware_version": "1.4.2",
+            "firmware_flash_held": false,
+            "firmware_flashing": false,
             "image_version": "2026M1446-beta",
             "post_update_shot_completed": false,
             "post_update_shot_completed_at": null,

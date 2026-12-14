@@ -79,10 +79,15 @@ pub struct SystemPaths {
     pub smoke_publish_command: PathBuf,
     /// Where `DBusMonitor.notify_usb_test` mounts a USB stick.
     pub usb_test_mount: PathBuf,
+    /// What the image's app update installer last recorded (`app_update`).
+    pub app_update_status: PathBuf,
+    /// systemd keeps this file while a shutdown or reboot is scheduled.
+    pub scheduled_shutdown: PathBuf,
 }
 
 impl SystemPaths {
-    /// The machine's paths. `METICULOUS_ISSUE_PATH` is a test hook; with the
+    /// The machine's paths. `METICULOUS_ISSUE_PATH` and
+    /// `APP_UPDATE_STATUS_FILE` are test hooks; with the
     /// hardware faked and no hook the banner goes next to the user data
     /// directory, where `tests/boot/boot_harness.py` puts it (`etc-issue`),
     /// and a factory reset wipes the user directory `CONFIG_PATH` is in
@@ -111,6 +116,11 @@ impl SystemPaths {
             provisioning: "/meticulous-user/provisioning/".into(),
             smoke_publish_command: "/usr/local/bin/meticulous-smoke-report".into(),
             usb_test_mount: "/tmp/test_device".into(),
+            app_update_status: path(
+                "APP_UPDATE_STATUS_FILE",
+                "/run/meticulous-app-update/status.json",
+            ),
+            scheduled_shutdown: "/run/systemd/shutdown/scheduled".into(),
         }
     }
 
@@ -127,6 +137,8 @@ impl SystemPaths {
             provisioning: root.join("meticulous-user/provisioning"),
             smoke_publish_command: root.join("usr/local/bin/meticulous-smoke-report"),
             usb_test_mount: root.join("tmp/test_device"),
+            app_update_status: root.join("run/meticulous-app-update/status.json"),
+            scheduled_shutdown: root.join("run/systemd/shutdown/scheduled"),
         }
     }
 }

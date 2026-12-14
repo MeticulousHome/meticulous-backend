@@ -117,6 +117,11 @@ impl OsUpdateStatus {
         self.state.lock().is_recovery_update
     }
 
+    /// The status last sent.
+    pub fn last_status(&self) -> OsStatus {
+        self.state.lock().last_status
+    }
+
     /// `UpdateOSStatus.sendStatus`: record the state and emit `OSUpdate`.
     pub fn send_status(&self, status: OsStatus, progress: f64, extra_info: Option<&str>) {
         // PARITY: sendStatus never stores extra_info, so the failure reason
