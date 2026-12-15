@@ -424,7 +424,7 @@ impl CommunityService {
         }
         let token = match self.ensure_token("profiles:sync").await {
             Ok(t) => t,
-            Err(_) => self.ensure_token("shots:upload").await.ok()?,
+            Err(_) => self.ensure_token("shots:write").await.ok()?,
         };
         Some((self.api_base.clone(), token, "Meticulous".into(), None))
     }
