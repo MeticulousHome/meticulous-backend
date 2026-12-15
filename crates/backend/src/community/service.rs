@@ -35,6 +35,17 @@ const ACTIVE_WINDOW_SECONDS: i64 = 180;
 const DIAL_HOVER_DEBOUNCE_MS: u64 = 350;
 const ENROLLMENT_POLL_MS: u64 = 2_000;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const PROFILE_PUSH_MAX_RETRIES: u32 = 8;
+const PROFILE_PUSH_INITIAL_BACKOFF_SECS: i64 = 10;
+const PROFILE_PUSH_MAX_BACKOFF_SECS: i64 = 1_800;
+
+#[derive(Clone, Debug)]
+struct ProfilePushFailure {
+    key: String,
+    attempts: u32,
+    next_retry_at: i64,
+    permanent_4xx: bool,
+}
 
 #[derive(Default)]
 struct VolatileState {
@@ -57,6 +68,8 @@ struct VolatileState {
     last_community_hover_until: i64,
     /// Debounced Dial -> Community active profile report: (id, brew_type, name, ready_at).
     pending_dial_hover: Option<(String, String, Option<String>, Instant)>,
+    /// Per-slot retry/backoff state for failed profile pushes (upsert or delete).
+    profile_push_failures: std::collections::BTreeMap<String, ProfilePushFailure>,
 }
 
 struct Runtime {
@@ -192,6 +205,10 @@ impl CommunityService {
         let mut rt = self.runtime.lock();
         rt.volatile.active_until = unix_now() + ACTIVE_WINDOW_SECONDS;
         rt.volatile.profile_sync_not_before = 0;
+        // Allow manual sync-now to retry transient profile push failures immediately.
+        rt.volatile
+            .profile_push_failures
+            .retain(|_, f| f.permanent_4xx);
         drop(rt);
         self.wake.notify_one();
     }
@@ -1484,7 +1501,48 @@ impl CommunityService {
         )
     }
 
+    fn should_skip_profile_push(&self, slot_id: &str, key: &str, now: i64) -> bool {
+        let rt = self.runtime.lock();
+        let Some(fail) = rt.volatile.profile_push_failures.get(slot_id) else {
+            return false;
+        };
+        if fail.key != key {
+            return false;
+        }
+        fail.permanent_4xx || fail.attempts >= PROFILE_PUSH_MAX_RETRIES || now < fail.next_retry_at
+    }
+
+    fn record_profile_push_failure(&self, slot_id: &str, key: &str, status: Option<u16>, err: &str) {
+        let now = unix_now();
+        let is_permanent_4xx = status.is_some_and(|s| {
+            (400..=499).contains(&s) && !matches!(s, 401 | 403 | 408 | 429)
+        });
+        let mut rt = self.runtime.lock();
+        let prev_attempts = rt
+            .volatile
+            .profile_push_failures
+            .get(slot_id)
+            .filter(|f| f.key == key)
+            .map_or(0, |f| f.attempts);
+        let attempts = prev_attempts.saturating_add(1);
+        let backoff = (PROFILE_PUSH_INITIAL_BACKOFF_SECS
+            .saturating_mul(1_i64 << (attempts.saturating_sub(1)).min(10)))
+        .min(PROFILE_PUSH_MAX_BACKOFF_SECS);
+        rt.volatile.profile_push_failures.insert(
+            slot_id.to_string(),
+            ProfilePushFailure {
+                key: key.to_string(),
+                attempts,
+                next_retry_at: now + backoff,
+                permanent_4xx: is_permanent_4xx,
+            },
+        );
+        rt.profile_sync.last_error = Some(err.to_string());
+    }
+
     async fn push_machine_profile_changes(&self, app: &App, token: &str) {
+        let limited_access = crate::limited_access::is_limited_access(&app.config);
+        let pour_over_available = app.pour_over.is_available();
         let current = unified_profiles::list_profiles(app, None, true);
         let (installation_id, seed, key_id, key_version, offset, slots_snapshot) = {
             let rt = self.runtime.lock();
@@ -1504,6 +1562,7 @@ impl CommunityService {
         };
 
         let mut seen_ids = BTreeSet::new();
+        let now = unix_now();
 
         // 1. Created or modified profiles on machine -> upload to Community.
         for rec in current {
@@ -1513,6 +1572,9 @@ impl CommunityService {
             seen_ids.insert(rec.id.clone());
             let baseline = slots_snapshot.get(&rec.id);
             if baseline.is_some_and(|b| b.checksum == rec.content_hash) {
+                continue;
+            }
+            if self.should_skip_profile_push(&rec.id, &rec.content_hash, now) {
                 continue;
             }
             let base_version = baseline.and_then(|b| b.community_version_id.clone());
@@ -1529,7 +1591,7 @@ impl CommunityService {
                 &rec.id,
                 &rec.content_hash,
             );
-            if let Ok((200..=299, text)) = self
+            match self
                 .send_signed_request(
                     reqwest::Method::POST,
                     crypto::PATH_PROFILE_SYNC_CHANGES,
@@ -1543,31 +1605,56 @@ impl CommunityService {
                 )
                 .await
             {
-                let new_version = serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("communityVersionId")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
-                    .or(base_version);
-                let mut rt = self.runtime.lock();
-                rt.profile_sync.slots.insert(
-                    rec.id.clone(),
-                    ProfileSlotBaseline {
-                        brew_type: rec.brew_type.as_str().into(),
-                        checksum: rec.content_hash.clone(),
-                        community_version_id: new_version,
-                    },
-                );
-                rt.profile_sync.last_sync_at = Some(unix_now());
-                let _ = self.storage.save_profile_sync(&rt.profile_sync);
+                Ok((200..=299, text)) => {
+                    let new_version = serde_json::from_str::<Value>(&text)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("communityVersionId")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .or(base_version);
+                    let mut rt = self.runtime.lock();
+                    rt.volatile.profile_push_failures.remove(&rec.id);
+                    rt.profile_sync.slots.insert(
+                        rec.id.clone(),
+                        ProfileSlotBaseline {
+                            brew_type: rec.brew_type.as_str().into(),
+                            checksum: rec.content_hash.clone(),
+                            community_version_id: new_version,
+                        },
+                    );
+                    rt.profile_sync.last_sync_at = Some(unix_now());
+                    let _ = self.storage.save_profile_sync(&rt.profile_sync);
+                }
+                Ok((status, text)) => {
+                    self.record_profile_push_failure(
+                        &rec.id,
+                        &rec.content_hash,
+                        Some(status),
+                        &format!("profile_push_http_{status}: {text}"),
+                    );
+                }
+                Err(err) => {
+                    self.record_profile_push_failure(&rec.id, &rec.content_hash, None, &err);
+                }
             }
         }
 
         // 2. Profiles removed from machine -> notify Community (never deletes Community data).
         for (slot_id, baseline) in slots_snapshot {
             if seen_ids.contains(&slot_id) {
+                continue;
+            }
+            // Guard against spurious mass deletes when limited-access mode hides full
+            // espresso profiles or when Pour Over storage is temporarily unavailable.
+            if baseline.brew_type == "espresso" && limited_access {
+                continue;
+            }
+            if baseline.brew_type == "pour_over" && !pour_over_available {
+                continue;
+            }
+            if self.should_skip_profile_push(&slot_id, "delete", now) {
                 continue;
             }
             let body = json!({
@@ -1581,7 +1668,7 @@ impl CommunityService {
                 &slot_id,
                 "delete",
             );
-            if let Ok((200..=299, _)) = self
+            match self
                 .send_signed_request(
                     reqwest::Method::POST,
                     crypto::PATH_PROFILE_SYNC_CHANGES,
@@ -1595,10 +1682,24 @@ impl CommunityService {
                 )
                 .await
             {
-                let mut rt = self.runtime.lock();
-                rt.profile_sync.slots.remove(&slot_id);
-                rt.profile_sync.last_sync_at = Some(unix_now());
-                let _ = self.storage.save_profile_sync(&rt.profile_sync);
+                Ok((200..=299, _)) => {
+                    let mut rt = self.runtime.lock();
+                    rt.volatile.profile_push_failures.remove(&slot_id);
+                    rt.profile_sync.slots.remove(&slot_id);
+                    rt.profile_sync.last_sync_at = Some(unix_now());
+                    let _ = self.storage.save_profile_sync(&rt.profile_sync);
+                }
+                Ok((status, text)) => {
+                    self.record_profile_push_failure(
+                        &slot_id,
+                        "delete",
+                        Some(status),
+                        &format!("profile_delete_http_{status}: {text}"),
+                    );
+                }
+                Err(err) => {
+                    self.record_profile_push_failure(&slot_id, "delete", None, &err);
+                }
             }
         }
     }
