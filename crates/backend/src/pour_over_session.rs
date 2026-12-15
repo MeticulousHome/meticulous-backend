@@ -1203,6 +1203,13 @@ impl PourOverSessionManager {
 
         let snap = {
             let mut guard = self.state.lock();
+            if let Some(existing) = guard.session.as_ref()
+                && existing.brew_start_ms.is_some()
+                && existing.stage != "idle"
+                && existing.stage != "result"
+            {
+                return Err("A Pour Over brew is already in progress".into());
+            }
             let resolved_brewer = guard
                 .equipment
                 .resolve_brewer(req.brewer_id.as_deref())
@@ -1510,6 +1517,12 @@ impl PourOverSessionManager {
             return Err("No active Pour Over session".into());
         };
         if session.stage == "result" && (session.saved || session.saving) {
+            return Ok(None);
+        }
+        // Middle ground for finishing before any pour starts: reset cleanly to `idle`
+        // and return 200 without saving an empty 0 g record or syncing to Community.
+        if session.brew_start_ms.is_none() {
+            guard.session = None;
             return Ok(None);
         }
 
