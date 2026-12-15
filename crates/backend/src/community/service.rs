@@ -92,6 +92,7 @@ pub struct CommunityService {
     pub(super) live_tap_rx: Mutex<Option<mpsc::Receiver<LiveTapEvent>>>,
     espresso_relay_open: AtomicBool,
     pour_over_tap_active: AtomicBool,
+    pour_over_terminal_pending: AtomicBool,
     connected: AtomicBool,
     active_espresso_brew_id: Mutex<Option<String>>,
 }
@@ -191,6 +192,7 @@ impl CommunityService {
             live_tap_rx: Mutex::new(Some(live_tap_rx)),
             espresso_relay_open: AtomicBool::new(false),
             pour_over_tap_active: AtomicBool::new(false),
+            pour_over_terminal_pending: AtomicBool::new(false),
             connected: AtomicBool::new(initially_connected),
             active_espresso_brew_id: Mutex::new(None),
         })
@@ -374,6 +376,11 @@ impl CommunityService {
     }
 
     /// Non-blocking, zero-allocation-when-idle tap for Pour-Over session frames.
+    pub(crate) fn take_pour_over_terminal_pending(&self) -> bool {
+        self.pour_over_terminal_pending
+            .swap(false, Ordering::AcqRel)
+    }
+
     pub fn tap_pour_over_snapshot(&self, snap: &PourOverLiveState) {
         if !self.connected.load(Ordering::Acquire)
             && !self.pour_over_tap_active.load(Ordering::Acquire)
@@ -381,6 +388,10 @@ impl CommunityService {
             return;
         }
         let active = is_active_pour_over_stage(snap);
+        if active {
+            self.pour_over_terminal_pending
+                .store(false, Ordering::Release);
+        }
         let was_active = self.pour_over_tap_active.swap(active, Ordering::Relaxed);
         if active || was_active {
             if self
@@ -390,8 +401,9 @@ impl CommunityService {
                 && !active
                 && was_active
             {
-                // Keep active flag set so a subsequent snapshot or tick reconciles termination.
-                self.pour_over_tap_active.store(true, Ordering::Release);
+                // Signal live_relay tick to close the pour-over stream even though try_send dropped.
+                self.pour_over_terminal_pending
+                    .store(true, Ordering::Release);
             }
         }
     }

@@ -1110,7 +1110,8 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                     breaker_tripped: Arc::new(AtomicBool::new(false)),
                                 });
                             }
-                            if pour_over.is_some() && !app.pour_over_session.has_active_session()
+                            if pour_over.is_some()
+                    && app.community.take_pour_over_terminal_pending()
                     && let Some(mut finished) = pour_over.take()
                 {
                     let latest = app.pour_over_session.snapshot();
@@ -1394,7 +1395,8 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                     }
                 }
 
-                if pour_over.is_some() && !app.pour_over_session.has_active_session()
+                if pour_over.is_some()
+                    && app.community.take_pour_over_terminal_pending()
                     && let Some(mut finished) = pour_over.take()
                 {
                     let latest = app.pour_over_session.snapshot();
