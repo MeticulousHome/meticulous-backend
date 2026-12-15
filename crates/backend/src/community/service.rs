@@ -887,7 +887,7 @@ impl CommunityService {
     }
 
     pub(crate) fn enqueue_new_unified_brews(&self, app: &App) {
-        let (baselined, cursor, existing_ids) = {
+        let (baselined, cursor, legacy_espresso_cursor, legacy_pour_over_cursor, existing_ids) = {
             let rt = self.runtime.lock();
             if !rt.persistent.is_connected() {
                 return;
@@ -901,6 +901,14 @@ impl CommunityService {
             (
                 rt.persistent.unified_brew_baselined,
                 rt.persistent.unified_brew_cursor.clone(),
+                rt.persistent
+                    .history_baselined
+                    .then(|| rt.persistent.history_cursor.clone())
+                    .flatten(),
+                rt.persistent
+                    .pour_over_history_baselined
+                    .then(|| rt.persistent.pour_over_history_cursor.clone())
+                    .flatten(),
                 ids,
             )
         };
@@ -910,15 +918,47 @@ impl CommunityService {
         };
 
         if !baselined {
-            // Legacy upgraded state without a unified cursor: baseline now without backfilling.
-            let latest = db
-                .list_unified_brews(None, None, true, 1)
-                .ok()
-                .and_then(|rows| rows.into_iter().next())
-                .map(|e| e.cursor);
+            // Upgraded state without a unified cursor: if legacy Qt Dial file cursors
+            // exist, seed the unified cursor from the earliest matched legacy entry so
+            // offline brews made since those cursors still upload; otherwise baseline at
+            // the latest brew without backfilling.
+            let migrated_cursor = if legacy_espresso_cursor.is_some()
+                || legacy_pour_over_cursor.is_some()
+            {
+                let matches_legacy = |file: &str, legacy: &str| -> bool {
+                    file == legacy || file.strip_suffix(".zst") == Some(legacy)
+                };
+                db.list_unified_brews(None, None, true, 50)
+                    .ok()
+                    .and_then(|rows| {
+                        rows.into_iter()
+                            .filter(|entry| {
+                                legacy_espresso_cursor
+                                    .as_deref()
+                                    .is_some_and(|c| {
+                                        entry.brew_type == "espresso"
+                                            && matches_legacy(&entry.file, c)
+                                    })
+                                    || legacy_pour_over_cursor.as_deref().is_some_and(|c| {
+                                        entry.brew_type == "pour_over"
+                                            && matches_legacy(&entry.file, c)
+                                    })
+                            })
+                            .map(|entry| entry.cursor)
+                            .min()
+                    })
+            } else {
+                None
+            };
+            let seed_cursor = migrated_cursor.or_else(|| {
+                db.list_unified_brews(None, None, true, 1)
+                    .ok()
+                    .and_then(|rows| rows.into_iter().next())
+                    .map(|e| e.cursor)
+            });
             let mut rt = self.runtime.lock();
             rt.persistent.unified_brew_baselined = true;
-            rt.persistent.unified_brew_cursor = latest;
+            rt.persistent.unified_brew_cursor = seed_cursor;
             let _ = self.storage.save_state(&rt.persistent);
             return;
         }
@@ -933,7 +973,13 @@ impl CommunityService {
         let mut added = false;
 
         for entry in new_entries {
-            if existing_ids.contains(&entry.id) {
+            if existing_ids.contains(&entry.id)
+                || existing_ids.contains(&entry.file)
+                || entry
+                    .file
+                    .strip_suffix(".zst")
+                    .is_some_and(|stripped| existing_ids.contains(stripped))
+            {
                 let mut rt = self.runtime.lock();
                 rt.persistent.unified_brew_cursor = Some(entry.cursor);
                 let _ = self.storage.save_state(&rt.persistent);

@@ -257,8 +257,16 @@ impl Storage {
             return Ok(fresh);
         }
         let bytes = fs::read(&path).map_err(|e| format!("read state.json: {e}"))?;
-        let state: PersistentState =
+        let mut state: PersistentState =
             serde_json::from_slice(&bytes).map_err(|e| format!("parse state.json: {e}"))?;
+        // Legacy Qt Dial `state.json` omitted `expiresAt`; synthesize a 15-minute
+        // TTL from `issuedAt` so an in-flight enrollment does not immediately expire.
+        if let Some(enrollment) = state.enrollment.as_mut()
+            && enrollment.expires_at == 0
+            && enrollment.issued_at > 0
+        {
+            enrollment.expires_at = enrollment.issued_at + 900;
+        }
         // Validate private key seed matches stored public key.
         let kp = crypto::keypair_from_seed_b64(&state.private_seed)?;
         let derived_pub = crypto::base64url_encode(kp.public_key().as_ref());
