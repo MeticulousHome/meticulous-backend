@@ -49,7 +49,7 @@ const KEYFRAME_INTERVAL: Duration = Duration::from_secs(3);
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
-const MAX_RING_SAMPLES: usize = 256;
+const MAX_RING_SAMPLES: usize = 512;
 const MAX_KEYFRAME_POINTS: usize = 120;
 const MAX_BATCH_SAMPLES: usize = 20;
 const CIRCUIT_BREAKER_FAILURES: u32 = 3;
@@ -255,6 +255,20 @@ fn opt_json_f64(obj: &Value, key: &str) -> Option<f64> {
     obj.get(key)
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite())
+}
+
+fn push_ring_decimated(ring: &mut Vec<Value>, sample: Value) {
+    if ring.len() >= MAX_RING_SAMPLES {
+        // Decimate in place (keep every 2nd point) so late joiners see the entire
+        // brew from t=0 in bounded memory instead of evicting the start.
+        let mut idx = 0usize;
+        ring.retain(|_| {
+            let keep = idx.is_multiple_of(2);
+            idx += 1;
+            keep
+        });
+    }
+    ring.push(sample);
 }
 
 fn downsample_values(points: &[Value], max_points: usize) -> Vec<Value> {
@@ -492,6 +506,17 @@ fn spawn_direct_ws_opener(
                         match incoming {
                             Some(Ok(Message::Ping(data))) => {
                                 let _ = write.send(Message::Pong(data)).await;
+                            }
+                            Some(Ok(Message::Text(text))) => {
+                                if let Ok(v) = serde_json::from_str::<Value>(&text)
+                                    && matches!(
+                                        v.get("event").and_then(Value::as_str),
+                                        Some("phx_error" | "phx_close")
+                                    )
+                                {
+                                    tracing::debug!("Supabase Realtime channel closed by server");
+                                    break;
+                                }
                             }
                             Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                             _ => {}
@@ -855,6 +880,40 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                             if let Some(prev_t) = relay.ring.last().and_then(|v| v.get("time")).and_then(Value::as_u64)
                                 && elapsed_ms < prev_t
                             {
+                                // Close out the previous session with ended: true before replacing it.
+                                relay.seq += 1;
+                                let old_ws_topic = relay
+                                    .ws_rx
+                                    .borrow()
+                                    .as_ref()
+                                    .filter(|w| w.is_alive())
+                                    .map(|w| w.stream_topic.clone());
+                                let (machine_name, serial) = app
+                                    .community
+                                    .live_relay_credentials(&app)
+                                    .await
+                                    .map(|(_, _, m, s)| (m, s))
+                                    .unwrap_or_else(|| ("Meticulous".into(), None));
+                                let end_payload = build_espresso_payload(
+                                    relay,
+                                    &machine_name,
+                                    serial.as_deref(),
+                                    old_ws_topic.as_deref(),
+                                    !relay.ring.is_empty(),
+                                    true,
+                                    "completed",
+                                    Some("back_to_back_restart"),
+                                );
+                                if let Some(ws) = relay.ws_rx.borrow().as_ref() {
+                                    ws.try_broadcast(&end_payload, relay.seq);
+                                }
+                                spawn_priority_http_relay(
+                                    app.clone(),
+                                    end_payload,
+                                    "espresso",
+                                    relay.session_id.clone(),
+                                );
+
                                 relay.ring.clear();
                                 relay.pending_batch.clear();
                                 let next_session_id = format!("esp-{}", Uuid::new_v4());
@@ -928,10 +987,7 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                             }
 
                             if extracting {
-                                if relay.ring.len() >= MAX_RING_SAMPLES {
-                                    relay.ring.remove(0);
-                                }
-                                relay.ring.push(sample.clone());
+                                push_ring_decimated(&mut relay.ring, sample.clone());
                                 if relay.pending_batch.len() >= MAX_BATCH_SAMPLES {
                                     relay.pending_batch.remove(0);
                                 }
@@ -1054,7 +1110,52 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                     breaker_tripped: Arc::new(AtomicBool::new(false)),
                                 });
                             }
-                            if let Some(relay) = pour_over.as_mut() {
+                            if pour_over.is_some() && !app.pour_over_session.has_active_session()
+                    && let Some(mut finished) = pour_over.take()
+                {
+                    let latest = app.pour_over_session.snapshot();
+                    let lifecycle_state = if latest.stage.eq_ignore_ascii_case("result") {
+                        "completed"
+                    } else {
+                        "aborted"
+                    };
+                    finished.last_state = latest;
+                    finished.seq += 1;
+                    finished.source_observed_at_ms = unix_now_ms();
+                    let ws_topic = finished
+                        .ws_rx
+                        .borrow()
+                        .as_ref()
+                        .filter(|w| w.is_alive())
+                        .map(|w| w.stream_topic.clone());
+                    let (machine_name, serial) = app
+                        .community
+                        .live_relay_credentials(&app)
+                        .await
+                        .map(|(_, _, m, s)| (m, s))
+                        .unwrap_or_else(|| ("Meticulous".into(), None));
+                    let payload = build_pour_over_payload(
+                        &finished,
+                        &machine_name,
+                        serial.as_deref(),
+                        ws_topic.as_deref(),
+                        !finished.ring.is_empty(),
+                        true,
+                        lifecycle_state,
+                        Some("reconciled_inactive_session"),
+                    );
+                    if let Some(ws) = finished.ws_rx.borrow().as_ref() {
+                        ws.try_broadcast(&payload, finished.seq);
+                    }
+                    spawn_priority_http_relay(
+                        app.clone(),
+                        payload,
+                        "pour-over",
+                        finished.session_id.clone(),
+                    );
+                }
+
+                if let Some(relay) = pour_over.as_mut() {
                                 let stage_changed = relay.last_state.stage != snap.stage;
                                 let setup_milestone_changed =
                                     relay.last_state.prep_rig_settled != snap.prep_rig_settled
@@ -1103,10 +1204,7 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                     relay.ring.clear();
                                     relay.pending_batch.clear();
                                 } else if matches!(snap.stage.as_str(), "pouring" | "waiting" | "drawdown") {
-                                    if relay.ring.len() >= MAX_RING_SAMPLES {
-                                        relay.ring.remove(0);
-                                    }
-                                    relay.ring.push(point.clone());
+                                    push_ring_decimated(&mut relay.ring, point.clone());
                                     if relay.pending_batch.len() >= MAX_BATCH_SAMPLES {
                                         relay.pending_batch.remove(0);
                                     }
@@ -1294,6 +1392,51 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                             }
                         }
                     }
+                }
+
+                if pour_over.is_some() && !app.pour_over_session.has_active_session()
+                    && let Some(mut finished) = pour_over.take()
+                {
+                    let latest = app.pour_over_session.snapshot();
+                    let lifecycle_state = if latest.stage.eq_ignore_ascii_case("result") {
+                        "completed"
+                    } else {
+                        "aborted"
+                    };
+                    finished.last_state = latest;
+                    finished.seq += 1;
+                    finished.source_observed_at_ms = unix_now_ms();
+                    let ws_topic = finished
+                        .ws_rx
+                        .borrow()
+                        .as_ref()
+                        .filter(|w| w.is_alive())
+                        .map(|w| w.stream_topic.clone());
+                    let (machine_name, serial) = app
+                        .community
+                        .live_relay_credentials(&app)
+                        .await
+                        .map(|(_, _, m, s)| (m, s))
+                        .unwrap_or_else(|| ("Meticulous".into(), None));
+                    let payload = build_pour_over_payload(
+                        &finished,
+                        &machine_name,
+                        serial.as_deref(),
+                        ws_topic.as_deref(),
+                        !finished.ring.is_empty(),
+                        true,
+                        lifecycle_state,
+                        Some("reconciled_inactive_session"),
+                    );
+                    if let Some(ws) = finished.ws_rx.borrow().as_ref() {
+                        ws.try_broadcast(&payload, finished.seq);
+                    }
+                    spawn_priority_http_relay(
+                        app.clone(),
+                        payload,
+                        "pour-over",
+                        finished.session_id.clone(),
+                    );
                 }
 
                 if let Some(relay) = pour_over.as_mut() {

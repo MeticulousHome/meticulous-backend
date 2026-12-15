@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::app::App;
 use crate::pour_over_session::PourOverLiveState;
-use crate::unified_profiles::{self, BrewType};
+use crate::unified_profiles;
 
 use super::crypto;
 use super::live_relay::{
@@ -361,9 +361,16 @@ impl CommunityService {
         let active = is_active_pour_over_stage(snap);
         let was_active = self.pour_over_tap_active.swap(active, Ordering::Relaxed);
         if active || was_active {
-            let _ = self
+            if self
                 .live_tap_tx
-                .try_send(LiveTapEvent::PourOver(Box::new(snap.clone())));
+                .try_send(LiveTapEvent::PourOver(Box::new(snap.clone())))
+                .is_err()
+                && !active
+                && was_active
+            {
+                // Keep active flag set so a subsequent snapshot or tick reconciles termination.
+                self.pour_over_tap_active.store(true, Ordering::Release);
+            }
         }
     }
 
