@@ -212,15 +212,15 @@ fn background_update_gives_up_after_five_failures() {
     let http = FakeHttp::new(Vec::new());
     app.timezone.set_http(http.clone());
     for _ in 0..7 {
-        app.timezone.tz_background_update();
+        app.timezone.tz_background_update(false);
     }
     assert_eq!(http.requested.lock().len(), 5);
 
     let (_dir, app) = manager(timedatectl(None));
     let http = FakeHttp::body("{\"tz\": null}");
     app.timezone.set_http(http.clone());
-    app.timezone.tz_background_update();
-    app.timezone.tz_background_update();
+    app.timezone.tz_background_update(false);
+    app.timezone.tz_background_update(false);
     assert_eq!(http.requested.lock().len(), 1);
 
     let (_dir, app) = manager(timedatectl(None));
@@ -228,8 +228,289 @@ fn background_update_gives_up_after_five_failures() {
         .set(keys::USER, keys::TIMEZONE_SYNC, json!("manual"));
     let http = FakeHttp::body("{\"tz\": null}");
     app.timezone.set_http(http.clone());
-    app.timezone.tz_background_update();
+    app.timezone.tz_background_update(false);
     assert!(http.requested.lock().is_empty());
+}
+
+/// A lookup that changes the settings while it runs, as a settings POST
+/// arriving during the background lookup would.
+struct ChangingHttp {
+    inner: Arc<FakeHttp>,
+    change: Box<dyn Fn() + Send + Sync>,
+}
+
+impl HttpClient for ChangingHttp {
+    fn get(
+        &self,
+        url: &str,
+        timeout: Duration,
+        agent: Option<&str>,
+    ) -> Result<HttpResponse, HttpError> {
+        (self.change)();
+        self.inner.get(url, timeout, agent)
+    }
+
+    fn status(&self, url: &str, timeout: Duration, agent: Option<&str>) -> Result<u16, HttpError> {
+        self.inner.status(url, timeout, agent)
+    }
+}
+
+/// `timedatectl status` reporting `zone`, every other command succeeding.
+fn system_zone(zone: &'static str) -> Arc<RecordingRunner> {
+    RecordingRunner::new(move |command, shell| {
+        Ok(match (command, shell) {
+            (TIMEZONE_STATUS_COMMAND, true) => Completed {
+                stdout: format!("{zone}\n"),
+                ..Completed::default()
+            },
+            _ => Completed::default(),
+        })
+    })
+}
+
+/// The zone the background lookup applies becomes the user's `time_zone`
+/// and is saved, so the next backend start keeps it.
+///
+/// Regression: with `timezone_sync` automatic, `init()` switched the system
+/// back to the stored `Etc/UTC` at every backend start. Logs and shot file
+/// names ran in UTC until the Wi-Fi lookup restored the zone about 12 s
+/// later, and the Dial's "Set time zone" showed `Etc/UTC`.
+/// Expected values: the zone is the lookup's answer; the save sends the
+/// `settings` event (`app.rs`); at the restart `init()` reads the saved
+/// file and runs no `timedatectl set-timezone` when the stored zone equals
+/// the system's (`TimezoneManager::init`).
+/// Catches: a lookup that applies the zone without storing it (the Python's
+/// `tz_background_update`), or stores it without saving.
+#[test]
+fn background_lookup_survives_a_restart() {
+    let runner = timedatectl(None);
+    let (dir, app) = manager(runner.clone());
+    app.config.save();
+    app.timezone
+        .set_http(FakeHttp::body("{\"tz\": \"America/Mexico_City\"}"));
+    app.sio.take_recorded();
+
+    app.timezone.tz_background_update(false);
+
+    assert_eq!(
+        runner.calls()[0],
+        (
+            "timedatectl set-timezone America/Mexico_City".to_string(),
+            false
+        )
+    );
+    assert_eq!(
+        app.config.get(keys::USER, keys::TIME_ZONE),
+        json!("America/Mexico_City")
+    );
+    assert_eq!(app.sio.recorded("settings"), vec![json!({})]);
+
+    // The next backend start: the saved file, the system on the stored zone.
+    let config = Arc::new(crate::config::ConfigStore::open(
+        app.config.path(),
+        crate::config::defaults(),
+    ));
+    std::fs::write(dir.path().join("ui.json"), "{}").expect("table");
+    let restarted = system_zone("America/Mexico_City");
+    let timezone = TimezoneManager::new(
+        config,
+        dir.path().join("ui.json"),
+        restarted.clone(),
+        FakeHttp::new(Vec::new()),
+    );
+    timezone.init();
+    assert_eq!(
+        restarted.calls(),
+        vec![(TIMEZONE_STATUS_COMMAND.to_string(), true)]
+    );
+}
+
+/// A lookup that finds the stored zone runs no `timedatectl` and saves
+/// nothing.
+///
+/// Regression: every backend start would rewrite config.yml and send the
+/// Dial and the app a `settings` event for a zone that did not change.
+/// Expected values: `update_timezone` skips the zone the settings already
+/// hold; only a save sends `settings` (`app.rs`).
+/// Catches: a store that saves without comparing with the stored zone.
+#[test]
+fn background_lookup_of_the_stored_zone_saves_nothing() {
+    let runner = timedatectl(None);
+    let (_dir, app) = manager(runner.clone());
+    app.config
+        .set(keys::USER, keys::TIME_ZONE, json!("America/Mexico_City"));
+    app.timezone
+        .set_http(FakeHttp::body("{\"tz\": \"America/Mexico_City\"}"));
+    app.sio.take_recorded();
+
+    app.timezone.tz_background_update(false);
+
+    assert!(runner.calls().is_empty());
+    assert!(app.sio.recorded("settings").is_empty());
+}
+
+/// Turning automatic sync off while the lookup runs keeps the user's zone:
+/// the lookup's zone is not stored and the system goes back to the user's
+/// zone.
+///
+/// Regression: a lookup that ends after the user switched to manual on the
+/// Dial would replace their zone, in the settings and on the system.
+/// Expected values: the zone and the mode the settings POST stored
+/// (`api/settings.rs`).
+/// Catches: a store that does not check the mode.
+#[test]
+fn manual_sync_during_the_lookup_keeps_the_users_zone() {
+    let runner = timedatectl(None);
+    let (_dir, app) = manager(runner.clone());
+    app.config
+        .set(keys::USER, keys::TIME_ZONE, json!("America/Cancun"));
+    let config = app.config.clone();
+    app.timezone.set_http(Arc::new(ChangingHttp {
+        inner: FakeHttp::body("{\"tz\": \"Europe/Berlin\"}"),
+        change: Box::new(move || config.set(keys::USER, keys::TIMEZONE_SYNC, json!("manual"))),
+    }));
+    app.sio.take_recorded();
+
+    app.timezone.tz_background_update(false);
+
+    assert_eq!(
+        app.config.get(keys::USER, keys::TIME_ZONE),
+        json!("America/Cancun")
+    );
+    assert_eq!(
+        runner.calls(),
+        vec![
+            ("timedatectl set-timezone Europe/Berlin".to_string(), false),
+            (TIMEZONE_STATUS_COMMAND.to_string(), true),
+            ("timedatectl set-timezone America/Cancun".to_string(), false),
+            (TIMEZONE_STATUS_COMMAND.to_string(), true),
+        ]
+    );
+    assert!(app.sio.recorded("settings").is_empty());
+}
+
+/// Turning automatic sync off and on again while the lookup runs: the
+/// system follows the zone the second POST stores, even when that POST
+/// stores it while the manual zone is being restored.
+///
+/// Regression: the settings POST applies the zone of its own lookup before
+/// it stores it. A restore of the manual zone that lands in between would
+/// leave the machine on the manual zone while the Dial shows the looked-up
+/// one, until the next start.
+/// Expected values: the zone and the mode the second POST stores
+/// (`api/settings.rs`, TIMEZONE_SYNC); the fake runner stores them when the
+/// restore runs `timedatectl set-timezone`.
+/// Catches: a restore that does not look at the settings again afterwards.
+#[test]
+fn automatic_again_during_the_restore_follows_the_stored_zone() {
+    let (_dir, app) = manager(timedatectl(None));
+    app.config
+        .set(keys::USER, keys::TIME_ZONE, json!("America/Cancun"));
+    let config = app.config.clone();
+    let runner = RecordingRunner::new(move |command, _shell| {
+        if command == "timedatectl set-timezone America/Cancun" {
+            config.set(keys::USER, keys::TIMEZONE_SYNC, json!("automatic"));
+            config.set(keys::USER, keys::TIME_ZONE, json!("Europe/Berlin"));
+        }
+        Ok(Completed::default())
+    });
+    app.timezone.set_runner(runner.clone());
+    let config = app.config.clone();
+    app.timezone.set_http(Arc::new(ChangingHttp {
+        inner: FakeHttp::body("{\"tz\": \"Europe/Berlin\"}"),
+        change: Box::new(move || config.set(keys::USER, keys::TIMEZONE_SYNC, json!("manual"))),
+    }));
+
+    app.timezone.tz_background_update(false);
+
+    assert_eq!(
+        runner.calls(),
+        vec![
+            ("timedatectl set-timezone Europe/Berlin".to_string(), false),
+            (TIMEZONE_STATUS_COMMAND.to_string(), true),
+            ("timedatectl set-timezone America/Cancun".to_string(), false),
+            (TIMEZONE_STATUS_COMMAND.to_string(), true),
+            ("timedatectl set-timezone Europe/Berlin".to_string(), false),
+            (TIMEZONE_STATUS_COMMAND.to_string(), true),
+        ]
+    );
+}
+
+/// In manufacturing the zone of the factory's network is applied but not
+/// stored.
+///
+/// Regression: a machine whose end-of-line Wi-Fi reaches the lookup server
+/// would ship with the factory's zone stored, and show it on the Dial until
+/// the customer's Wi-Fi lookup, or for good when it is never connected.
+/// Before this change `init()` reset it to the stored `Etc/UTC` at the
+/// customer's first start.
+/// Expected values: the stored zone `manager()` sets. That the Wi-Fi loop
+/// passes its manufacturing probe is
+/// `wifi::tests::auto_connect_in_manufacturing_keeps_the_stored_zone`.
+/// Catches: a store that ignores manufacturing.
+#[test]
+fn background_lookup_in_manufacturing_stores_nothing() {
+    let runner = timedatectl(None);
+    let (_dir, app) = manager(runner.clone());
+    app.timezone
+        .set_http(FakeHttp::body("{\"tz\": \"America/Mexico_City\"}"));
+    app.sio.take_recorded();
+
+    app.timezone.tz_background_update(true);
+
+    assert_eq!(
+        runner.calls()[0],
+        (
+            "timedatectl set-timezone America/Mexico_City".to_string(),
+            false
+        )
+    );
+    assert_eq!(
+        app.config.get(keys::USER, keys::TIME_ZONE),
+        json!("Etc/UTC")
+    );
+    assert!(app.sio.recorded("settings").is_empty());
+}
+
+/// A zone set while the lookup runs stands: the lookup's zone is not
+/// stored, the system goes back to the zone set, and the lookup is not
+/// repeated before the next start.
+///
+/// Regression: a `time_zone` set through the API while automatic sync is on
+/// (the Dial and the web UI offer the picker only in manual mode) would be
+/// replaced at once by the zone of a lookup already running. The lookup at
+/// the next start still replaces it, as automatic sync intends.
+/// Expected values: the zone the settings POST stored (`api/settings.rs`,
+/// `time_zone`); one lookup per start once synced (`tz_background_update`).
+/// Catches: a store that checks the mode but not the zone.
+#[test]
+fn zone_picked_during_the_lookup_stands() {
+    let runner = timedatectl(None);
+    let (_dir, app) = manager(runner.clone());
+    let http = FakeHttp::body("{\"tz\": \"Europe/Berlin\"}");
+    let config = app.config.clone();
+    app.timezone.set_http(Arc::new(ChangingHttp {
+        inner: http.clone(),
+        change: Box::new(move || config.set(keys::USER, keys::TIME_ZONE, json!("America/Cancun"))),
+    }));
+
+    app.timezone.tz_background_update(false);
+
+    assert_eq!(
+        app.config.get(keys::USER, keys::TIME_ZONE),
+        json!("America/Cancun")
+    );
+    assert_eq!(
+        runner.calls(),
+        vec![
+            ("timedatectl set-timezone Europe/Berlin".to_string(), false),
+            (TIMEZONE_STATUS_COMMAND.to_string(), true),
+            ("timedatectl set-timezone America/Cancun".to_string(), false),
+            (TIMEZONE_STATUS_COMMAND.to_string(), true),
+        ]
+    );
+    app.timezone.tz_background_update(false);
+    assert_eq!(http.requested.lock().len(), 1);
 }
 
 fn write_zoneinfo(dir: &Path) {

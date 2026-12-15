@@ -42,6 +42,17 @@ struct State {
     fetch_attempts: u32,
 }
 
+/// What `store_detected_timezone` found in the settings after a lookup.
+enum Detected {
+    /// The detected zone is now the user's `time_zone`.
+    Stored,
+    /// `time_zone` already held the detected zone.
+    Unchanged,
+    /// The user switched to manual sync or picked another zone while the
+    /// lookup ran; this is the `time_zone` that now stands.
+    Superseded(Value),
+}
+
 pub struct TimezoneManager {
     config: Arc<ConfigStore>,
     json_path: PathBuf,
@@ -162,7 +173,7 @@ impl TimezoneManager {
     /// `update_timezone(new_timezone)`: apply a zone the user picked. The
     /// caller stores it in the settings.
     pub fn update_timezone(&self, new_timezone: &str) -> Result<(), TimezoneError> {
-        let stripped = new_timezone.trim_end_matches('"').trim_start_matches('"');
+        let stripped = strip_quotes(new_timezone);
         let current = self.config.get(keys::USER, keys::TIME_ZONE);
         if current.as_str() == Some(stripped) {
             return Ok(());
@@ -396,8 +407,11 @@ impl TimezoneManager {
     }
 
     /// `tz_background_update()`: one automatic lookup per call while the
-    /// zone is not synced, at most five failed attempts in a row.
-    pub fn tz_background_update(&self) {
+    /// zone is not synced, at most five failed attempts in a row. Outside
+    /// manufacturing the zone found becomes the user's `time_zone`
+    /// (`store_detected_timezone`); the zone of the factory's network is
+    /// only applied, so that it does not ship with the machine.
+    pub fn tz_background_update(&self, manufacturing: bool) {
         let automatic = self.config.get(keys::USER, keys::TIMEZONE_SYNC).as_str()
             == Some(AUTOMATIC_TIMEZONE_SYNC);
         {
@@ -411,11 +425,95 @@ impl TimezoneManager {
             state.fetch_attempts += 1;
         }
         tracing::info!("Timezone is set to automatic, fetching timezone in the background");
+        let configured = self.config.get(keys::USER, keys::TIME_ZONE);
         match self.request_and_sync_tz() {
-            Ok(_) => self.state.lock().fetch_attempts = 0,
+            Ok(detected) => {
+                self.state.lock().fetch_attempts = 0;
+                if let Some(timezone) = detected.filter(|_| !manufacturing) {
+                    self.store_detected_timezone(&configured, &timezone);
+                }
+            }
             Err(error) => {
                 tracing::error!("Error while fetching timezone in the background: {error}")
             }
+        }
+    }
+
+    /// Keep the zone the automatic lookup just applied as the user's
+    /// `time_zone`, so that `init()` applies the same zone at the next start.
+    ///
+    /// Deliberate fix: the Python's `tz_background_update` applies the zone
+    /// with `timedatectl` and never stores it. `time_zone` keeps its old
+    /// value (`Etc/UTC` on most machines), so `init()` switches the system
+    /// back to it at every backend start until the lookup runs again over
+    /// Wi-Fi, and the Dial's "Set time zone" shows the old value. The settings
+    /// route stores the zone of its own lookup, so only this path saves here.
+    ///
+    /// `configured` is the user's `time_zone` from before the lookup. When the
+    /// user switched to manual sync or picked another zone while the lookup
+    /// ran, their setting stands: nothing is stored and the system goes back
+    /// to their zone.
+    fn store_detected_timezone(&self, configured: &Value, timezone: &str) {
+        // The zone `update_timezone` applied.
+        let detected = strip_quotes(timezone);
+        // Checked and written under one lock, so that a setting saved by the
+        // API while the lookup ran is never replaced by the lookup's zone.
+        let outcome = self.config.update(|tree| {
+            let Some(Value::Object(user)) = tree.get_mut(keys::USER) else {
+                return Detected::Superseded(Value::Null);
+            };
+            let automatic = user.get(keys::TIMEZONE_SYNC).and_then(Value::as_str)
+                == Some(AUTOMATIC_TIMEZONE_SYNC);
+            let zone = user.get(keys::TIME_ZONE).cloned().unwrap_or(Value::Null);
+            if !automatic || zone != *configured {
+                return Detected::Superseded(zone);
+            }
+            if zone.as_str() == Some(detected) {
+                return Detected::Unchanged;
+            }
+            user.insert(keys::TIME_ZONE.to_string(), json!(detected));
+            Detected::Stored
+        });
+        match outcome {
+            Detected::Stored => {
+                tracing::info!(
+                    "stored the detected time zone {} as the user's",
+                    redact_timezone(Some(detected))
+                );
+                // Never inside `update`: `save` takes the lock again.
+                self.config.save();
+            }
+            Detected::Unchanged => {}
+            Detected::Superseded(zone) => {
+                let mut system = detected.to_string();
+                self.restore_timezone(&zone, &mut system);
+                // A settings POST applies its zone before it stores it: when
+                // one stored another zone while the restore ran, the system
+                // follows that zone too.
+                let now = self.config.get(keys::USER, keys::TIME_ZONE);
+                if now != zone {
+                    self.restore_timezone(&now, &mut system);
+                }
+            }
+        }
+    }
+
+    /// Put the system on the user's `time_zone` (`zone`) after a lookup
+    /// whose zone was not stored; `system` is the zone the system is on.
+    fn restore_timezone(&self, zone: &Value, system: &mut String) {
+        let Some(zone) = zone.as_str().map(strip_quotes) else {
+            return;
+        };
+        if zone == system {
+            return;
+        }
+        tracing::info!(
+            "the time zone setting changed during the automatic lookup, restoring {}",
+            redact_timezone(Some(zone))
+        );
+        match self.set_system_timezone(zone) {
+            Ok(()) => *system = zone.to_string(),
+            Err(error) => tracing::error!("failed to restore the time zone setting: {error}"),
         }
     }
 
@@ -514,6 +612,11 @@ impl TimezoneManager {
         }
         Ok(())
     }
+}
+
+/// `new_timezone.rstrip('"').lstrip('"')`.
+fn strip_quotes(timezone: &str) -> &str {
+    timezone.trim_end_matches('"').trim_start_matches('"')
 }
 
 /// `str(OSError)` for a file the Python opens.
