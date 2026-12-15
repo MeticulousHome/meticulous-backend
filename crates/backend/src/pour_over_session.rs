@@ -11,8 +11,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -82,11 +82,9 @@ fn round_tenth(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
-fn unix_now_ms() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64() * 1000.0)
-        .unwrap_or(0.0)
+fn monotonic_now_ms() -> f64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
 }
 
 fn iso_now() -> String {
@@ -1130,7 +1128,7 @@ impl PourOverSessionManager {
             .lock()
             .session
             .as_ref()
-            .is_some_and(|s| s.stage != "idle")
+            .is_some_and(|s| s.stage != "idle" && s.stage != "result")
     }
 
     pub fn emit_active_to(&self, app: &App, sid: &str) {
@@ -1579,7 +1577,7 @@ impl PourOverSessionManager {
         raw_weight_g: f64,
         flow_gps: f64,
     ) -> (Option<PourOverLiveState>, Option<Value>) {
-        let now = now_ms.unwrap_or_else(unix_now_ms);
+        let now = now_ms.unwrap_or_else(monotonic_now_ms);
 
         let mut guard = self.state.lock();
         let equipment_snapshot = guard.equipment.clone();
@@ -1595,6 +1593,8 @@ impl PourOverSessionManager {
             let mut auto_record: Option<Value> = None;
 
             // Pre-brew idle timeout: auto-abort untouched Setup/Ready after 5 minutes so OLED sleeps.
+            // Once pouring starts (`brew_start_ms.is_some()`), there is intentionally no idle timeout
+            // so long drawdowns or pauses never abort an in-progress brew.
             if session.brew_start_ms.is_none() {
                 match session.last_activity_ms {
                     None => {
