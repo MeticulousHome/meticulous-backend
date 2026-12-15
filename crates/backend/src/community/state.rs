@@ -5,6 +5,7 @@
 //! enrollments so already-paired machines upgrade seamlessly without re-pairing.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -52,7 +53,7 @@ pub struct QueuedShot {
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistentState {
     pub installation_id: Uuid,
@@ -83,6 +84,25 @@ pub struct PersistentState {
     pub last_error: Option<String>,
     #[serde(default)]
     pub last_retry_at: Option<i64>,
+}
+
+impl fmt::Debug for PersistentState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PersistentState")
+            .field("installation_id", &self.installation_id)
+            .field("private_seed", &redactor::REDACTED)
+            .field("public_key", &self.public_key)
+            .field("enrollment", &self.enrollment)
+            .field("authorization_id", &self.authorization_id)
+            .field("key_id", &self.key_id)
+            .field("key_version", &self.key_version)
+            .field("paused", &self.paused)
+            .field("queue_len", &self.queue.len())
+            .field("last_success_at", &self.last_success_at)
+            .field("last_error", &self.last_error)
+            .field("last_retry_at", &self.last_retry_at)
+            .finish()
+    }
 }
 
 impl PersistentState {
