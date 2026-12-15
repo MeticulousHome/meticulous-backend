@@ -51,6 +51,9 @@ const AUTO_FINISH_MIN_ELAPSED_MS: f64 = 15_000.0;
 const AUTO_FINISH_EMPTY_SCALE_MS: f64 = 15_000.0;
 const AUTO_FINISH_EMPTY_MIN_ELAPSED_MS: f64 = 45_000.0;
 const AUTO_FINISH_EMPTY_MIN_WATER_G: f64 = 40.0;
+const EMPTY_SCALE_MAX_WEIGHT_G: f64 = 15.0;
+const IDLE_ACTIVITY_DELTA_G: f64 = 1.5;
+const MAX_IGNORED_NON_FINITE_WEIGHT_FRAMES: u32 = 5;
 const READY_LIFT_RESET_MS: f64 = 2500.0;
 const PREP_IDLE_TIMEOUT_MS: f64 = 5.0 * 60.0 * 1000.0;
 
@@ -876,6 +879,7 @@ struct LiveSession {
     saved_file: Option<String>,
     saved: bool,
     saving: bool,
+    consecutive_bad_weight_frames: u32,
 }
 
 impl LiveSession {
@@ -1296,6 +1300,7 @@ impl PourOverSessionManager {
                 saved_file: None,
                 saved: false,
                 saving: false,
+                consecutive_bad_weight_frames: 0,
             };
             let snap = session.snapshot();
             guard.session = Some(session);
@@ -1448,6 +1453,8 @@ impl PourOverSessionManager {
                 session.detector.reset();
                 session.stability.reset();
                 session.yield_stability.reset();
+                session.samples.clear();
+                session.last_sample_ms = 0.0;
                 session.weight_g = session.raw_weight_g;
             }
 
@@ -1588,6 +1595,25 @@ impl PourOverSessionManager {
             return (None, None);
         }
 
+        let raw_weight_g = if raw_weight_g.is_finite() {
+            session.consecutive_bad_weight_frames = 0;
+            raw_weight_g
+        } else {
+            session.consecutive_bad_weight_frames =
+                session.consecutive_bad_weight_frames.saturating_add(1);
+            if session.consecutive_bad_weight_frames < MAX_IGNORED_NON_FINITE_WEIGHT_FRAMES {
+                return (None, None);
+            }
+            if session.consecutive_bad_weight_frames == MAX_IGNORED_NON_FINITE_WEIGHT_FRAMES {
+                tracing::warn!(
+                    frames = session.consecutive_bad_weight_frames,
+                    "Sustained non-finite scale weight frames during Pour Over session"
+                );
+            }
+            0.0
+        };
+        let flow_gps = if flow_gps.is_finite() { flow_gps } else { 0.0 };
+
             session.raw_weight_g = raw_weight_g;
             session.flow_gps = flow_gps;
             let mut auto_record: Option<Value> = None;
@@ -1602,7 +1628,9 @@ impl PourOverSessionManager {
                         session.last_activity_weight_g = raw_weight_g;
                     }
                     Some(last_ms) => {
-                        if (raw_weight_g - session.last_activity_weight_g).abs() >= 1.5 {
+                        if (raw_weight_g - session.last_activity_weight_g).abs()
+                            >= IDLE_ACTIVITY_DELTA_G
+                        {
                             session.last_activity_ms = Some(now);
                             session.last_activity_weight_g = raw_weight_g;
                         } else if now - last_ms >= PREP_IDLE_TIMEOUT_MS {
@@ -1809,7 +1837,7 @@ impl PourOverSessionManager {
                     // Whole-mug lift auto-save: if scale stays empty (< 15g) for 15s after a real
                     // brew (>= 45s elapsed, >= 40g poured) with no calibrated server yield, save cleanly.
                     if session.beverage_g.is_none()
-                        && raw_weight_g < 15.0
+                        && raw_weight_g < EMPTY_SCALE_MAX_WEIGHT_G
                         && session.peak_water_g >= AUTO_FINISH_EMPTY_MIN_WATER_G
                         && lift_brew_elapsed_ms >= AUTO_FINISH_EMPTY_MIN_ELAPSED_MS
                     {
@@ -2047,6 +2075,8 @@ impl PourOverSessionManager {
                                     if session.pours.is_empty() {
                                         session.brew_start_ms = None;
                                         session.elapsed_ms = 0.0;
+                                        session.samples.clear();
+                                        session.last_sample_ms = 0.0;
                                         session.stage = "ready".into();
                                     } else {
                                         session.stage = "waiting".into();
