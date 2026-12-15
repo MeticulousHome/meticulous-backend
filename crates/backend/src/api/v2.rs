@@ -16,9 +16,9 @@ use crate::unified_profiles::{self, BrewType, UnifiedProfileError};
 use super::history::py_int;
 use super::local_only;
 
-pub fn routes() -> Vec<Route> {
+pub fn routes(emulated: bool) -> Vec<Route> {
     let m = "api.v2";
-    vec![
+    let mut routes = vec![
         Route::new("/capabilities", Kind::Base, m, "CapabilitiesV2Handler").get(capabilities),
         Route::new(
             "/community/status",
@@ -54,22 +54,6 @@ pub fn routes() -> Vec<Route> {
             "CommunitySyncNowV2Handler",
         )
         .post(community_sync_now),
-        Route::new(
-            "/community/test-busy",
-            Kind::Base,
-            m,
-            "CommunityTestBusyV2Handler",
-        )
-        .prepare(local_only)
-        .post(community_test_busy),
-        Route::new(
-            "/community/test-sleep",
-            Kind::Base,
-            m,
-            "CommunityTestSleepV2Handler",
-        )
-        .prepare(local_only)
-        .post(community_test_sleep),
         Route::new("/profiles", Kind::Base, m, "ProfilesV2Handler")
             .get(list_profiles)
             .post(save_profile_post),
@@ -127,7 +111,30 @@ pub fn routes() -> Vec<Route> {
             "PourOverSessionAbortV2Handler",
         )
         .post(pour_over_session_abort),
-    ]
+    ];
+    if emulated {
+        routes.push(
+            Route::new(
+                "/community/test-busy",
+                Kind::Base,
+                m,
+                "CommunityTestBusyV2Handler",
+            )
+            .prepare(local_only)
+            .post(community_test_busy),
+        );
+        routes.push(
+            Route::new(
+                "/community/test-sleep",
+                Kind::Base,
+                m,
+                "CommunityTestSleepV2Handler",
+            )
+            .prepare(local_only)
+            .post(community_test_sleep),
+        );
+    }
+    routes
 }
 
 fn error(status: u16, message: impl Into<String>) -> Reply {
