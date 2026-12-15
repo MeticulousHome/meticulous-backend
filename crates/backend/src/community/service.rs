@@ -79,6 +79,7 @@ pub struct CommunityService {
     pub(super) live_tap_rx: Mutex<Option<mpsc::Receiver<LiveTapEvent>>>,
     espresso_relay_open: AtomicBool,
     pour_over_tap_active: AtomicBool,
+    connected: AtomicBool,
     active_espresso_brew_id: Mutex<Option<String>>,
 }
 
@@ -153,6 +154,7 @@ impl CommunityService {
 
         let (live_tap_tx, live_tap_rx) = mpsc::channel(TAP_CAPACITY);
 
+        let initially_connected = persistent.is_connected();
         Arc::new(Self {
             api_base,
             has_explicit_api_base,
@@ -171,6 +173,7 @@ impl CommunityService {
             live_tap_rx: Mutex::new(Some(live_tap_rx)),
             espresso_relay_open: AtomicBool::new(false),
             pour_over_tap_active: AtomicBool::new(false),
+            connected: AtomicBool::new(initially_connected),
             active_espresso_brew_id: Mutex::new(None),
         })
     }
@@ -332,8 +335,11 @@ impl CommunityService {
     /// (including consecutive non-active frames) until `live_relay` finishes
     /// its termination debounce and marks the relay closed.
     pub fn tap_espresso_status(&self, status: &Value) {
-        let active = is_active_espresso_status(status);
         let relay_open = self.espresso_relay_open.load(Ordering::Acquire);
+        if !relay_open && !self.connected.load(Ordering::Acquire) {
+            return;
+        }
+        let active = is_active_espresso_status(status);
         if active || relay_open {
             if active && !relay_open {
                 let _ = self.ensure_active_espresso_brew_id();
@@ -347,6 +353,11 @@ impl CommunityService {
 
     /// Non-blocking, zero-allocation-when-idle tap for Pour-Over session frames.
     pub fn tap_pour_over_snapshot(&self, snap: &PourOverLiveState) {
+        if !self.connected.load(Ordering::Acquire)
+            && !self.pour_over_tap_active.load(Ordering::Acquire)
+        {
+            return;
+        }
         let active = is_active_pour_over_stage(snap);
         let was_active = self.pour_over_tap_active.swap(active, Ordering::Relaxed);
         if active || was_active {
@@ -472,6 +483,7 @@ impl CommunityService {
         rt.persistent = PersistentState::fresh()?;
         rt.profile_sync = ProfileSyncState::default();
         rt.volatile = VolatileState::default();
+        self.connected.store(false, Ordering::Release);
         self.storage.save_state(&rt.persistent)?;
         drop(rt);
         self.emit_status(app);
@@ -699,6 +711,7 @@ impl CommunityService {
                 rt.persistent.authorization_id = Some(auth_id);
                 rt.persistent.key_id = Some(key_id);
                 rt.persistent.key_version = Some(key_ver);
+                self.connected.store(true, Ordering::Release);
                 rt.persistent.enrollment = None;
                 rt.persistent.unified_brew_baselined = true;
                 rt.persistent.unified_brew_cursor = latest_cursor;
@@ -810,6 +823,7 @@ impl CommunityService {
         rt.persistent.authorization_id = Some(Uuid::new_v4());
         rt.persistent.key_id = Some(Uuid::new_v4());
         rt.persistent.key_version = Some(1);
+        self.connected.store(true, Ordering::Release);
         rt.persistent.unified_brew_baselined = true;
         rt.persistent.unified_brew_cursor = None;
     }
