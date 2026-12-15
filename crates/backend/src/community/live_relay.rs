@@ -1,12 +1,12 @@
 //! Isolated, lossy, read-only Cloud Live Brew relay for HTTPS off-Wi-Fi viewing.
 //!
-//! Hardware & Dial safety invariants (Astra-hardened):
+//! Hardware & Dial safety invariants:
 //! - **Non-blocking tap only:** `events.rs` and `pour_over_session.rs` feed a
 //!   bounded channel (`TAP_CAPACITY = 32`) via `try_send`. If the channel is
 //!   full, frames drop silently — ESP32 serial I/O and local Dial Socket.IO
 //!   NEVER wait on network I/O or lock contention.
-//! - **Bounded memory:** Ring buffer caps at `MAX_RING_SAMPLES` (256 points,
-//!   < 64 KB RAM) regardless of brew duration or WAN stalls.
+//! - **Bounded memory:** Ring buffer caps at `MAX_RING_SAMPLES` regardless of
+//!   brew duration or WAN stalls.
 //! - **Direct 10 Hz Supabase Realtime WebSocket fast-path:** At brew start,
 //!   requests a 256-bit ephemeral broadcast topic once from Community and
 //!   streams 100 ms ticks directly over persistent WSS (`vsn=1.0.0`,
@@ -14,8 +14,8 @@
 //!   non-blocking 3 s keyframe over private `live-brew:<userId>` for mid-shot
 //!   joins. Automatically falls back to non-blocking 4 Hz HTTP if WSS fails.
 //! - **Per-brew circuit breaker:** After `CIRCUIT_BREAKER_FAILURES` (3)
-//!   consecutive HTTP errors, goes completely silent for the remainder of that
-//!   brew so flaky Wi-Fi never burns CPU or radio bandwidth mid-shot.
+//!   consecutive HTTP errors, backs off with bounded cooldowns (2 s, 4 s, 8 s)
+//!   so flaky Wi-Fi does not burn CPU or radio bandwidth mid-shot.
 //! - **Strictly unidirectional:** Never accepts or dispatches machine commands.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};

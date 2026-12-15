@@ -1683,8 +1683,3 @@ pub async fn run_worker(app: Arc<App>) {
         }
     }
 }
-
-/// Ensure `BrewType` stays referenced even if callers import it through `community`.
-pub fn _brew_type_name(bt: BrewType) -> &'static str {
-    bt.as_str()
-}

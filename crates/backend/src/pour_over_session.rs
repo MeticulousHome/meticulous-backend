@@ -212,16 +212,6 @@ pub struct PourTarget {
     pub pattern: Option<String>,
 }
 
-pub fn scale_pour_targets(
-    base_dose_g: f64,
-    base_targets: &[PourTarget],
-    new_dose_g: f64,
-) -> (f64, Vec<PourTarget>) {
-    let (dose, targets, _delay) =
-        scale_pour_targets_with_delay(base_dose_g, base_targets, new_dose_g);
-    (dose, targets)
-}
-
 pub fn scale_pour_targets_with_delay(
     base_dose_g: f64,
     base_targets: &[PourTarget],
@@ -1538,7 +1528,7 @@ impl PourOverSessionManager {
     }
 
     /// Feed a live scale frame (`raw_weight_g`, `flow_gps`) into the active Pour Over
-    /// session. Called directly from `events::live()` on every ESP32 frame.
+    /// session. Called from `events::live()` on each live status tick (40–200 ms).
     pub fn tick_scale_frame(
         &self,
         app: &App,
