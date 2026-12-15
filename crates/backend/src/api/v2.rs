@@ -477,7 +477,7 @@ async fn pour_over_session_update(app: Arc<App>, req: Request) -> Reply {
 }
 
 async fn pour_over_session_finish(app: Arc<App>, _req: Request) -> Reply {
-    match app.pour_over_session.finish_session(&app) {
+    match app.pour_over_session.finish_session_async(&app).await {
         Ok(state) => Reply::base().json(json!(state)),
         Err(msg) => error(409, msg),
     }

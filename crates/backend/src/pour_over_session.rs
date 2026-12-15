@@ -11,6 +11,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
@@ -876,6 +877,7 @@ struct LiveSession {
     retained_g: Option<f64>,
     saved_file: Option<String>,
     saved: bool,
+    saving: bool,
 }
 
 impl LiveSession {
@@ -1185,7 +1187,16 @@ impl PourOverSessionManager {
         let requested_dose = req.dose_g.unwrap_or(base_dose_g);
         let (dose_g, pour_targets, delay_ms) =
             scale_pour_targets_with_delay(base_dose_g, &base_targets, requested_dose);
-        let temperature_c = round_tenth(req.temperature_c.unwrap_or(default_temp_c));
+        let temperature_c = if let Some(temp) = req.temperature_c {
+            if !temp.is_finite() || !(1.0..=100.0).contains(&temp) {
+                return Err("temperatureC must be between 1 and 100".into());
+            }
+            round_tenth(temp)
+        } else if default_temp_c.is_finite() && (1.0..=100.0).contains(&default_temp_c) {
+            round_tenth(default_temp_c)
+        } else {
+            DEFAULT_FREE_POUR_TEMP_C
+        };
         let scaled_target_dur = target_dur.map(|base| base + delay_ms);
 
         let snap = {
@@ -1286,6 +1297,7 @@ impl PourOverSessionManager {
                 retained_g: None,
                 saved_file: None,
                 saved: false,
+                saving: false,
             };
             let snap = session.snapshot();
             guard.session = Some(session);
@@ -1466,57 +1478,69 @@ impl PourOverSessionManager {
     }
 
     pub fn finish_session(&self, app: &App) -> Result<PourOverLiveState, String> {
-        let record_to_save = {
-            let mut guard = self.state.lock();
-            let Some(session) = guard.session.as_mut() else {
-                return Err("No active Pour Over session".into());
-            };
-            if session.stage == "result" {
-                return Ok(session.snapshot());
-            }
-
-            // If user paused by lifting the dripper off a server and brewer weight is known,
-            // compute beverage yield cleanly when plausible; otherwise save water poured cleanly.
-            // `PourOverMeasurements.status` contract allows only `"measured"` or `"skipped"`.
-            let mut status_label = "skipped";
-            if let Some(lift_ms) = session.lift_candidate_ms
-                && let Some(start_ms) = session.brew_start_ms
-            {
-                session.elapsed_ms = (lift_ms - start_ms).clamp(0.0, MAX_BREW_DURATION_MS);
-            }
-            if session.stage == "paused"
-                && session.brewer_weight_g > 0.0
-                && let Some(water_base) = session.water_baseline_raw_g
-            {
-                let signed_delta = session.raw_weight_g - water_base;
-                if let BrewWeightClass::Plausible(bev) = classify_brew_weight_candidate(
-                    signed_delta,
-                    session.setup_weight_g(),
-                    session.peak_water_g,
-                ) {
-                    session.beverage_g = Some(bev);
-                    session.retained_g = Some(round_tenth((session.peak_water_g - bev).max(0.0)));
-                    status_label = "measured";
-                }
-            }
-
-            session.active_pour = None;
-            session.stage = "result".into();
-            if !session.saved {
-                session.saved = true;
-                Some(session.to_history_record(status_label))
-            } else {
-                None
-            }
-        };
-
+        let record_to_save = self.prepare_finish_record()?;
         if let Some(record) = record_to_save {
-            self.persist_record(app, record);
+            let _ = self.persist_record_sync(app, record);
         }
         let snap = self.snapshot();
         app.sio.emit("pour_over", &json!(snap));
         app.community.tap_pour_over_snapshot(&snap);
         Ok(snap)
+    }
+
+    pub async fn finish_session_async(&self, app: &Arc<App>) -> Result<PourOverLiveState, String> {
+        let record_to_save = self.prepare_finish_record()?;
+        if let Some(record) = record_to_save {
+            self.persist_record_async(Arc::clone(app), record).await?;
+        }
+        let snap = self.snapshot();
+        app.sio.emit("pour_over", &json!(snap));
+        app.community.tap_pour_over_snapshot(&snap);
+        Ok(snap)
+    }
+
+    fn prepare_finish_record(&self) -> Result<Option<Value>, String> {
+        let mut guard = self.state.lock();
+        let Some(session) = guard.session.as_mut() else {
+            return Err("No active Pour Over session".into());
+        };
+        if session.stage == "result" && (session.saved || session.saving) {
+            return Ok(None);
+        }
+
+        // If user paused by lifting the dripper off a server and brewer weight is known,
+        // compute beverage yield cleanly when plausible; otherwise save water poured cleanly.
+        // `PourOverMeasurements.status` contract allows only `"measured"` or `"skipped"`.
+        let mut status_label = "skipped";
+        if let Some(lift_ms) = session.lift_candidate_ms
+            && let Some(start_ms) = session.brew_start_ms
+        {
+            session.elapsed_ms = (lift_ms - start_ms).clamp(0.0, MAX_BREW_DURATION_MS);
+        }
+        if session.stage == "paused"
+            && session.brewer_weight_g > 0.0
+            && let Some(water_base) = session.water_baseline_raw_g
+        {
+            let signed_delta = session.raw_weight_g - water_base;
+            if let BrewWeightClass::Plausible(bev) = classify_brew_weight_candidate(
+                signed_delta,
+                session.setup_weight_g(),
+                session.peak_water_g,
+            ) {
+                session.beverage_g = Some(bev);
+                session.retained_g = Some(round_tenth((session.peak_water_g - bev).max(0.0)));
+                status_label = "measured";
+            }
+        }
+
+        session.active_pour = None;
+        session.stage = "result".into();
+        if !session.saved && !session.saving {
+            session.saving = true;
+            Ok(Some(session.to_history_record(status_label)))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn abort_session(&self, app: &App) -> PourOverLiveState {
@@ -1528,7 +1552,7 @@ impl PourOverSessionManager {
     }
 
     /// Feed a live scale frame (`raw_weight_g`, `flow_gps`) into the active Pour Over
-    /// session. Called from `events::live()` on each live status tick (40–200 ms).
+    /// session. Synchronous entry point used by unit tests.
     pub fn tick_scale_frame(
         &self,
         app: &App,
@@ -1536,17 +1560,35 @@ impl PourOverSessionManager {
         raw_weight_g: f64,
         flow_gps: f64,
     ) {
+        let (snap_opt, auto_finish_record) =
+            self.step_scale_frame(now_ms, raw_weight_g, flow_gps);
+        if let Some(record) = auto_finish_record {
+            let _ = self.persist_record_sync(app, record);
+            let final_snap = self.snapshot();
+            app.sio.emit("pour_over", &json!(final_snap));
+            app.community.tap_pour_over_snapshot(&final_snap);
+        } else if let Some(snap) = snap_opt {
+            app.sio.emit("pour_over", &json!(snap));
+            app.community.tap_pour_over_snapshot(&snap);
+        }
+    }
+
+    fn step_scale_frame(
+        &self,
+        now_ms: Option<f64>,
+        raw_weight_g: f64,
+        flow_gps: f64,
+    ) -> (Option<PourOverLiveState>, Option<Value>) {
         let now = now_ms.unwrap_or_else(unix_now_ms);
 
-        let (snap_opt, auto_finish_record) = {
-            let mut guard = self.state.lock();
-            let equipment_snapshot = guard.equipment.clone();
-            let Some(session) = guard.session.as_mut() else {
-                return;
-            };
-            if session.stage == "idle" || session.stage == "result" {
-                return;
-            }
+        let mut guard = self.state.lock();
+        let equipment_snapshot = guard.equipment.clone();
+        let Some(session) = guard.session.as_mut() else {
+            return (None, None);
+        };
+        if session.stage == "idle" || session.stage == "result" {
+            return (None, None);
+        }
 
             session.raw_weight_g = raw_weight_g;
             session.flow_gps = flow_gps;
@@ -1565,11 +1607,7 @@ impl PourOverSessionManager {
                             session.last_activity_weight_g = raw_weight_g;
                         } else if now - last_ms >= PREP_IDLE_TIMEOUT_MS {
                             guard.session = None;
-                            let idle = PourOverLiveState::idle();
-                            drop(guard);
-                            app.sio.emit("pour_over", &json!(idle));
-                            app.community.tap_pour_over_snapshot(&idle);
-                            return;
+                            return (Some(PourOverLiveState::idle()), None);
                         }
                     }
                 }
@@ -1750,8 +1788,8 @@ impl PourOverSessionManager {
                             }
                             session.active_pour = None;
                             session.stage = "result".into();
-                            if !session.saved {
-                                session.saved = true;
+                            if !session.saved && !session.saving {
+                                session.saving = true;
                                 auto_record = Some(session.to_history_record("measured"));
                             }
                             auto_finished = true;
@@ -1797,8 +1835,8 @@ impl PourOverSessionManager {
                             session.active_pour = None;
                             session.pause_auto_save_sec = None;
                             session.stage = "result".into();
-                            if !session.saved {
-                                session.saved = true;
+                            if !session.saved && !session.saving {
+                                session.saving = true;
                                 auto_record = Some(session.to_history_record("skipped"));
                             }
                             auto_finished = true;
@@ -2027,29 +2065,68 @@ impl PourOverSessionManager {
                     Some(session.snapshot())
                 }
             };
-            (snap, auto_record)
-        };
+        (snap, auto_record)
+    }
 
+    /// Async wrapper used by `events::live()` so auto-finish SQLite/zstd writes
+    /// run inside `tokio::task::spawn_blocking` and never stall the status loop.
+    pub fn tick_scale_frame_async(
+        &self,
+        app: &Arc<App>,
+        now_ms: Option<f64>,
+        raw_weight_g: f64,
+        flow_gps: f64,
+    ) {
+        let (snap_opt, auto_finish_record) =
+            self.step_scale_frame(now_ms, raw_weight_g, flow_gps);
         if let Some(record) = auto_finish_record {
-            self.persist_record(app, record);
-            let final_snap = self.snapshot();
-            app.sio.emit("pour_over", &json!(final_snap));
-            app.community.tap_pour_over_snapshot(&final_snap);
+            if let Some(snap) = snap_opt {
+                app.sio.emit("pour_over", &json!(snap));
+                app.community.tap_pour_over_snapshot(&snap);
+            }
+            let app_clone = Arc::clone(app);
+            tokio::spawn(async move {
+                if app_clone
+                    .pour_over_session
+                    .persist_record_async(Arc::clone(&app_clone), record)
+                    .await
+                    .is_ok()
+                {
+                    let final_snap = app_clone.pour_over_session.snapshot();
+                    app_clone.sio.emit("pour_over", &json!(final_snap));
+                    app_clone.community.tap_pour_over_snapshot(&final_snap);
+                }
+            });
         } else if let Some(snap) = snap_opt {
             app.sio.emit("pour_over", &json!(snap));
             app.community.tap_pour_over_snapshot(&snap);
         }
     }
 
-    fn persist_record(&self, app: &App, record: Value) {
+    async fn persist_record_async(&self, app: Arc<App>, record: Value) -> Result<(), String> {
+        let app_for_blocking = Arc::clone(&app);
+        let result = tokio::task::spawn_blocking(move || {
+            app_for_blocking
+                .pour_over_session
+                .persist_record_sync(&app_for_blocking, record)
+        })
+        .await
+        .map_err(|e| format!("pour-over save task failed: {e}"))?;
+        result
+    }
+
+    fn persist_record_sync(&self, app: &App, record: Value) -> Result<(), String> {
         let validated = match history::pour_over::PourOverSession::validate(&record) {
             Ok(v) => v,
             Err(err) => {
+                if let Some(session) = self.state.lock().session.as_mut() {
+                    session.saving = false;
+                }
                 tracing::error!(
                     details = %err.to_json(false),
                     "Could not validate backend-owned Pour Over session record"
                 );
-                return;
+                return Err(format!("Pour Over record validation failed: {}", err.to_json(false)));
             }
         };
         let saved = match app
@@ -2059,8 +2136,11 @@ impl PourOverSessionManager {
         {
             Ok(s) => s,
             Err(err) => {
+                if let Some(session) = self.state.lock().session.as_mut() {
+                    session.saving = false;
+                }
                 tracing::error!(error = %err, "Failed to persist backend-owned Pour Over session");
-                return;
+                return Err(err);
             }
         };
         let file = saved
@@ -2075,10 +2155,12 @@ impl PourOverSessionManager {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
-        if !file.is_empty()
-            && let Some(session) = self.state.lock().session.as_mut()
-        {
-            session.saved_file = Some(file.clone());
+        if let Some(session) = self.state.lock().session.as_mut() {
+            session.saving = false;
+            session.saved = true;
+            if !file.is_empty() {
+                session.saved_file = Some(file.clone());
+            }
         }
         if saved.created && !id.is_empty() {
             let _ = app.brew_events.send(BrewCompletedEvent {
@@ -2087,6 +2169,7 @@ impl PourOverSessionManager {
                 file,
             });
         }
+        Ok(())
     }
 }
 

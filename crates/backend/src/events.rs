@@ -115,7 +115,7 @@ pub async fn live(app: Arc<App>) {
         app.community.tap_espresso_status(&status_val);
         if app.pour_over_session.has_active_session() {
             let data = app.machine.data_sensors();
-            app.pour_over_session.tick_scale_frame(
+            app.pour_over_session.tick_scale_frame_async(
                 &app,
                 None,
                 data.weight.as_f64().unwrap_or(0.0),
