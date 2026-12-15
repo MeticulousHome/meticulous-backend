@@ -136,7 +136,12 @@ impl CommunityService {
 
         let storage = Storage::new(config_dir.join("community-upload"));
         let persistent = storage.load_state().unwrap_or_else(|err| {
-            tracing::warn!("Could not load Community state, starting fresh: {err}");
+            let backup = storage.backup_corrupt_state(unix_now());
+            tracing::error!(
+                error = %err,
+                backup = ?backup,
+                "Could not load Community state.json; backed up corrupt file and starting fresh"
+            );
             PersistentState::fresh().unwrap_or_else(|_| PersistentState {
                 installation_id: Uuid::new_v4(),
                 private_seed: String::new(),
@@ -547,7 +552,24 @@ impl CommunityService {
                 .await;
         }
 
-        self.factory_reset_local(app)?;
+        let fresh = PersistentState::fresh()?;
+        let fresh_for_disk = fresh.clone();
+        let storage = self.storage.clone();
+        tokio::task::spawn_blocking(move || {
+            storage.wipe_all()?;
+            storage.save_state(&fresh_for_disk)
+        })
+        .await
+        .map_err(|e| format!("disconnect reset task failed: {e}"))??;
+        {
+            let mut rt = self.runtime.lock();
+            rt.persistent = fresh;
+            rt.profile_sync = ProfileSyncState::default();
+            rt.volatile = VolatileState::default();
+            self.connected.store(false, Ordering::Release);
+        }
+        self.emit_status(app);
+        self.doorbell_state_changed.notify_one();
         Ok(self.status())
     }
 
@@ -638,7 +660,7 @@ impl CommunityService {
         };
 
         let (installation_id, seed, enrollment, offset) = pending;
-        if self.effective_now() > enrollment.expires_at + ENROLLMENT_EXCHANGE_GRACE_SECONDS {
+        if unix_now() > enrollment.expires_at + ENROLLMENT_EXCHANGE_GRACE_SECONDS {
             let mut rt = self.runtime.lock();
             rt.persistent.enrollment = None;
             rt.persistent.last_error = Some("pairing_code_expired".into());
@@ -765,18 +787,18 @@ impl CommunityService {
     }
 
     async fn ensure_token(&self, scope: &str) -> Result<String, (u16, String)> {
-        let now = unix_now();
+        let server_now = self.effective_now();
         let creds = {
             let rt = self.runtime.lock();
             if scope == "shots:write"
                 && let Some(tok) = &rt.volatile.shots_token
-                && rt.volatile.shots_token_expires_at > now + TOKEN_REFRESH_LEAD_SECONDS
+                && rt.volatile.shots_token_expires_at > server_now + TOKEN_REFRESH_LEAD_SECONDS
             {
                 return Ok(tok.clone());
             }
             if scope == "profiles:sync"
                 && let Some(tok) = &rt.volatile.profile_token
-                && rt.volatile.profile_token_expires_at > now + TOKEN_REFRESH_LEAD_SECONDS
+                && rt.volatile.profile_token_expires_at > server_now + TOKEN_REFRESH_LEAD_SECONDS
             {
                 return Ok(tok.clone());
             }
@@ -828,7 +850,7 @@ impl CommunityService {
             .get("expiresAt")
             .and_then(Value::as_str)
             .and_then(parse_rfc3339_unix)
-            .unwrap_or(now + 240);
+            .unwrap_or(server_now + 240);
 
         let mut rt = self.runtime.lock();
         if scope == "profiles:sync" {
@@ -1092,8 +1114,14 @@ impl CommunityService {
         self.emit_status(app);
     }
 
+    async fn persist_profile_sync_async(&self) {
+        let snapshot = self.runtime.lock().profile_sync.clone();
+        let storage = self.storage.clone();
+        let _ = tokio::task::spawn_blocking(move || storage.save_profile_sync(&snapshot)).await;
+    }
+
     /// Run one unified Espresso + Pour Over profile sync pass (deliveries + machine edits).
-    pub(super) async fn step_profile_sync(&self, app: &App) {
+    pub(super) async fn step_profile_sync(&self, app: &Arc<App>) {
         let now = unix_now();
         if self.is_sleeping(app) {
             return;
@@ -1141,7 +1169,7 @@ impl CommunityService {
 
         // Ensure initial baseline exists before accepting/uploading machine diffs
         // (prevents resold machines from uploading pre-existing recipes).
-        self.ensure_profile_baseline(app);
+        self.ensure_profile_baseline(app).await;
 
         // 1. Pull & apply pending Community -> Machine deliveries (when idle)
         //    and any Plan Brew -> Dial active profile selection.
@@ -1262,30 +1290,41 @@ impl CommunityService {
         }
     }
 
-    fn ensure_profile_baseline(&self, app: &App) {
+    async fn ensure_profile_baseline(&self, app: &Arc<App>) {
         if self.runtime.lock().profile_sync.baselined {
             return;
         }
-        let existing = unified_profiles::list_profiles(app, None, true);
-        let mut rt = self.runtime.lock();
-        if rt.profile_sync.baselined {
-            return;
-        }
-        rt.profile_sync.slots.clear();
-        for rec in existing {
-            if Uuid::parse_str(&rec.id).is_ok() {
-                rt.profile_sync.slots.insert(
-                    rec.id,
-                    ProfileSlotBaseline {
-                        brew_type: rec.brew_type.as_str().into(),
-                        checksum: rec.content_hash,
-                        community_version_id: None,
-                    },
-                );
+        let app_clone = Arc::clone(app);
+        let existing = tokio::task::spawn_blocking(move || {
+            unified_profiles::list_profiles(&app_clone, None, true)
+        })
+        .await
+        .unwrap_or_default();
+        let should_persist = {
+            let mut rt = self.runtime.lock();
+            if rt.profile_sync.baselined {
+                false
+            } else {
+                rt.profile_sync.slots.clear();
+                for rec in existing {
+                    if Uuid::parse_str(&rec.id).is_ok() {
+                        rt.profile_sync.slots.insert(
+                            rec.id,
+                            ProfileSlotBaseline {
+                                brew_type: rec.brew_type.as_str().into(),
+                                checksum: rec.content_hash,
+                                community_version_id: None,
+                            },
+                        );
+                    }
+                }
+                rt.profile_sync.baselined = true;
+                true
             }
+        };
+        if should_persist {
+            self.persist_profile_sync_async().await;
         }
-        rt.profile_sync.baselined = true;
-        let _ = self.storage.save_profile_sync(&rt.profile_sync);
     }
 
     async fn pull_and_apply_deliveries(&self, app: &App, token: &str) {
@@ -1540,10 +1579,15 @@ impl CommunityService {
         rt.profile_sync.last_error = Some(err.to_string());
     }
 
-    async fn push_machine_profile_changes(&self, app: &App, token: &str) {
+    async fn push_machine_profile_changes(&self, app: &Arc<App>, token: &str) {
         let limited_access = crate::limited_access::is_limited_access(&app.config);
         let pour_over_available = app.pour_over.is_available();
-        let current = unified_profiles::list_profiles(app, None, true);
+        let app_clone = Arc::clone(app);
+        let current = tokio::task::spawn_blocking(move || {
+            unified_profiles::list_profiles(&app_clone, None, true)
+        })
+        .await
+        .unwrap_or_default();
         let (installation_id, seed, key_id, key_version, offset, slots_snapshot) = {
             let rt = self.runtime.lock();
             let (Some(key_id), Some(key_version)) =
@@ -1614,18 +1658,20 @@ impl CommunityService {
                                 .map(str::to_string)
                         })
                         .or(base_version);
-                    let mut rt = self.runtime.lock();
-                    rt.volatile.profile_push_failures.remove(&rec.id);
-                    rt.profile_sync.slots.insert(
-                        rec.id.clone(),
-                        ProfileSlotBaseline {
-                            brew_type: rec.brew_type.as_str().into(),
-                            checksum: rec.content_hash.clone(),
-                            community_version_id: new_version,
-                        },
-                    );
-                    rt.profile_sync.last_sync_at = Some(unix_now());
-                    let _ = self.storage.save_profile_sync(&rt.profile_sync);
+                    {
+                        let mut rt = self.runtime.lock();
+                        rt.volatile.profile_push_failures.remove(&rec.id);
+                        rt.profile_sync.slots.insert(
+                            rec.id.clone(),
+                            ProfileSlotBaseline {
+                                brew_type: rec.brew_type.as_str().into(),
+                                checksum: rec.content_hash.clone(),
+                                community_version_id: new_version,
+                            },
+                        );
+                        rt.profile_sync.last_sync_at = Some(unix_now());
+                    }
+                    self.persist_profile_sync_async().await;
                 }
                 Ok((status, text)) => {
                     self.record_profile_push_failure(
@@ -1683,11 +1729,13 @@ impl CommunityService {
                 .await
             {
                 Ok((200..=299, _)) => {
-                    let mut rt = self.runtime.lock();
-                    rt.volatile.profile_push_failures.remove(&slot_id);
-                    rt.profile_sync.slots.remove(&slot_id);
-                    rt.profile_sync.last_sync_at = Some(unix_now());
-                    let _ = self.storage.save_profile_sync(&rt.profile_sync);
+                    {
+                        let mut rt = self.runtime.lock();
+                        rt.volatile.profile_push_failures.remove(&slot_id);
+                        rt.profile_sync.slots.remove(&slot_id);
+                        rt.profile_sync.last_sync_at = Some(unix_now());
+                    }
+                    self.persist_profile_sync_async().await;
                 }
                 Ok((status, text)) => {
                     self.record_profile_push_failure(

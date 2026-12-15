@@ -216,6 +216,7 @@ impl CommunityStatus {
     }
 }
 
+#[derive(Clone)]
 pub struct Storage {
     root: PathBuf,
 }
@@ -308,6 +309,28 @@ impl Storage {
             fs::remove_dir_all(&self.root).map_err(|e| format!("wipe community storage: {e}"))?;
         }
         Ok(())
+    }
+
+    /// Preserve an unparseable `state.json` under `state.json.corrupt.<ts>` so
+    /// recovery never silently destroys pairing credentials.
+    pub fn backup_corrupt_state(&self, ts: i64) -> Option<PathBuf> {
+        let src = self.state_path();
+        if !src.exists() {
+            return None;
+        }
+        let dst = self.root.join(format!("{STATE_FILE}.corrupt.{ts}"));
+        match fs::rename(&src, &dst) {
+            Ok(()) => Some(dst),
+            Err(err) => {
+                tracing::error!(
+                    src = %src.display(),
+                    dst = %dst.display(),
+                    error = %err,
+                    "Failed to back up corrupt Community state.json"
+                );
+                None
+            }
+        }
     }
 }
 

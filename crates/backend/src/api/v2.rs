@@ -217,9 +217,17 @@ async fn community_enroll(app: Arc<App>, req: Request) -> Reply {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
         });
-    match app.community.begin_enrollment(&app, serial) {
-        Ok(payload) => Reply::base().json(payload),
-        Err(err) => error(500, err),
+    let app_for_blocking = Arc::clone(&app);
+    match tokio::task::spawn_blocking(move || {
+        app_for_blocking
+            .community
+            .begin_enrollment(&app_for_blocking, serial)
+    })
+    .await
+    {
+        Ok(Ok(payload)) => Reply::base().json(payload),
+        Ok(Err(err)) => error(500, err),
+        Err(err) => error(500, format!("enroll task failed: {err}")),
     }
 }
 
@@ -229,9 +237,17 @@ async fn community_pause(app: Arc<App>, req: Request) -> Reply {
         .ok()
         .and_then(|v| v.get("paused").and_then(Value::as_bool))
         .unwrap_or(false);
-    match app.community.set_paused(&app, paused) {
-        Ok(status) => Reply::base().json(json!(status)),
-        Err(err) => error(500, err),
+    let app_for_blocking = Arc::clone(&app);
+    match tokio::task::spawn_blocking(move || {
+        app_for_blocking
+            .community
+            .set_paused(&app_for_blocking, paused)
+    })
+    .await
+    {
+        Ok(Ok(status)) => Reply::base().json(json!(status)),
+        Ok(Err(err)) => error(500, err),
+        Err(err) => error(500, format!("pause task failed: {err}")),
     }
 }
 
