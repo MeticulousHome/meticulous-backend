@@ -102,20 +102,34 @@ impl HistoryDb {
         descending: bool,
         max_results: i64,
     ) -> Result<Vec<UnifiedBrewEntry>> {
-        let limit = max_results.clamp(1, 200) as usize;
+        let limit = max_results.clamp(1, 201) as usize;
         let include_espresso = brew_types
             .is_none_or(|types| types.is_empty() || types.iter().any(|t| t == "espresso"));
         let include_pour_over = brew_types
             .is_none_or(|types| types.is_empty() || types.iter().any(|t| t == "pour_over"));
+        let after = after_cursor.filter(|s| !s.is_empty());
+        let order = if descending { "DESC" } else { "ASC" };
+
+        let matches_after = |cursor: &str| -> bool {
+            match after {
+                Some(bound) if descending => cursor < bound,
+                Some(bound) => cursor > bound,
+                None => true,
+            }
+        };
 
         let conn = self.connection();
         let mut entries = Vec::new();
 
         if include_espresso {
-            let mut stmt = conn.prepare(
-                "SELECT uuid, file, time, profile_name FROM history WHERE uuid IS NOT NULL AND file IS NOT NULL",
-            )?;
+            let sql = format!(
+                "SELECT uuid, file, time, profile_name FROM history \
+                 WHERE uuid IS NOT NULL AND file IS NOT NULL \
+                 ORDER BY time {order}, uuid {order}"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let mut rows = stmt.query([])?;
+            let mut collected = 0usize;
             while let Some(row) = rows.next()? {
                 let Some(id) = text_col(row, 0)?.filter(|s| !s.is_empty()) else {
                     continue;
@@ -128,6 +142,9 @@ impl HistoryDb {
                 let (time, started_at, sort_ms) =
                     parse_stored_timestamp(raw_time.as_deref(), &self.zone);
                 let cursor = make_cursor(sort_ms, "espresso", &id);
+                if !matches_after(&cursor) {
+                    continue;
+                }
                 entries.push(UnifiedBrewEntry {
                     id,
                     brew_type: "espresso".into(),
@@ -138,6 +155,10 @@ impl HistoryDb {
                     file,
                     cursor,
                 });
+                collected += 1;
+                if collected >= limit {
+                    break;
+                }
             }
         }
 
@@ -150,10 +171,14 @@ impl HistoryDb {
                 )
                 .unwrap_or(false);
             if has_table {
-                let mut stmt = conn.prepare(
-                    "SELECT uuid, brew_type, mode, file, time, name FROM brew_history WHERE uuid IS NOT NULL AND file IS NOT NULL",
-                )?;
+                let sql = format!(
+                    "SELECT uuid, brew_type, mode, file, time, name FROM brew_history \
+                     WHERE uuid IS NOT NULL AND file IS NOT NULL \
+                     ORDER BY time {order}, uuid {order}"
+                );
+                let mut stmt = conn.prepare(&sql)?;
                 let mut rows = stmt.query([])?;
+                let mut collected = 0usize;
                 while let Some(row) = rows.next()? {
                     let Some(id) = text_col(row, 0)?.filter(|s| !s.is_empty()) else {
                         continue;
@@ -173,6 +198,9 @@ impl HistoryDb {
                     let (time, started_at, sort_ms) =
                         parse_stored_timestamp(raw_time.as_deref(), &self.zone);
                     let cursor = make_cursor(sort_ms, &brew_type, &id);
+                    if !matches_after(&cursor) {
+                        continue;
+                    }
                     entries.push(UnifiedBrewEntry {
                         id,
                         brew_type,
@@ -183,6 +211,10 @@ impl HistoryDb {
                         file,
                         cursor,
                     });
+                    collected += 1;
+                    if collected >= limit {
+                        break;
+                    }
                 }
             }
         }
@@ -191,16 +223,6 @@ impl HistoryDb {
             entries.sort_by(|a, b| b.cursor.cmp(&a.cursor));
         } else {
             entries.sort_by(|a, b| a.cursor.cmp(&b.cursor));
-        }
-
-        if let Some(after) = after_cursor.filter(|s| !s.is_empty()) {
-            entries.retain(|entry| {
-                if descending {
-                    entry.cursor.as_str() < after
-                } else {
-                    entry.cursor.as_str() > after
-                }
-            });
         }
 
         entries.truncate(limit);

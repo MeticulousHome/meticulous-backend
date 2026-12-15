@@ -104,7 +104,7 @@ async fn defaults(app: Arc<App>, _req: Request) -> Reply {
 }
 
 /// `json.loads(body, parse_constant=...)` that refuses NaN and Infinity.
-fn parse_profile_body(body: &[u8]) -> Result<Value, String> {
+pub(super) fn parse_profile_body(body: &[u8]) -> Result<Value, String> {
     let text = std::str::from_utf8(body).map_err(|e| e.to_string())?;
     match serde_json::from_str::<Value>(text) {
         Ok(value) => Ok(value),

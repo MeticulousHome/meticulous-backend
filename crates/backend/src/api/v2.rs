@@ -329,9 +329,9 @@ async fn save_profile_common(app: Arc<App>, req: Request, forced_id: Option<Stri
     if crate::pour_over::looks_like_pour_over(&req.body) {
         return crate::pour_over::error_reply(&profile::PourOverProfileError::TooLarge);
     }
-    let mut data: Value = match req.json() {
+    let mut data: Value = match super::profiles::parse_profile_body(&req.body) {
         Ok(value) => value,
-        Err(err) => return error(400, format!("Invalid JSON: {}", err.message)),
+        Err(err) => return error(400, format!("Invalid JSON: {err}")),
     };
     if let Some(id) = forced_id {
         let Some(map) = data.as_object_mut() else {
@@ -417,14 +417,20 @@ async fn list_brews(app: Arc<App>, req: Request) -> Reply {
     let after = req.get_query_argument("after");
     match tokio::task::spawn_blocking(move || {
         app.history.db().and_then(|db| {
-            db.list_unified_brews(filter.as_deref(), after.as_deref(), descending, limit)
+            db.list_unified_brews(filter.as_deref(), after.as_deref(), descending, limit + 1)
                 .map_err(|e| e.to_string())
         })
     })
     .await
     {
-        Ok(Ok(entries)) => {
-            let next_cursor = entries.last().map(|entry| entry.cursor.clone());
+        Ok(Ok(mut entries)) => {
+            let has_more = entries.len() > limit as usize;
+            entries.truncate(limit as usize);
+            let next_cursor = if has_more {
+                entries.last().map(|entry| entry.cursor.clone())
+            } else {
+                None
+            };
             let brews: Vec<Value> = entries.iter().map(|entry| entry.to_json()).collect();
             Reply::base().json(json!({
                 "brews": brews,
