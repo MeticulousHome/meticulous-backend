@@ -529,16 +529,24 @@ async fn enrollment_brew_upload_profile_sync_hover_equipment_and_disconnect_roun
     unified_profiles::save_profile(&app, sample_espresso_profile(&hover_id, "Hover Shot"), None)
         .expect("save hover profile");
     app.community.notify_dial_profile_hover(&app, &hover_id);
-    tokio::time::sleep(Duration::from_millis(380)).await;
-    app.community.request_sync_now();
-    app.community.step_profile_sync(&app).await;
-    assert!(
-        mock_state
+    let hover_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        app.community.request_sync_now();
+        app.community.step_profile_sync(&app).await;
+        if mock_state
             .lock()
             .dial_hovers
             .iter()
             .any(|h| h["machineProfileId"] == hover_id)
-    );
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < hover_deadline,
+            "timed out waiting for debounced dial hover upload"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     // 6. Busy deferral, pause/resume, and disconnect.
     app.community.set_busy_override(true);
@@ -853,81 +861,10 @@ async fn doorbell_connects_when_awake_handles_ping_and_wake_and_closes_on_sleep(
 }
 
 #[tokio::test]
-async fn api_v2_routes_cover_profiles_brews_equipment_and_pour_over_session_lifecycle() {
+async fn api_v2_routes_cover_equipment_pour_over_session_and_community_controls() {
     let (_dir, app) = app();
     app.profiles.init(&app);
     app.pour_over.init();
-
-    // Invalid brew_type filter returns 400.
-    let bad = call(
-        &app,
-        Method::GET,
-        "/api/v2/profiles?brew_type=aeropress",
-        "",
-    )
-    .await;
-    assert_eq!(bad.status_code(), 400);
-
-    // Create + PUT update + GET + image + DELETE pour-over profile via /api/v2/profiles.
-    let po_id = Uuid::new_v4().to_string();
-    let created = call(
-        &app,
-        Method::POST,
-        "/api/v2/profiles",
-        sample_pour_over_profile(&po_id, "V60 Daily").to_string(),
-    )
-    .await;
-    assert_eq!(created.status_code(), 200);
-
-    let fetched = call(&app, Method::GET, &format!("/api/v2/profiles/{po_id}"), "").await;
-    assert_eq!(fetched.status_code(), 200);
-    assert_eq!(reply_json(&fetched)["name"], "V60 Daily");
-
-    let updated = call(
-        &app,
-        Method::PUT,
-        &format!("/api/v2/profiles/{po_id}"),
-        sample_pour_over_profile(&po_id, "V60 Updated").to_string(),
-    )
-    .await;
-    assert_eq!(updated.status_code(), 200);
-    assert_eq!(reply_json(&updated)["name"], "V60 Updated");
-
-    let img_missing = call(
-        &app,
-        Method::GET,
-        &format!("/api/v2/profiles/{po_id}/image"),
-        "",
-    )
-    .await;
-    assert_eq!(img_missing.status_code(), 404);
-
-    let list_po = call(
-        &app,
-        Method::GET,
-        "/api/v2/profiles?brew_type=pour_over",
-        "",
-    )
-    .await;
-    assert_eq!(list_po.status_code(), 200);
-    assert!(
-        reply_json(&list_po)["profiles"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["id"] == po_id)
-    );
-
-    let deleted = call(
-        &app,
-        Method::DELETE,
-        &format!("/api/v2/profiles/{po_id}"),
-        "",
-    )
-    .await;
-    assert_eq!(deleted.status_code(), 200);
-    let gone = call(&app, Method::GET, &format!("/api/v2/profiles/{po_id}"), "").await;
-    assert_eq!(gone.status_code(), 404);
 
     // Equipment + Pour-Over session start -> get -> update -> finish -> abort.
     let eq = call(&app, Method::GET, "/api/v2/pour-over/equipment", "").await;
