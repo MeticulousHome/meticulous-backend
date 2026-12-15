@@ -666,6 +666,66 @@ fn auto_connect_skips_hotspot_mode_and_suppression() {
     )));
 }
 
+/// The time zone lookup server, answering `body`.
+struct ZoneLookup(&'static str);
+
+impl crate::http_client::HttpClient for ZoneLookup {
+    fn get(
+        &self,
+        _url: &str,
+        _timeout: std::time::Duration,
+        _agent: Option<&str>,
+    ) -> Result<crate::http_client::HttpResponse, crate::http_client::HttpError> {
+        Ok(crate::http_client::HttpResponse {
+            status: 200,
+            body: self.0.into(),
+        })
+    }
+
+    fn status(
+        &self,
+        _url: &str,
+        _timeout: std::time::Duration,
+        _agent: Option<&str>,
+    ) -> Result<u16, crate::http_client::HttpError> {
+        Ok(200)
+    }
+}
+
+/// In manufacturing the auto-connect pass hands its manufacturing probe to
+/// the time zone lookup: the factory network's zone is applied, not stored.
+///
+/// Regression: a machine whose end-of-line Wi-Fi reaches the lookup server
+/// would ship with the factory's zone as its `time_zone`, shown on the Dial
+/// until the customer's own lookup.
+/// Expected values: the stored zone set below; `tz_background_update`
+/// stores nothing in manufacturing (`timezone.rs`).
+/// Catches: a pass that does not hand its manufacturing probe on.
+#[test]
+fn auto_connect_in_manufacturing_keeps_the_stored_zone() {
+    let (_dir, app, f) = setup();
+    app.config
+        .set(keys::USER, keys::TIME_ZONE, json!("Etc/UTC"));
+    let runner = RecordingRunner::ok();
+    app.timezone.set_runner(runner.clone());
+    app.timezone
+        .set_http(Arc::new(ZoneLookup("{\"tz\": \"America/Mexico_City\"}")));
+    app.timezone.set_sleep(|_| {});
+    app.wifi.set_manufacturing_probe(Arc::new(|| true));
+    f.connect_home();
+
+    app.wifi.auto_connect_iteration().expect("pass");
+
+    assert!(runner.calls().contains(&(
+        "timedatectl set-timezone America/Mexico_City".to_string(),
+        false
+    )));
+    assert_eq!(
+        app.config.get(keys::USER, keys::TIME_ZONE),
+        json!("Etc/UTC")
+    );
+}
+
 /// Runs the auto-connect loop on the fake clock until `seconds` have passed.
 fn run_auto_connect(app: &crate::app::App, f: &WifiFixture, seconds: f64) {
     {
