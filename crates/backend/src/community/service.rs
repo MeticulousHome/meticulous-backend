@@ -516,6 +516,15 @@ impl CommunityService {
         Ok(self.status())
     }
 
+    fn reset_live_tap_state(&self) {
+        self.connected.store(false, Ordering::Release);
+        self.espresso_relay_open.store(false, Ordering::Release);
+        self.pour_over_tap_active.store(false, Ordering::Release);
+        self.pour_over_terminal_pending
+            .store(false, Ordering::Release);
+        *self.active_espresso_brew_id.lock() = None;
+    }
+
     /// Synchronously wipe local Community keys, enrollment, queue, and baselines
     /// before factory reset wipes the user partition.
     pub fn factory_reset_local(&self, app: &App) -> Result<(), String> {
@@ -524,7 +533,7 @@ impl CommunityService {
         rt.persistent = PersistentState::fresh()?;
         rt.profile_sync = ProfileSyncState::default();
         rt.volatile = VolatileState::default();
-        self.connected.store(false, Ordering::Release);
+        self.reset_live_tap_state();
         self.storage.save_state(&rt.persistent)?;
         drop(rt);
         self.emit_status(app);
@@ -578,7 +587,7 @@ impl CommunityService {
             rt.persistent = fresh;
             rt.profile_sync = ProfileSyncState::default();
             rt.volatile = VolatileState::default();
-            self.connected.store(false, Ordering::Release);
+            self.reset_live_tap_state();
         }
         self.emit_status(app);
         self.doorbell_state_changed.notify_one();
