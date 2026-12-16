@@ -11,7 +11,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,9 @@ const AUTO_FINISH_MIN_ELAPSED_MS: f64 = 15_000.0;
 const AUTO_FINISH_EMPTY_SCALE_MS: f64 = 15_000.0;
 const AUTO_FINISH_EMPTY_MIN_ELAPSED_MS: f64 = 45_000.0;
 const AUTO_FINISH_EMPTY_MIN_WATER_G: f64 = 40.0;
+const EMPTY_SCALE_MAX_WEIGHT_G: f64 = 15.0;
+const IDLE_ACTIVITY_DELTA_G: f64 = 1.5;
+const MAX_IGNORED_NON_FINITE_WEIGHT_FRAMES: u32 = 5;
 const READY_LIFT_RESET_MS: f64 = 2500.0;
 const PREP_IDLE_TIMEOUT_MS: f64 = 5.0 * 60.0 * 1000.0;
 
@@ -81,11 +85,9 @@ fn round_tenth(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
-fn unix_now_ms() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64() * 1000.0)
-        .unwrap_or(0.0)
+fn monotonic_now_ms() -> f64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
 }
 
 fn iso_now() -> String {
@@ -210,16 +212,6 @@ pub struct PourTarget {
     pub flow_range_gps: Option<[f64; 2]>,
     #[serde(default)]
     pub pattern: Option<String>,
-}
-
-pub fn scale_pour_targets(
-    base_dose_g: f64,
-    base_targets: &[PourTarget],
-    new_dose_g: f64,
-) -> (f64, Vec<PourTarget>) {
-    let (dose, targets, _delay) =
-        scale_pour_targets_with_delay(base_dose_g, base_targets, new_dose_g);
-    (dose, targets)
 }
 
 pub fn scale_pour_targets_with_delay(
@@ -886,6 +878,8 @@ struct LiveSession {
     retained_g: Option<f64>,
     saved_file: Option<String>,
     saved: bool,
+    saving: bool,
+    consecutive_bad_weight_frames: u32,
 }
 
 impl LiveSession {
@@ -1138,7 +1132,7 @@ impl PourOverSessionManager {
             .lock()
             .session
             .as_ref()
-            .is_some_and(|s| s.stage != "idle")
+            .is_some_and(|s| s.stage != "idle" && s.stage != "result")
     }
 
     pub fn emit_active_to(&self, app: &App, sid: &str) {
@@ -1195,11 +1189,27 @@ impl PourOverSessionManager {
         let requested_dose = req.dose_g.unwrap_or(base_dose_g);
         let (dose_g, pour_targets, delay_ms) =
             scale_pour_targets_with_delay(base_dose_g, &base_targets, requested_dose);
-        let temperature_c = round_tenth(req.temperature_c.unwrap_or(default_temp_c));
+        let temperature_c = if let Some(temp) = req.temperature_c {
+            if !temp.is_finite() || !(1.0..=100.0).contains(&temp) {
+                return Err("temperatureC must be between 1 and 100".into());
+            }
+            round_tenth(temp)
+        } else if default_temp_c.is_finite() && (1.0..=100.0).contains(&default_temp_c) {
+            round_tenth(default_temp_c)
+        } else {
+            DEFAULT_FREE_POUR_TEMP_C
+        };
         let scaled_target_dur = target_dur.map(|base| base + delay_ms);
 
         let snap = {
             let mut guard = self.state.lock();
+            if let Some(existing) = guard.session.as_ref()
+                && existing.brew_start_ms.is_some()
+                && existing.stage != "idle"
+                && existing.stage != "result"
+            {
+                return Err("A Pour Over brew is already in progress".into());
+            }
             let resolved_brewer = guard
                 .equipment
                 .resolve_brewer(req.brewer_id.as_deref())
@@ -1296,6 +1306,8 @@ impl PourOverSessionManager {
                 retained_g: None,
                 saved_file: None,
                 saved: false,
+                saving: false,
+                consecutive_bad_weight_frames: 0,
             };
             let snap = session.snapshot();
             guard.session = Some(session);
@@ -1448,6 +1460,8 @@ impl PourOverSessionManager {
                 session.detector.reset();
                 session.stability.reset();
                 session.yield_stability.reset();
+                session.samples.clear();
+                session.last_sample_ms = 0.0;
                 session.weight_g = session.raw_weight_g;
             }
 
@@ -1476,57 +1490,75 @@ impl PourOverSessionManager {
     }
 
     pub fn finish_session(&self, app: &App) -> Result<PourOverLiveState, String> {
-        let record_to_save = {
-            let mut guard = self.state.lock();
-            let Some(session) = guard.session.as_mut() else {
-                return Err("No active Pour Over session".into());
-            };
-            if session.stage == "result" {
-                return Ok(session.snapshot());
-            }
-
-            // If user paused by lifting the dripper off a server and brewer weight is known,
-            // compute beverage yield cleanly when plausible; otherwise save water poured cleanly.
-            // `PourOverMeasurements.status` contract allows only `"measured"` or `"skipped"`.
-            let mut status_label = "skipped";
-            if let Some(lift_ms) = session.lift_candidate_ms
-                && let Some(start_ms) = session.brew_start_ms
-            {
-                session.elapsed_ms = (lift_ms - start_ms).clamp(0.0, MAX_BREW_DURATION_MS);
-            }
-            if session.stage == "paused"
-                && session.brewer_weight_g > 0.0
-                && let Some(water_base) = session.water_baseline_raw_g
-            {
-                let signed_delta = session.raw_weight_g - water_base;
-                if let BrewWeightClass::Plausible(bev) = classify_brew_weight_candidate(
-                    signed_delta,
-                    session.setup_weight_g(),
-                    session.peak_water_g,
-                ) {
-                    session.beverage_g = Some(bev);
-                    session.retained_g = Some(round_tenth((session.peak_water_g - bev).max(0.0)));
-                    status_label = "measured";
-                }
-            }
-
-            session.active_pour = None;
-            session.stage = "result".into();
-            if !session.saved {
-                session.saved = true;
-                Some(session.to_history_record(status_label))
-            } else {
-                None
-            }
-        };
-
+        let record_to_save = self.prepare_finish_record()?;
         if let Some(record) = record_to_save {
-            self.persist_record(app, record);
+            let _ = self.persist_record_sync(app, record);
         }
         let snap = self.snapshot();
         app.sio.emit("pour_over", &json!(snap));
         app.community.tap_pour_over_snapshot(&snap);
         Ok(snap)
+    }
+
+    pub async fn finish_session_async(&self, app: &Arc<App>) -> Result<PourOverLiveState, String> {
+        let record_to_save = self.prepare_finish_record()?;
+        if let Some(record) = record_to_save {
+            self.persist_record_async(Arc::clone(app), record).await?;
+        }
+        let snap = self.snapshot();
+        app.sio.emit("pour_over", &json!(snap));
+        app.community.tap_pour_over_snapshot(&snap);
+        Ok(snap)
+    }
+
+    fn prepare_finish_record(&self) -> Result<Option<Value>, String> {
+        let mut guard = self.state.lock();
+        let Some(session) = guard.session.as_mut() else {
+            return Err("No active Pour Over session".into());
+        };
+        if session.stage == "result" && (session.saved || session.saving) {
+            return Ok(None);
+        }
+        // Middle ground for finishing before any pour starts: reset cleanly to `idle`
+        // and return 200 without saving an empty 0 g record or syncing to Community.
+        if session.brew_start_ms.is_none() {
+            guard.session = None;
+            return Ok(None);
+        }
+
+        // If user paused by lifting the dripper off a server and brewer weight is known,
+        // compute beverage yield cleanly when plausible; otherwise save water poured cleanly.
+        // `PourOverMeasurements.status` contract allows only `"measured"` or `"skipped"`.
+        let mut status_label = "skipped";
+        if let Some(lift_ms) = session.lift_candidate_ms
+            && let Some(start_ms) = session.brew_start_ms
+        {
+            session.elapsed_ms = (lift_ms - start_ms).clamp(0.0, MAX_BREW_DURATION_MS);
+        }
+        if session.stage == "paused"
+            && session.brewer_weight_g > 0.0
+            && let Some(water_base) = session.water_baseline_raw_g
+        {
+            let signed_delta = session.raw_weight_g - water_base;
+            if let BrewWeightClass::Plausible(bev) = classify_brew_weight_candidate(
+                signed_delta,
+                session.setup_weight_g(),
+                session.peak_water_g,
+            ) {
+                session.beverage_g = Some(bev);
+                session.retained_g = Some(round_tenth((session.peak_water_g - bev).max(0.0)));
+                status_label = "measured";
+            }
+        }
+
+        session.active_pour = None;
+        session.stage = "result".into();
+        if !session.saved && !session.saving {
+            session.saving = true;
+            Ok(Some(session.to_history_record(status_label)))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn abort_session(&self, app: &App) -> PourOverLiveState {
@@ -1538,7 +1570,7 @@ impl PourOverSessionManager {
     }
 
     /// Feed a live scale frame (`raw_weight_g`, `flow_gps`) into the active Pour Over
-    /// session. Called directly from `events::live()` on every ESP32 frame.
+    /// session. Synchronous entry point used by unit tests.
     pub fn tick_scale_frame(
         &self,
         app: &App,
@@ -1546,502 +1578,9 @@ impl PourOverSessionManager {
         raw_weight_g: f64,
         flow_gps: f64,
     ) {
-        let now = now_ms.unwrap_or_else(unix_now_ms);
-
-        let (snap_opt, auto_finish_record) = {
-            let mut guard = self.state.lock();
-            let equipment_snapshot = guard.equipment.clone();
-            let Some(session) = guard.session.as_mut() else {
-                return;
-            };
-            if session.stage == "idle" || session.stage == "result" {
-                return;
-            }
-
-            session.raw_weight_g = raw_weight_g;
-            session.flow_gps = flow_gps;
-            let mut auto_record: Option<Value> = None;
-
-            // Pre-brew idle timeout: auto-abort untouched Setup/Ready after 5 minutes so OLED sleeps.
-            if session.brew_start_ms.is_none() {
-                match session.last_activity_ms {
-                    None => {
-                        session.last_activity_ms = Some(now);
-                        session.last_activity_weight_g = raw_weight_g;
-                    }
-                    Some(last_ms) => {
-                        if (raw_weight_g - session.last_activity_weight_g).abs() >= 1.5 {
-                            session.last_activity_ms = Some(now);
-                            session.last_activity_weight_g = raw_weight_g;
-                        } else if now - last_ms >= PREP_IDLE_TIMEOUT_MS {
-                            guard.session = None;
-                            let idle = PourOverLiveState::idle();
-                            drop(guard);
-                            app.sio.emit("pour_over", &json!(idle));
-                            app.community.tap_pour_over_snapshot(&idle);
-                            return;
-                        }
-                    }
-                }
-            }
-
-            // Phase 0: Unified Setup (`waiting_for_rig` | `weigh_coffee`)
-            // Auto-latches Brewer + Server once settled (>= 20g for 0.6s), shows live coffee delta
-            // as grounds are added, auto-re-zeros heavy/known hardware, flags uncalibrated
-            // lightweight brewers with amber "BREWER? PRESS TARE", and auto-arms `ready` once a
-            // plausible coffee dose (75%–140% of recipe target) settles for 2.0s.
-            let snap = if session.stage == "waiting_for_rig" || session.stage == "weigh_coffee" {
-                // Re-enable auto-arm if the user meaningfully changes weight after backing out.
-                if session.prep_auto_arm_suppressed
-                    && let Some(suppressed_w) = session.prep_suppressed_raw_g
-                    && (raw_weight_g - suppressed_w).abs() >= 2.0
-                {
-                    session.prep_auto_arm_suppressed = false;
-                    session.prep_suppressed_raw_g = None;
-                }
-
-                // 1. Detect lift/removal (e.g. lifting brewer + server to dump rinse water).
-                if let Some(base) = session.prep_baseline_raw_g
-                    && raw_weight_g < base - 5.0
-                {
-                    session.stage = "waiting_for_rig".into();
-                    session.reset_prep_state(true);
-                    session.prep_auto_arm_suppressed = false;
-                    session.prep_suppressed_raw_g = None;
-                    session.stability.reset();
-                    session.apply_scaled_dose(session.prep_target_dose_g);
-                }
-
-                if let Some(base) = session.prep_baseline_raw_g {
-                    let coffee_g = round_tenth((raw_weight_g - base).max(0.0));
-                    session.prep_coffee_g = Some(coffee_g);
-                    session.weight_g = if session.stage == "weigh_coffee" {
-                        coffee_g
-                    } else {
-                        raw_weight_g
-                    };
-                    session.stable = session.stability.update(now, coffee_g, 0.5, 400.0);
-
-                    let upper_dose_bound = (session.prep_target_dose_g * PREP_COFFEE_MAX_RATIO)
-                        .max(PREP_SUSPICIOUS_MIN_G);
-                    let matches_known_brewer = session.brewer_weight_g >= 30.0
-                        && (coffee_g - session.brewer_weight_g).abs()
-                            <= PREP_KNOWN_BREWER_TOLERANCE_G
-                        && coffee_g > session.prep_target_dose_g * PREP_COFFEE_MAX_RATIO;
-
-                    if coffee_g > PREP_HARDWARE_MAX_DOSE_G || matches_known_brewer {
-                        // Heavy hardware (>60g) or known brewer weight placed on top of server:
-                        // wait 0.6s steady, then auto-re-zero baseline right back to ADD COFFEE.
-                        session.prep_suspicious_hardware = false;
-                        session.prep_auto_arm_progress = 0.0;
-                        session.prep_coffee_stability.reset();
-                        if session.prep_hardware_stability.update(
-                            now,
-                            raw_weight_g,
-                            PREP_RIG_STABLE_RANGE_G,
-                            PREP_RIG_STABLE_MS,
-                        ) {
-                            session.prep_baseline_raw_g = Some(raw_weight_g);
-                            session.prep_coffee_g = Some(0.0);
-                            if session.stage == "weigh_coffee" {
-                                session.weight_g = 0.0;
-                            }
-                            session.prep_hardware_stability.reset();
-                            session.apply_scaled_dose(session.prep_target_dose_g);
-                        }
-                    } else if coffee_g > upper_dose_bound {
-                        // Uncalibrated lightweight brewer (e.g. 35–60g plastic V60 on top of server):
-                        // never auto-arm and flag clearly with amber "BREWER? PRESS TARE".
-                        session.prep_suspicious_hardware = true;
-                        session.prep_auto_arm_progress = 0.0;
-                        session.prep_hardware_stability.reset();
-                        session.prep_coffee_stability.reset();
-                    } else {
-                        session.prep_suspicious_hardware = false;
-                        session.prep_hardware_stability.reset();
-                        if coffee_g >= 5.0 {
-                            session.apply_scaled_dose(coffee_g);
-                        } else if coffee_g < 0.5 {
-                            session.apply_scaled_dose(session.prep_target_dose_g);
-                        }
-
-                        let min_auto =
-                            (session.prep_target_dose_g * PREP_COFFEE_MIN_RATIO).max(5.0);
-                        let max_auto = (session.prep_target_dose_g * PREP_COFFEE_MAX_RATIO)
-                            .min(PREP_HARDWARE_MAX_DOSE_G);
-                        if !session.prep_auto_arm_suppressed
-                            && coffee_g >= min_auto
-                            && coffee_g <= max_auto
-                        {
-                            let ready_now = session.prep_coffee_stability.update(
-                                now,
-                                coffee_g,
-                                PREP_COFFEE_AUTO_ARM_STABLE_RANGE_G,
-                                PREP_COFFEE_AUTO_ARM_STABLE_MS,
-                            );
-                            session.prep_auto_arm_progress = session
-                                .prep_coffee_stability
-                                .progress(now, PREP_COFFEE_AUTO_ARM_STABLE_MS);
-                            if ready_now {
-                                session.arm_ready(&equipment_snapshot);
-                            }
-                        } else {
-                            session.prep_coffee_stability.reset();
-                            session.prep_auto_arm_progress = 0.0;
-                        }
-                    }
-                } else {
-                    // Scale empty or waiting for Brewer + Server to settle.
-                    session.weight_g = raw_weight_g;
-                    session.prep_coffee_g = None;
-                    session.prep_suspicious_hardware = false;
-                    session.prep_auto_arm_progress = 0.0;
-                    session.prep_hardware_stability.reset();
-                    session.prep_coffee_stability.reset();
-                    if raw_weight_g >= PREP_RIG_MIN_WEIGHT_G {
-                        let settled = session.stability.update(
-                            now,
-                            raw_weight_g,
-                            PREP_RIG_STABLE_RANGE_G,
-                            PREP_RIG_STABLE_MS,
-                        );
-                        session.stable = settled;
-                        if settled {
-                            session.prep_baseline_raw_g = Some(raw_weight_g);
-                            session.prep_coffee_g = Some(0.0);
-                            session.stability.reset();
-                        }
-                    } else {
-                        session.stable = false;
-                        session.stability.reset();
-                    }
-                }
-                Some(session.snapshot())
-            } else if session.stage == "paused" {
-                // Dripper lifted: compute live beverage yield when a calibrated dripper is removed
-                // leaving the server on the scale. Holding steady for 2.0s automatically finishes,
-                // saves, and syncs the brew with zero button presses; setting the full rig back
-                // down within that window resumes cleanly.
-                if let Some(start_ms) = session.brew_start_ms {
-                    session.elapsed_ms = (now - start_ms).clamp(0.0, MAX_BREW_DURATION_MS);
-                }
-                let mut auto_finished = false;
-                let lift_brew_elapsed_ms = session
-                    .lift_candidate_ms
-                    .zip(session.brew_start_ms)
-                    .map_or(session.elapsed_ms, |(lift_ms, start_ms)| {
-                        (lift_ms - start_ms).max(0.0)
-                    });
-                if session.brewer_weight_g > 0.0
-                    && session.peak_water_g >= AUTO_FINISH_MIN_WATER_G
-                    && lift_brew_elapsed_ms >= AUTO_FINISH_MIN_ELAPSED_MS
-                    && let Some(water_base) = session.water_baseline_raw_g
-                {
-                    let signed_delta = raw_weight_g - water_base;
-                    if let BrewWeightClass::Plausible(bev) = classify_brew_weight_candidate(
-                        signed_delta,
-                        session.setup_weight_g(),
-                        session.peak_water_g,
-                    ) {
-                        session.beverage_g = Some(bev);
-                        session.retained_g =
-                            Some(round_tenth((session.peak_water_g - bev).max(0.0)));
-                        if session.yield_stability.update(
-                            now,
-                            bev,
-                            AUTO_FINISH_YIELD_STABLE_RANGE_G,
-                            AUTO_FINISH_YIELD_STABLE_MS,
-                        ) {
-                            if let Some(lift_ms) = session.lift_candidate_ms
-                                && let Some(start_ms) = session.brew_start_ms
-                            {
-                                session.elapsed_ms =
-                                    (lift_ms - start_ms).clamp(0.0, MAX_BREW_DURATION_MS);
-                            }
-                            session.active_pour = None;
-                            session.stage = "result".into();
-                            if !session.saved {
-                                session.saved = true;
-                                auto_record = Some(session.to_history_record("measured"));
-                            }
-                            auto_finished = true;
-                        }
-                    } else {
-                        session.yield_stability.reset();
-                        session.beverage_g = None;
-                        session.retained_g = None;
-                    }
-                } else {
-                    session.yield_stability.reset();
-                    session.beverage_g = None;
-                    session.retained_g = None;
-                }
-
-                if !auto_finished {
-                    // Whole-mug lift auto-save: if scale stays empty (< 15g) for 15s after a real
-                    // brew (>= 45s elapsed, >= 40g poured) with no calibrated server yield, save cleanly.
-                    if session.beverage_g.is_none()
-                        && raw_weight_g < 15.0
-                        && session.peak_water_g >= AUTO_FINISH_EMPTY_MIN_WATER_G
-                        && lift_brew_elapsed_ms >= AUTO_FINISH_EMPTY_MIN_ELAPSED_MS
-                    {
-                        let empty_done = session.empty_pause_stability.update(
-                            now,
-                            raw_weight_g,
-                            LIFT_RETURN_STABLE_RANGE_G,
-                            AUTO_FINISH_EMPTY_SCALE_MS,
-                        );
-                        let prog = session
-                            .empty_pause_stability
-                            .progress(now, AUTO_FINISH_EMPTY_SCALE_MS);
-                        let rem =
-                            ((1.0 - prog) * (AUTO_FINISH_EMPTY_SCALE_MS / 1000.0)).ceil() as u32;
-                        session.pause_auto_save_sec = Some(rem.max(1));
-                        if empty_done {
-                            if let Some(lift_ms) = session.lift_candidate_ms
-                                && let Some(start_ms) = session.brew_start_ms
-                            {
-                                session.elapsed_ms =
-                                    (lift_ms - start_ms).clamp(0.0, MAX_BREW_DURATION_MS);
-                            }
-                            session.active_pour = None;
-                            session.pause_auto_save_sec = None;
-                            session.stage = "result".into();
-                            if !session.saved {
-                                session.saved = true;
-                                auto_record = Some(session.to_history_record("skipped"));
-                            }
-                            auto_finished = true;
-                        }
-                    } else {
-                        session.empty_pause_stability.reset();
-                        session.pause_auto_save_sec = None;
-                    }
-                }
-
-                if !auto_finished {
-                    let is_stable = session.stability.update(
-                        now,
-                        raw_weight_g,
-                        LIFT_RETURN_STABLE_RANGE_G,
-                        LIFT_RETURN_STABLE_MS,
-                    );
-                    session.stable = is_stable;
-                    if is_stable
-                        && let Some(prev_load) = session.last_valid_load_raw_g
-                        && (raw_weight_g - prev_load).abs() <= LIFT_RETURN_MATCH_TOLERANCE_G
-                    {
-                        // Full rig returned cleanly -> resume without triggering a phantom pour!
-                        session.lift_candidate_ms = None;
-                        session.beverage_g = None;
-                        session.retained_g = None;
-                        session.pause_auto_save_sec = None;
-                        session.detector.reset();
-                        session.stability.reset();
-                        session.yield_stability.reset();
-                        session.empty_pause_stability.reset();
-                        let all_done = !session.pour_targets.is_empty()
-                            && session.completed_target_count >= session.pour_targets.len();
-                        session.stage = if all_done {
-                            "drawdown".into()
-                        } else {
-                            "waiting".into()
-                        };
-                    }
-                }
-                Some(session.snapshot())
-            } else {
-                // Active brewing stages: ready | pouring | waiting | drawdown
-                let water_base = session.water_baseline_raw_g.unwrap_or(0.0);
-                let signed_water_g = raw_weight_g - water_base;
-                let weight_g = signed_water_g.max(0.0);
-
-                // Pre-pour lift in `ready`:
-                // - Short lift (< 2.5s, e.g. shake/tap to level the coffee bed): stay in `ready`
-                //   and reset `PourDetector` so setting it back down never triggers a phantom pour!
-                // - Sustained removal (>= 2.5s, e.g. dumping rinse water or starting over):
-                //   drop cleanly back to Setup (`waiting_for_rig`).
-                if session.stage == "ready"
-                    && session.brew_start_ms.is_none()
-                    && signed_water_g < -LIFT_DROP_THRESHOLD_G
-                {
-                    session.detector.reset();
-                    session.weight_g = 0.0;
-                    let since = *session.ready_lift_since_ms.get_or_insert(now);
-                    if now - since >= READY_LIFT_RESET_MS {
-                        session.stage = "waiting_for_rig".into();
-                        session.water_baseline_raw_g = None;
-                        session.ready_lift_since_ms = None;
-                        session.reset_prep_state(true);
-                        session.apply_scaled_dose(session.prep_target_dose_g);
-                        session.weight_g = raw_weight_g;
-                    }
-                    Some(session.snapshot())
-                } else if session.stage == "ready"
-                    && session.brew_start_ms.is_none()
-                    && session.ready_lift_since_ms.is_some()
-                {
-                    // Returned after a quick shake-to-level -> re-anchor baseline cleanly
-                    // without triggering a phantom pour!
-                    session.ready_lift_since_ms = None;
-                    session.water_baseline_raw_g = Some(raw_weight_g);
-                    session.last_valid_load_raw_g = Some(raw_weight_g);
-                    session.detector.reset();
-                    session.weight_g = 0.0;
-                    Some(session.snapshot())
-                } else if session.brew_start_ms.is_some()
-                    && (signed_water_g < session.peak_water_g - LIFT_DROP_THRESHOLD_G
-                        || signed_water_g < -10.0)
-                {
-                    if let Some(start_ms) = session.brew_start_ms {
-                        session.elapsed_ms = (now - start_ms).clamp(0.0, MAX_BREW_DURATION_MS);
-                    }
-                    session.lift_candidate_ms = Some(now);
-                    session.active_pour = None;
-                    session.detector.reset();
-                    session.stability.reset();
-                    session.yield_stability.reset();
-                    let lift_brew_elapsed_ms = session
-                        .brew_start_ms
-                        .map_or(0.0, |start_ms| (now - start_ms).max(0.0));
-                    if session.brewer_weight_g > 0.0
-                        && session.peak_water_g >= AUTO_FINISH_MIN_WATER_G
-                        && lift_brew_elapsed_ms >= AUTO_FINISH_MIN_ELAPSED_MS
-                        && let BrewWeightClass::Plausible(bev) = classify_brew_weight_candidate(
-                            signed_water_g,
-                            session.setup_weight_g(),
-                            session.peak_water_g,
-                        )
-                    {
-                        session.beverage_g = Some(bev);
-                        session.retained_g =
-                            Some(round_tenth((session.peak_water_g - bev).max(0.0)));
-                        let _ = session.yield_stability.update(
-                            now,
-                            bev,
-                            AUTO_FINISH_YIELD_STABLE_RANGE_G,
-                            AUTO_FINISH_YIELD_STABLE_MS,
-                        );
-                    } else {
-                        session.beverage_g = None;
-                        session.retained_g = None;
-                    }
-                    session.stage = "paused".into();
-                    Some(session.snapshot())
-                } else {
-                    session.weight_g = weight_g;
-                    session.last_valid_load_raw_g = Some(raw_weight_g);
-
-                    if let Some(start_ms) = session.brew_start_ms {
-                        session.elapsed_ms = (now - start_ms).clamp(0.0, MAX_BREW_DURATION_MS);
-                        let dt = session
-                            .last_peak_filter_ms
-                            .map_or(0.0, |prev| (now - prev).max(0.0));
-                        session.peak_water_g =
-                            update_plausible_peak_weight(session.peak_water_g, weight_g, dt);
-                        session.last_peak_filter_ms = Some(now);
-
-                        if session.elapsed_ms - session.last_sample_ms >= SAMPLE_INTERVAL_MS {
-                            session.last_sample_ms = session.elapsed_ms;
-                            session.samples.push(RecordedSample {
-                                t: session.elapsed_ms.round(),
-                                w: round_tenth(weight_g),
-                                f: round_tenth(plausible_peak_flow(flow_gps)),
-                                p: session.active_pour.as_ref().map_or(0, |ap| ap.number),
-                            });
-                        }
-                    }
-
-                    let sample = DetectorSample {
-                        time_ms: now,
-                        weight_g,
-                        flow_gps,
-                    };
-                    match session.detector.process(sample) {
-                        Some(DetectorEvent::PourStart(start_sample)) => {
-                            let water_before = session.peak_water_g;
-                            if session.brew_start_ms.is_none() {
-                                session.brew_start_ms = Some(start_sample.time_ms);
-                                session.started_at_iso = iso_now();
-                                session.peak_water_g = weight_g;
-                                session.last_peak_filter_ms = Some(now);
-                            }
-                            let brew_start = session.brew_start_ms.unwrap_or(now);
-                            let next_num = (session.pours.len() + 1).min(MAX_POURS);
-                            session.active_pour = Some(ActivePour {
-                                number: next_num,
-                                start_time_ms: (start_sample.time_ms - brew_start).max(0.0),
-                                start_weight_g: start_sample.weight_g.max(0.0),
-                                baseline_water_g: water_before,
-                                peak_weight_g: start_sample.weight_g.max(weight_g),
-                                peak_flow_gps: plausible_peak_flow(start_sample.flow_gps)
-                                    .max(plausible_peak_flow(flow_gps)),
-                            });
-                            session.stage = "pouring".into();
-                        }
-                        Some(DetectorEvent::PourEnd(end_sample)) => {
-                            if let Some(ap) = session.active_pour.take() {
-                                let brew_start = session.brew_start_ms.unwrap_or(now);
-                                let end_time_ms =
-                                    (end_sample.time_ms - brew_start).max(ap.start_time_ms);
-                                if let Some(final_w) = resolved_pour_end_weight(
-                                    ap.start_weight_g,
-                                    ap.peak_weight_g,
-                                    Some(end_sample.weight_g),
-                                ) {
-                                    session.peak_water_g = ap.baseline_water_g.max(final_w);
-                                    let water_g = (final_w - ap.start_weight_g).max(0.0);
-                                    let dur_s =
-                                        ((end_time_ms - ap.start_time_ms) / 1000.0).max(0.1);
-                                    session.pours.push(CompletedPour {
-                                        number: ap.number,
-                                        start_time_ms: ap.start_time_ms.round(),
-                                        end_time_ms: end_time_ms.round(),
-                                        start_weight_g: round_tenth(ap.start_weight_g),
-                                        end_weight_g: round_tenth(final_w),
-                                        water_g: round_tenth(water_g),
-                                        average_flow_gps: round_tenth(water_g / dur_s),
-                                        peak_flow_gps: round_tenth(ap.peak_flow_gps),
-                                    });
-                                    // Weight-aware stage advancement (never prematurely skips split pours!).
-                                    session.advance_completed_targets();
-                                    let all_done = !session.pour_targets.is_empty()
-                                        && session.completed_target_count
-                                            >= session.pour_targets.len();
-                                    session.stage = if all_done {
-                                        "drawdown".into()
-                                    } else {
-                                        "waiting".into()
-                                    };
-                                } else {
-                                    // Rejected scale motion on first pour -> return to ready.
-                                    session.peak_water_g = ap.baseline_water_g;
-                                    if session.pours.is_empty() {
-                                        session.brew_start_ms = None;
-                                        session.elapsed_ms = 0.0;
-                                        session.stage = "ready".into();
-                                    } else {
-                                        session.stage = "waiting".into();
-                                    }
-                                }
-                            }
-                        }
-                        None => {
-                            if let Some(ap) = session.active_pour.as_mut() {
-                                ap.peak_weight_g = ap.peak_weight_g.max(weight_g);
-                                ap.peak_flow_gps =
-                                    ap.peak_flow_gps.max(plausible_peak_flow(flow_gps));
-                            }
-                        }
-                    }
-                    Some(session.snapshot())
-                }
-            };
-            (snap, auto_record)
-        };
-
+        let (snap_opt, auto_finish_record) = self.step_scale_frame(now_ms, raw_weight_g, flow_gps);
         if let Some(record) = auto_finish_record {
-            self.persist_record(app, record);
+            let _ = self.persist_record_sync(app, record);
             let final_snap = self.snapshot();
             app.sio.emit("pour_over", &json!(final_snap));
             app.community.tap_pour_over_snapshot(&final_snap);
@@ -2051,15 +1590,578 @@ impl PourOverSessionManager {
         }
     }
 
-    fn persist_record(&self, app: &App, record: Value) {
+    fn step_scale_frame(
+        &self,
+        now_ms: Option<f64>,
+        raw_weight_g: f64,
+        flow_gps: f64,
+    ) -> (Option<PourOverLiveState>, Option<Value>) {
+        let now = now_ms.unwrap_or_else(monotonic_now_ms);
+
+        let mut guard = self.state.lock();
+        let equipment_snapshot = guard.equipment.clone();
+        let Some(session) = guard.session.as_mut() else {
+            return (None, None);
+        };
+        if session.stage == "idle" || session.stage == "result" {
+            return (None, None);
+        }
+
+        let raw_weight_g = if raw_weight_g.is_finite() {
+            session.consecutive_bad_weight_frames = 0;
+            raw_weight_g
+        } else {
+            session.consecutive_bad_weight_frames =
+                session.consecutive_bad_weight_frames.saturating_add(1);
+            if session.consecutive_bad_weight_frames < MAX_IGNORED_NON_FINITE_WEIGHT_FRAMES {
+                return (None, None);
+            }
+            if session.consecutive_bad_weight_frames == MAX_IGNORED_NON_FINITE_WEIGHT_FRAMES {
+                tracing::warn!(
+                    frames = session.consecutive_bad_weight_frames,
+                    "Sustained non-finite scale weight frames during Pour Over session"
+                );
+            }
+            0.0
+        };
+        let flow_gps = if flow_gps.is_finite() { flow_gps } else { 0.0 };
+
+        session.raw_weight_g = raw_weight_g;
+        session.flow_gps = flow_gps;
+        let mut auto_record: Option<Value> = None;
+
+        // Pre-brew idle timeout: auto-abort untouched Setup/Ready after 5 minutes so OLED sleeps.
+        // Once pouring starts (`brew_start_ms.is_some()`), there is intentionally no idle timeout
+        // so long drawdowns or pauses never abort an in-progress brew.
+        if session.brew_start_ms.is_none() {
+            match session.last_activity_ms {
+                None => {
+                    session.last_activity_ms = Some(now);
+                    session.last_activity_weight_g = raw_weight_g;
+                }
+                Some(last_ms) => {
+                    if (raw_weight_g - session.last_activity_weight_g).abs()
+                        >= IDLE_ACTIVITY_DELTA_G
+                    {
+                        session.last_activity_ms = Some(now);
+                        session.last_activity_weight_g = raw_weight_g;
+                    } else if now - last_ms >= PREP_IDLE_TIMEOUT_MS {
+                        guard.session = None;
+                        return (Some(PourOverLiveState::idle()), None);
+                    }
+                }
+            }
+        }
+
+        // Phase 0: Unified Setup (`waiting_for_rig` | `weigh_coffee`)
+        // Auto-latches Brewer + Server once settled (>= 20g for 0.6s), shows live coffee delta
+        // as grounds are added, auto-re-zeros heavy/known hardware, flags uncalibrated
+        // lightweight brewers with amber "BREWER? PRESS TARE", and auto-arms `ready` once a
+        // plausible coffee dose (75%–140% of recipe target) settles for 2.0s.
+        let snap = if session.stage == "waiting_for_rig" || session.stage == "weigh_coffee" {
+            // Re-enable auto-arm if the user meaningfully changes weight after backing out.
+            if session.prep_auto_arm_suppressed
+                && let Some(suppressed_w) = session.prep_suppressed_raw_g
+                && (raw_weight_g - suppressed_w).abs() >= 2.0
+            {
+                session.prep_auto_arm_suppressed = false;
+                session.prep_suppressed_raw_g = None;
+            }
+
+            // 1. Detect lift/removal (e.g. lifting brewer + server to dump rinse water).
+            if let Some(base) = session.prep_baseline_raw_g
+                && raw_weight_g < base - 5.0
+            {
+                session.stage = "waiting_for_rig".into();
+                session.reset_prep_state(true);
+                session.prep_auto_arm_suppressed = false;
+                session.prep_suppressed_raw_g = None;
+                session.stability.reset();
+                session.apply_scaled_dose(session.prep_target_dose_g);
+            }
+
+            if let Some(base) = session.prep_baseline_raw_g {
+                let coffee_g = round_tenth((raw_weight_g - base).max(0.0));
+                session.prep_coffee_g = Some(coffee_g);
+                session.weight_g = if session.stage == "weigh_coffee" {
+                    coffee_g
+                } else {
+                    raw_weight_g
+                };
+                session.stable = session.stability.update(now, coffee_g, 0.5, 400.0);
+
+                let upper_dose_bound =
+                    (session.prep_target_dose_g * PREP_COFFEE_MAX_RATIO).max(PREP_SUSPICIOUS_MIN_G);
+                let matches_known_brewer = session.brewer_weight_g >= 30.0
+                    && (coffee_g - session.brewer_weight_g).abs() <= PREP_KNOWN_BREWER_TOLERANCE_G
+                    && coffee_g > session.prep_target_dose_g * PREP_COFFEE_MAX_RATIO;
+
+                if coffee_g > PREP_HARDWARE_MAX_DOSE_G || matches_known_brewer {
+                    // Heavy hardware (>60g) or known brewer weight placed on top of server:
+                    // wait 0.6s steady, then auto-re-zero baseline right back to ADD COFFEE.
+                    session.prep_suspicious_hardware = false;
+                    session.prep_auto_arm_progress = 0.0;
+                    session.prep_coffee_stability.reset();
+                    if session.prep_hardware_stability.update(
+                        now,
+                        raw_weight_g,
+                        PREP_RIG_STABLE_RANGE_G,
+                        PREP_RIG_STABLE_MS,
+                    ) {
+                        session.prep_baseline_raw_g = Some(raw_weight_g);
+                        session.prep_coffee_g = Some(0.0);
+                        if session.stage == "weigh_coffee" {
+                            session.weight_g = 0.0;
+                        }
+                        session.prep_hardware_stability.reset();
+                        session.apply_scaled_dose(session.prep_target_dose_g);
+                    }
+                } else if coffee_g > upper_dose_bound {
+                    // Uncalibrated lightweight brewer (e.g. 35–60g plastic V60 on top of server):
+                    // never auto-arm and flag clearly with amber "BREWER? PRESS TARE".
+                    session.prep_suspicious_hardware = true;
+                    session.prep_auto_arm_progress = 0.0;
+                    session.prep_hardware_stability.reset();
+                    session.prep_coffee_stability.reset();
+                } else {
+                    session.prep_suspicious_hardware = false;
+                    session.prep_hardware_stability.reset();
+                    if coffee_g >= 5.0 {
+                        session.apply_scaled_dose(coffee_g);
+                    } else if coffee_g < 0.5 {
+                        session.apply_scaled_dose(session.prep_target_dose_g);
+                    }
+
+                    let min_auto = (session.prep_target_dose_g * PREP_COFFEE_MIN_RATIO).max(5.0);
+                    let max_auto = (session.prep_target_dose_g * PREP_COFFEE_MAX_RATIO)
+                        .min(PREP_HARDWARE_MAX_DOSE_G);
+                    if !session.prep_auto_arm_suppressed
+                        && coffee_g >= min_auto
+                        && coffee_g <= max_auto
+                    {
+                        let ready_now = session.prep_coffee_stability.update(
+                            now,
+                            coffee_g,
+                            PREP_COFFEE_AUTO_ARM_STABLE_RANGE_G,
+                            PREP_COFFEE_AUTO_ARM_STABLE_MS,
+                        );
+                        session.prep_auto_arm_progress = session
+                            .prep_coffee_stability
+                            .progress(now, PREP_COFFEE_AUTO_ARM_STABLE_MS);
+                        if ready_now {
+                            session.arm_ready(&equipment_snapshot);
+                        }
+                    } else {
+                        session.prep_coffee_stability.reset();
+                        session.prep_auto_arm_progress = 0.0;
+                    }
+                }
+            } else {
+                // Scale empty or waiting for Brewer + Server to settle.
+                session.weight_g = raw_weight_g;
+                session.prep_coffee_g = None;
+                session.prep_suspicious_hardware = false;
+                session.prep_auto_arm_progress = 0.0;
+                session.prep_hardware_stability.reset();
+                session.prep_coffee_stability.reset();
+                if raw_weight_g >= PREP_RIG_MIN_WEIGHT_G {
+                    let settled = session.stability.update(
+                        now,
+                        raw_weight_g,
+                        PREP_RIG_STABLE_RANGE_G,
+                        PREP_RIG_STABLE_MS,
+                    );
+                    session.stable = settled;
+                    if settled {
+                        session.prep_baseline_raw_g = Some(raw_weight_g);
+                        session.prep_coffee_g = Some(0.0);
+                        session.stability.reset();
+                    }
+                } else {
+                    session.stable = false;
+                    session.stability.reset();
+                }
+            }
+            Some(session.snapshot())
+        } else if session.stage == "paused" {
+            // Dripper lifted: compute live beverage yield when a calibrated dripper is removed
+            // leaving the server on the scale. Holding steady for 2.0s automatically finishes,
+            // saves, and syncs the brew with zero button presses; setting the full rig back
+            // down within that window resumes cleanly.
+            if let Some(start_ms) = session.brew_start_ms {
+                session.elapsed_ms = (now - start_ms).clamp(0.0, MAX_BREW_DURATION_MS);
+            }
+            let mut auto_finished = false;
+            let lift_brew_elapsed_ms = session
+                .lift_candidate_ms
+                .zip(session.brew_start_ms)
+                .map_or(session.elapsed_ms, |(lift_ms, start_ms)| {
+                    (lift_ms - start_ms).max(0.0)
+                });
+            if session.brewer_weight_g > 0.0
+                && session.peak_water_g >= AUTO_FINISH_MIN_WATER_G
+                && lift_brew_elapsed_ms >= AUTO_FINISH_MIN_ELAPSED_MS
+                && let Some(water_base) = session.water_baseline_raw_g
+            {
+                let signed_delta = raw_weight_g - water_base;
+                if let BrewWeightClass::Plausible(bev) = classify_brew_weight_candidate(
+                    signed_delta,
+                    session.setup_weight_g(),
+                    session.peak_water_g,
+                ) {
+                    session.beverage_g = Some(bev);
+                    session.retained_g = Some(round_tenth((session.peak_water_g - bev).max(0.0)));
+                    if session.yield_stability.update(
+                        now,
+                        bev,
+                        AUTO_FINISH_YIELD_STABLE_RANGE_G,
+                        AUTO_FINISH_YIELD_STABLE_MS,
+                    ) {
+                        if let Some(lift_ms) = session.lift_candidate_ms
+                            && let Some(start_ms) = session.brew_start_ms
+                        {
+                            session.elapsed_ms =
+                                (lift_ms - start_ms).clamp(0.0, MAX_BREW_DURATION_MS);
+                        }
+                        session.active_pour = None;
+                        session.stage = "result".into();
+                        if !session.saved && !session.saving {
+                            session.saving = true;
+                            auto_record = Some(session.to_history_record("measured"));
+                        }
+                        auto_finished = true;
+                    }
+                } else {
+                    session.yield_stability.reset();
+                    session.beverage_g = None;
+                    session.retained_g = None;
+                }
+            } else {
+                session.yield_stability.reset();
+                session.beverage_g = None;
+                session.retained_g = None;
+            }
+
+            if !auto_finished {
+                // Whole-mug lift auto-save: if scale stays empty (< 15g) for 15s after a real
+                // brew (>= 45s elapsed, >= 40g poured) with no calibrated server yield, save cleanly.
+                if session.beverage_g.is_none()
+                    && raw_weight_g < EMPTY_SCALE_MAX_WEIGHT_G
+                    && session.peak_water_g >= AUTO_FINISH_EMPTY_MIN_WATER_G
+                    && lift_brew_elapsed_ms >= AUTO_FINISH_EMPTY_MIN_ELAPSED_MS
+                {
+                    let empty_done = session.empty_pause_stability.update(
+                        now,
+                        raw_weight_g,
+                        LIFT_RETURN_STABLE_RANGE_G,
+                        AUTO_FINISH_EMPTY_SCALE_MS,
+                    );
+                    let prog = session
+                        .empty_pause_stability
+                        .progress(now, AUTO_FINISH_EMPTY_SCALE_MS);
+                    let rem = ((1.0 - prog) * (AUTO_FINISH_EMPTY_SCALE_MS / 1000.0)).ceil() as u32;
+                    session.pause_auto_save_sec = Some(rem.max(1));
+                    if empty_done {
+                        if let Some(lift_ms) = session.lift_candidate_ms
+                            && let Some(start_ms) = session.brew_start_ms
+                        {
+                            session.elapsed_ms =
+                                (lift_ms - start_ms).clamp(0.0, MAX_BREW_DURATION_MS);
+                        }
+                        session.active_pour = None;
+                        session.pause_auto_save_sec = None;
+                        session.stage = "result".into();
+                        if !session.saved && !session.saving {
+                            session.saving = true;
+                            auto_record = Some(session.to_history_record("skipped"));
+                        }
+                        auto_finished = true;
+                    }
+                } else {
+                    session.empty_pause_stability.reset();
+                    session.pause_auto_save_sec = None;
+                }
+            }
+
+            if !auto_finished {
+                let is_stable = session.stability.update(
+                    now,
+                    raw_weight_g,
+                    LIFT_RETURN_STABLE_RANGE_G,
+                    LIFT_RETURN_STABLE_MS,
+                );
+                session.stable = is_stable;
+                if is_stable
+                    && let Some(prev_load) = session.last_valid_load_raw_g
+                    && (raw_weight_g - prev_load).abs() <= LIFT_RETURN_MATCH_TOLERANCE_G
+                {
+                    // Full rig returned cleanly -> resume without triggering a phantom pour!
+                    session.lift_candidate_ms = None;
+                    session.beverage_g = None;
+                    session.retained_g = None;
+                    session.pause_auto_save_sec = None;
+                    session.detector.reset();
+                    session.stability.reset();
+                    session.yield_stability.reset();
+                    session.empty_pause_stability.reset();
+                    let all_done = !session.pour_targets.is_empty()
+                        && session.completed_target_count >= session.pour_targets.len();
+                    session.stage = if all_done {
+                        "drawdown".into()
+                    } else {
+                        "waiting".into()
+                    };
+                }
+            }
+            Some(session.snapshot())
+        } else {
+            // Active brewing stages: ready | pouring | waiting | drawdown
+            let water_base = session.water_baseline_raw_g.unwrap_or(0.0);
+            let signed_water_g = raw_weight_g - water_base;
+            let weight_g = signed_water_g.max(0.0);
+
+            // Pre-pour lift in `ready`:
+            // - Short lift (< 2.5s, e.g. shake/tap to level the coffee bed): stay in `ready`
+            //   and reset `PourDetector` so setting it back down never triggers a phantom pour!
+            // - Sustained removal (>= 2.5s, e.g. dumping rinse water or starting over):
+            //   drop cleanly back to Setup (`waiting_for_rig`).
+            if session.stage == "ready"
+                && session.brew_start_ms.is_none()
+                && signed_water_g < -LIFT_DROP_THRESHOLD_G
+            {
+                session.detector.reset();
+                session.weight_g = 0.0;
+                let since = *session.ready_lift_since_ms.get_or_insert(now);
+                if now - since >= READY_LIFT_RESET_MS {
+                    session.stage = "waiting_for_rig".into();
+                    session.water_baseline_raw_g = None;
+                    session.ready_lift_since_ms = None;
+                    session.reset_prep_state(true);
+                    session.apply_scaled_dose(session.prep_target_dose_g);
+                    session.weight_g = raw_weight_g;
+                }
+                Some(session.snapshot())
+            } else if session.stage == "ready"
+                && session.brew_start_ms.is_none()
+                && session.ready_lift_since_ms.is_some()
+            {
+                // Returned after a quick shake-to-level -> re-anchor baseline cleanly
+                // without triggering a phantom pour!
+                session.ready_lift_since_ms = None;
+                session.water_baseline_raw_g = Some(raw_weight_g);
+                session.last_valid_load_raw_g = Some(raw_weight_g);
+                session.detector.reset();
+                session.weight_g = 0.0;
+                Some(session.snapshot())
+            } else if session.brew_start_ms.is_some()
+                && (signed_water_g < session.peak_water_g - LIFT_DROP_THRESHOLD_G
+                    || signed_water_g < -10.0)
+            {
+                if let Some(start_ms) = session.brew_start_ms {
+                    session.elapsed_ms = (now - start_ms).clamp(0.0, MAX_BREW_DURATION_MS);
+                }
+                session.lift_candidate_ms = Some(now);
+                session.active_pour = None;
+                session.detector.reset();
+                session.stability.reset();
+                session.yield_stability.reset();
+                let lift_brew_elapsed_ms = session
+                    .brew_start_ms
+                    .map_or(0.0, |start_ms| (now - start_ms).max(0.0));
+                if session.brewer_weight_g > 0.0
+                    && session.peak_water_g >= AUTO_FINISH_MIN_WATER_G
+                    && lift_brew_elapsed_ms >= AUTO_FINISH_MIN_ELAPSED_MS
+                    && let BrewWeightClass::Plausible(bev) = classify_brew_weight_candidate(
+                        signed_water_g,
+                        session.setup_weight_g(),
+                        session.peak_water_g,
+                    )
+                {
+                    session.beverage_g = Some(bev);
+                    session.retained_g = Some(round_tenth((session.peak_water_g - bev).max(0.0)));
+                    let _ = session.yield_stability.update(
+                        now,
+                        bev,
+                        AUTO_FINISH_YIELD_STABLE_RANGE_G,
+                        AUTO_FINISH_YIELD_STABLE_MS,
+                    );
+                } else {
+                    session.beverage_g = None;
+                    session.retained_g = None;
+                }
+                session.stage = "paused".into();
+                Some(session.snapshot())
+            } else {
+                session.weight_g = weight_g;
+                session.last_valid_load_raw_g = Some(raw_weight_g);
+
+                if let Some(start_ms) = session.brew_start_ms {
+                    session.elapsed_ms = (now - start_ms).clamp(0.0, MAX_BREW_DURATION_MS);
+                    let dt = session
+                        .last_peak_filter_ms
+                        .map_or(0.0, |prev| (now - prev).max(0.0));
+                    session.peak_water_g =
+                        update_plausible_peak_weight(session.peak_water_g, weight_g, dt);
+                    session.last_peak_filter_ms = Some(now);
+
+                    if session.elapsed_ms - session.last_sample_ms >= SAMPLE_INTERVAL_MS {
+                        session.last_sample_ms = session.elapsed_ms;
+                        session.samples.push(RecordedSample {
+                            t: session.elapsed_ms.round(),
+                            w: round_tenth(weight_g),
+                            f: round_tenth(plausible_peak_flow(flow_gps)),
+                            p: session.active_pour.as_ref().map_or(0, |ap| ap.number),
+                        });
+                    }
+                }
+
+                let sample = DetectorSample {
+                    time_ms: now,
+                    weight_g,
+                    flow_gps,
+                };
+                match session.detector.process(sample) {
+                    Some(DetectorEvent::PourStart(start_sample)) => {
+                        let water_before = session.peak_water_g;
+                        if session.brew_start_ms.is_none() {
+                            session.brew_start_ms = Some(start_sample.time_ms);
+                            session.started_at_iso = iso_now();
+                            session.peak_water_g = weight_g;
+                            session.last_peak_filter_ms = Some(now);
+                        }
+                        let brew_start = session.brew_start_ms.unwrap_or(now);
+                        let next_num = (session.pours.len() + 1).min(MAX_POURS);
+                        session.active_pour = Some(ActivePour {
+                            number: next_num,
+                            start_time_ms: (start_sample.time_ms - brew_start).max(0.0),
+                            start_weight_g: start_sample.weight_g.max(0.0),
+                            baseline_water_g: water_before,
+                            peak_weight_g: start_sample.weight_g.max(weight_g),
+                            peak_flow_gps: plausible_peak_flow(start_sample.flow_gps)
+                                .max(plausible_peak_flow(flow_gps)),
+                        });
+                        session.stage = "pouring".into();
+                    }
+                    Some(DetectorEvent::PourEnd(end_sample)) => {
+                        if let Some(ap) = session.active_pour.take() {
+                            let brew_start = session.brew_start_ms.unwrap_or(now);
+                            let end_time_ms =
+                                (end_sample.time_ms - brew_start).max(ap.start_time_ms);
+                            if let Some(final_w) = resolved_pour_end_weight(
+                                ap.start_weight_g,
+                                ap.peak_weight_g,
+                                Some(end_sample.weight_g),
+                            ) {
+                                session.peak_water_g = ap.baseline_water_g.max(final_w);
+                                let water_g = (final_w - ap.start_weight_g).max(0.0);
+                                let dur_s = ((end_time_ms - ap.start_time_ms) / 1000.0).max(0.1);
+                                session.pours.push(CompletedPour {
+                                    number: ap.number,
+                                    start_time_ms: ap.start_time_ms.round(),
+                                    end_time_ms: end_time_ms.round(),
+                                    start_weight_g: round_tenth(ap.start_weight_g),
+                                    end_weight_g: round_tenth(final_w),
+                                    water_g: round_tenth(water_g),
+                                    average_flow_gps: round_tenth(water_g / dur_s),
+                                    peak_flow_gps: round_tenth(ap.peak_flow_gps),
+                                });
+                                // Weight-aware stage advancement (never prematurely skips split pours!).
+                                session.advance_completed_targets();
+                                let all_done = !session.pour_targets.is_empty()
+                                    && session.completed_target_count >= session.pour_targets.len();
+                                session.stage = if all_done {
+                                    "drawdown".into()
+                                } else {
+                                    "waiting".into()
+                                };
+                            } else {
+                                // Rejected scale motion on first pour -> return to ready.
+                                session.peak_water_g = ap.baseline_water_g;
+                                if session.pours.is_empty() {
+                                    session.brew_start_ms = None;
+                                    session.elapsed_ms = 0.0;
+                                    session.samples.clear();
+                                    session.last_sample_ms = 0.0;
+                                    session.stage = "ready".into();
+                                } else {
+                                    session.stage = "waiting".into();
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        if let Some(ap) = session.active_pour.as_mut() {
+                            ap.peak_weight_g = ap.peak_weight_g.max(weight_g);
+                            ap.peak_flow_gps = ap.peak_flow_gps.max(plausible_peak_flow(flow_gps));
+                        }
+                    }
+                }
+                Some(session.snapshot())
+            }
+        };
+        (snap, auto_record)
+    }
+
+    /// Async wrapper used by `events::live()` so auto-finish SQLite/zstd writes
+    /// run inside `tokio::task::spawn_blocking` and never stall the status loop.
+    pub fn tick_scale_frame_async(
+        &self,
+        app: &Arc<App>,
+        now_ms: Option<f64>,
+        raw_weight_g: f64,
+        flow_gps: f64,
+    ) {
+        let (snap_opt, auto_finish_record) = self.step_scale_frame(now_ms, raw_weight_g, flow_gps);
+        if let Some(record) = auto_finish_record {
+            if let Some(snap) = snap_opt {
+                app.sio.emit("pour_over", &json!(snap));
+                app.community.tap_pour_over_snapshot(&snap);
+            }
+            let app_clone = Arc::clone(app);
+            tokio::spawn(async move {
+                if app_clone
+                    .pour_over_session
+                    .persist_record_async(Arc::clone(&app_clone), record)
+                    .await
+                    .is_ok()
+                {
+                    let final_snap = app_clone.pour_over_session.snapshot();
+                    app_clone.sio.emit("pour_over", &json!(final_snap));
+                    app_clone.community.tap_pour_over_snapshot(&final_snap);
+                }
+            });
+        } else if let Some(snap) = snap_opt {
+            app.sio.emit("pour_over", &json!(snap));
+            app.community.tap_pour_over_snapshot(&snap);
+        }
+    }
+
+    async fn persist_record_async(&self, app: Arc<App>, record: Value) -> Result<(), String> {
+        let app_for_blocking = Arc::clone(&app);
+        tokio::task::spawn_blocking(move || {
+            app_for_blocking
+                .pour_over_session
+                .persist_record_sync(&app_for_blocking, record)
+        })
+        .await
+        .map_err(|e| format!("pour-over save task failed: {e}"))?
+    }
+
+    fn persist_record_sync(&self, app: &App, record: Value) -> Result<(), String> {
         let validated = match history::pour_over::PourOverSession::validate(&record) {
             Ok(v) => v,
             Err(err) => {
+                if let Some(session) = self.state.lock().session.as_mut() {
+                    session.saving = false;
+                }
                 tracing::error!(
                     details = %err.to_json(false),
                     "Could not validate backend-owned Pour Over session record"
                 );
-                return;
+                return Err(format!(
+                    "Pour Over record validation failed: {}",
+                    err.to_json(false)
+                ));
             }
         };
         let saved = match app
@@ -2069,8 +2171,11 @@ impl PourOverSessionManager {
         {
             Ok(s) => s,
             Err(err) => {
+                if let Some(session) = self.state.lock().session.as_mut() {
+                    session.saving = false;
+                }
                 tracing::error!(error = %err, "Failed to persist backend-owned Pour Over session");
-                return;
+                return Err(err);
             }
         };
         let file = saved
@@ -2085,10 +2190,12 @@ impl PourOverSessionManager {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
-        if !file.is_empty()
-            && let Some(session) = self.state.lock().session.as_mut()
-        {
-            session.saved_file = Some(file.clone());
+        if let Some(session) = self.state.lock().session.as_mut() {
+            session.saving = false;
+            session.saved = true;
+            if !file.is_empty() {
+                session.saved_file = Some(file.clone());
+            }
         }
         if saved.created && !id.is_empty() {
             let _ = app.brew_events.send(BrewCompletedEvent {
@@ -2097,6 +2204,7 @@ impl PourOverSessionManager {
                 file,
             });
         }
+        Ok(())
     }
 }
 

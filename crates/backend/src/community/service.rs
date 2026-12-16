@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::app::App;
 use crate::pour_over_session::PourOverLiveState;
-use crate::unified_profiles::{self, BrewType};
+use crate::unified_profiles;
 
 use super::crypto;
 use super::live_relay::{
@@ -35,6 +35,17 @@ const ACTIVE_WINDOW_SECONDS: i64 = 180;
 const DIAL_HOVER_DEBOUNCE_MS: u64 = 350;
 const ENROLLMENT_POLL_MS: u64 = 2_000;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const PROFILE_PUSH_MAX_RETRIES: u32 = 8;
+const PROFILE_PUSH_INITIAL_BACKOFF_SECS: i64 = 10;
+const PROFILE_PUSH_MAX_BACKOFF_SECS: i64 = 1_800;
+
+#[derive(Clone, Debug)]
+struct ProfilePushFailure {
+    key: String,
+    attempts: u32,
+    next_retry_at: i64,
+    permanent_4xx: bool,
+}
 
 #[derive(Default)]
 struct VolatileState {
@@ -57,6 +68,8 @@ struct VolatileState {
     last_community_hover_until: i64,
     /// Debounced Dial -> Community active profile report: (id, brew_type, name, ready_at).
     pending_dial_hover: Option<(String, String, Option<String>, Instant)>,
+    /// Per-slot retry/backoff state for failed profile pushes (upsert or delete).
+    profile_push_failures: std::collections::BTreeMap<String, ProfilePushFailure>,
 }
 
 struct Runtime {
@@ -79,6 +92,8 @@ pub struct CommunityService {
     pub(super) live_tap_rx: Mutex<Option<mpsc::Receiver<LiveTapEvent>>>,
     espresso_relay_open: AtomicBool,
     pour_over_tap_active: AtomicBool,
+    pour_over_terminal_pending: AtomicBool,
+    connected: AtomicBool,
     active_espresso_brew_id: Mutex<Option<String>>,
 }
 
@@ -122,7 +137,12 @@ impl CommunityService {
 
         let storage = Storage::new(config_dir.join("community-upload"));
         let persistent = storage.load_state().unwrap_or_else(|err| {
-            tracing::warn!("Could not load Community state, starting fresh: {err}");
+            let backup = storage.backup_corrupt_state(unix_now());
+            tracing::error!(
+                error = %err,
+                backup = ?backup,
+                "Could not load Community state.json; backed up corrupt file and starting fresh"
+            );
             PersistentState::fresh().unwrap_or_else(|_| PersistentState {
                 installation_id: Uuid::new_v4(),
                 private_seed: String::new(),
@@ -153,6 +173,7 @@ impl CommunityService {
 
         let (live_tap_tx, live_tap_rx) = mpsc::channel(TAP_CAPACITY);
 
+        let initially_connected = persistent.is_connected();
         Arc::new(Self {
             api_base,
             has_explicit_api_base,
@@ -171,6 +192,8 @@ impl CommunityService {
             live_tap_rx: Mutex::new(Some(live_tap_rx)),
             espresso_relay_open: AtomicBool::new(false),
             pour_over_tap_active: AtomicBool::new(false),
+            pour_over_terminal_pending: AtomicBool::new(false),
+            connected: AtomicBool::new(initially_connected),
             active_espresso_brew_id: Mutex::new(None),
         })
     }
@@ -189,6 +212,10 @@ impl CommunityService {
         let mut rt = self.runtime.lock();
         rt.volatile.active_until = unix_now() + ACTIVE_WINDOW_SECONDS;
         rt.volatile.profile_sync_not_before = 0;
+        // Allow manual sync-now to retry transient profile push failures immediately.
+        rt.volatile
+            .profile_push_failures
+            .retain(|_, f| f.permanent_4xx);
         drop(rt);
         self.wake.notify_one();
     }
@@ -332,8 +359,11 @@ impl CommunityService {
     /// (including consecutive non-active frames) until `live_relay` finishes
     /// its termination debounce and marks the relay closed.
     pub fn tap_espresso_status(&self, status: &Value) {
-        let active = is_active_espresso_status(status);
         let relay_open = self.espresso_relay_open.load(Ordering::Acquire);
+        if !relay_open && !self.connected.load(Ordering::Acquire) {
+            return;
+        }
+        let active = is_active_espresso_status(status);
         if active || relay_open {
             if active && !relay_open {
                 let _ = self.ensure_active_espresso_brew_id();
@@ -346,13 +376,34 @@ impl CommunityService {
     }
 
     /// Non-blocking, zero-allocation-when-idle tap for Pour-Over session frames.
+    pub(crate) fn take_pour_over_terminal_pending(&self) -> bool {
+        self.pour_over_terminal_pending
+            .swap(false, Ordering::AcqRel)
+    }
+
     pub fn tap_pour_over_snapshot(&self, snap: &PourOverLiveState) {
+        if !self.connected.load(Ordering::Acquire)
+            && !self.pour_over_tap_active.load(Ordering::Acquire)
+        {
+            return;
+        }
         let active = is_active_pour_over_stage(snap);
+        if active {
+            self.pour_over_terminal_pending
+                .store(false, Ordering::Release);
+        }
         let was_active = self.pour_over_tap_active.swap(active, Ordering::Relaxed);
-        if active || was_active {
-            let _ = self
+        if (active || was_active)
+            && self
                 .live_tap_tx
-                .try_send(LiveTapEvent::PourOver(Box::new(snap.clone())));
+                .try_send(LiveTapEvent::PourOver(Box::new(snap.clone())))
+                .is_err()
+            && !active
+            && was_active
+        {
+            // Signal live_relay tick to close the pour-over stream even though try_send dropped.
+            self.pour_over_terminal_pending
+                .store(true, Ordering::Release);
         }
     }
 
@@ -372,7 +423,7 @@ impl CommunityService {
         }
         let token = match self.ensure_token("profiles:sync").await {
             Ok(t) => t,
-            Err(_) => self.ensure_token("shots:upload").await.ok()?,
+            Err(_) => self.ensure_token("shots:write").await.ok()?,
         };
         Some((self.api_base.clone(), token, "Meticulous".into(), None))
     }
@@ -464,6 +515,15 @@ impl CommunityService {
         Ok(self.status())
     }
 
+    fn reset_live_tap_state(&self) {
+        self.connected.store(false, Ordering::Release);
+        self.espresso_relay_open.store(false, Ordering::Release);
+        self.pour_over_tap_active.store(false, Ordering::Release);
+        self.pour_over_terminal_pending
+            .store(false, Ordering::Release);
+        *self.active_espresso_brew_id.lock() = None;
+    }
+
     /// Synchronously wipe local Community keys, enrollment, queue, and baselines
     /// before factory reset wipes the user partition.
     pub fn factory_reset_local(&self, app: &App) -> Result<(), String> {
@@ -472,6 +532,7 @@ impl CommunityService {
         rt.persistent = PersistentState::fresh()?;
         rt.profile_sync = ProfileSyncState::default();
         rt.volatile = VolatileState::default();
+        self.reset_live_tap_state();
         self.storage.save_state(&rt.persistent)?;
         drop(rt);
         self.emit_status(app);
@@ -511,7 +572,24 @@ impl CommunityService {
                 .await;
         }
 
-        self.factory_reset_local(app)?;
+        let fresh = PersistentState::fresh()?;
+        let fresh_for_disk = fresh.clone();
+        let storage = self.storage.clone();
+        tokio::task::spawn_blocking(move || {
+            storage.wipe_all()?;
+            storage.save_state(&fresh_for_disk)
+        })
+        .await
+        .map_err(|e| format!("disconnect reset task failed: {e}"))??;
+        {
+            let mut rt = self.runtime.lock();
+            rt.persistent = fresh;
+            rt.profile_sync = ProfileSyncState::default();
+            rt.volatile = VolatileState::default();
+            self.reset_live_tap_state();
+        }
+        self.emit_status(app);
+        self.doorbell_state_changed.notify_one();
         Ok(self.status())
     }
 
@@ -602,7 +680,7 @@ impl CommunityService {
         };
 
         let (installation_id, seed, enrollment, offset) = pending;
-        if self.effective_now() > enrollment.expires_at + ENROLLMENT_EXCHANGE_GRACE_SECONDS {
+        if unix_now() > enrollment.expires_at + ENROLLMENT_EXCHANGE_GRACE_SECONDS {
             let mut rt = self.runtime.lock();
             rt.persistent.enrollment = None;
             rt.persistent.last_error = Some("pairing_code_expired".into());
@@ -699,6 +777,7 @@ impl CommunityService {
                 rt.persistent.authorization_id = Some(auth_id);
                 rt.persistent.key_id = Some(key_id);
                 rt.persistent.key_version = Some(key_ver);
+                self.connected.store(true, Ordering::Release);
                 rt.persistent.enrollment = None;
                 rt.persistent.unified_brew_baselined = true;
                 rt.persistent.unified_brew_cursor = latest_cursor;
@@ -728,18 +807,18 @@ impl CommunityService {
     }
 
     async fn ensure_token(&self, scope: &str) -> Result<String, (u16, String)> {
-        let now = unix_now();
+        let server_now = self.effective_now();
         let creds = {
             let rt = self.runtime.lock();
             if scope == "shots:write"
                 && let Some(tok) = &rt.volatile.shots_token
-                && rt.volatile.shots_token_expires_at > now + TOKEN_REFRESH_LEAD_SECONDS
+                && rt.volatile.shots_token_expires_at > server_now + TOKEN_REFRESH_LEAD_SECONDS
             {
                 return Ok(tok.clone());
             }
             if scope == "profiles:sync"
                 && let Some(tok) = &rt.volatile.profile_token
-                && rt.volatile.profile_token_expires_at > now + TOKEN_REFRESH_LEAD_SECONDS
+                && rt.volatile.profile_token_expires_at > server_now + TOKEN_REFRESH_LEAD_SECONDS
             {
                 return Ok(tok.clone());
             }
@@ -791,7 +870,7 @@ impl CommunityService {
             .get("expiresAt")
             .and_then(Value::as_str)
             .and_then(parse_rfc3339_unix)
-            .unwrap_or(now + 240);
+            .unwrap_or(server_now + 240);
 
         let mut rt = self.runtime.lock();
         if scope == "profiles:sync" {
@@ -810,12 +889,28 @@ impl CommunityService {
         rt.persistent.authorization_id = Some(Uuid::new_v4());
         rt.persistent.key_id = Some(Uuid::new_v4());
         rt.persistent.key_version = Some(1);
+        self.connected.store(true, Ordering::Release);
         rt.persistent.unified_brew_baselined = true;
         rt.persistent.unified_brew_cursor = None;
     }
 
+    #[cfg(test)]
+    pub(super) fn seed_legacy_pour_over_cursor_for_test(&self, cursor: String) {
+        let mut rt = self.runtime.lock();
+        rt.persistent.unified_brew_baselined = false;
+        rt.persistent.unified_brew_cursor = None;
+        rt.persistent.pour_over_history_baselined = true;
+        rt.persistent.pour_over_history_cursor = Some(cursor);
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_pour_over_terminal_pending_for_test(&self) {
+        self.pour_over_terminal_pending
+            .store(true, Ordering::Release);
+    }
+
     pub(crate) fn enqueue_new_unified_brews(&self, app: &App) {
-        let (baselined, cursor, existing_ids) = {
+        let (baselined, cursor, legacy_espresso_cursor, legacy_pour_over_cursor, existing_ids) = {
             let rt = self.runtime.lock();
             if !rt.persistent.is_connected() {
                 return;
@@ -829,6 +924,14 @@ impl CommunityService {
             (
                 rt.persistent.unified_brew_baselined,
                 rt.persistent.unified_brew_cursor.clone(),
+                rt.persistent
+                    .history_baselined
+                    .then(|| rt.persistent.history_cursor.clone())
+                    .flatten(),
+                rt.persistent
+                    .pour_over_history_baselined
+                    .then(|| rt.persistent.pour_over_history_cursor.clone())
+                    .flatten(),
                 ids,
             )
         };
@@ -838,15 +941,42 @@ impl CommunityService {
         };
 
         if !baselined {
-            // Legacy upgraded state without a unified cursor: baseline now without backfilling.
-            let latest = db
-                .list_unified_brews(None, None, true, 1)
-                .ok()
-                .and_then(|rows| rows.into_iter().next())
-                .map(|e| e.cursor);
+            // Upgraded state without a unified cursor: if legacy Qt Dial file cursors
+            // exist, seed the unified cursor from the earliest matched legacy entry so
+            // offline brews made since those cursors still upload; otherwise baseline at
+            // the latest brew without backfilling.
+            let migrated_cursor = if legacy_espresso_cursor.is_some()
+                || legacy_pour_over_cursor.is_some()
+            {
+                let matches_legacy = |file: &str, legacy: &str| -> bool {
+                    file == legacy || file.strip_suffix(".zst") == Some(legacy)
+                };
+                db.list_unified_brews(None, None, true, 50)
+                    .ok()
+                    .and_then(|rows| {
+                        rows.into_iter()
+                            .filter(|entry| {
+                                legacy_espresso_cursor.as_deref().is_some_and(|c| {
+                                    entry.brew_type == "espresso" && matches_legacy(&entry.file, c)
+                                }) || legacy_pour_over_cursor.as_deref().is_some_and(|c| {
+                                    entry.brew_type == "pour_over" && matches_legacy(&entry.file, c)
+                                })
+                            })
+                            .map(|entry| entry.cursor)
+                            .min()
+                    })
+            } else {
+                None
+            };
+            let seed_cursor = migrated_cursor.or_else(|| {
+                db.list_unified_brews(None, None, true, 1)
+                    .ok()
+                    .and_then(|rows| rows.into_iter().next())
+                    .map(|e| e.cursor)
+            });
             let mut rt = self.runtime.lock();
             rt.persistent.unified_brew_baselined = true;
-            rt.persistent.unified_brew_cursor = latest;
+            rt.persistent.unified_brew_cursor = seed_cursor;
             let _ = self.storage.save_state(&rt.persistent);
             return;
         }
@@ -861,7 +991,13 @@ impl CommunityService {
         let mut added = false;
 
         for entry in new_entries {
-            if existing_ids.contains(&entry.id) {
+            if existing_ids.contains(&entry.id)
+                || existing_ids.contains(&entry.file)
+                || entry
+                    .file
+                    .strip_suffix(".zst")
+                    .is_some_and(|stripped| existing_ids.contains(stripped))
+            {
                 let mut rt = self.runtime.lock();
                 rt.persistent.unified_brew_cursor = Some(entry.cursor);
                 let _ = self.storage.save_state(&rt.persistent);
@@ -1054,8 +1190,14 @@ impl CommunityService {
         self.emit_status(app);
     }
 
+    async fn persist_profile_sync_async(&self) {
+        let snapshot = self.runtime.lock().profile_sync.clone();
+        let storage = self.storage.clone();
+        let _ = tokio::task::spawn_blocking(move || storage.save_profile_sync(&snapshot)).await;
+    }
+
     /// Run one unified Espresso + Pour Over profile sync pass (deliveries + machine edits).
-    pub(super) async fn step_profile_sync(&self, app: &App) {
+    pub(super) async fn step_profile_sync(&self, app: &Arc<App>) {
         let now = unix_now();
         if self.is_sleeping(app) {
             return;
@@ -1103,7 +1245,7 @@ impl CommunityService {
 
         // Ensure initial baseline exists before accepting/uploading machine diffs
         // (prevents resold machines from uploading pre-existing recipes).
-        self.ensure_profile_baseline(app);
+        self.ensure_profile_baseline(app).await;
 
         // 1. Pull & apply pending Community -> Machine deliveries (when idle)
         //    and any Plan Brew -> Dial active profile selection.
@@ -1224,30 +1366,41 @@ impl CommunityService {
         }
     }
 
-    fn ensure_profile_baseline(&self, app: &App) {
+    async fn ensure_profile_baseline(&self, app: &Arc<App>) {
         if self.runtime.lock().profile_sync.baselined {
             return;
         }
-        let existing = unified_profiles::list_profiles(app, None, true);
-        let mut rt = self.runtime.lock();
-        if rt.profile_sync.baselined {
-            return;
-        }
-        rt.profile_sync.slots.clear();
-        for rec in existing {
-            if Uuid::parse_str(&rec.id).is_ok() {
-                rt.profile_sync.slots.insert(
-                    rec.id,
-                    ProfileSlotBaseline {
-                        brew_type: rec.brew_type.as_str().into(),
-                        checksum: rec.content_hash,
-                        community_version_id: None,
-                    },
-                );
+        let app_clone = Arc::clone(app);
+        let existing = tokio::task::spawn_blocking(move || {
+            unified_profiles::list_profiles(&app_clone, None, true)
+        })
+        .await
+        .unwrap_or_default();
+        let should_persist = {
+            let mut rt = self.runtime.lock();
+            if rt.profile_sync.baselined {
+                false
+            } else {
+                rt.profile_sync.slots.clear();
+                for rec in existing {
+                    if Uuid::parse_str(&rec.id).is_ok() {
+                        rt.profile_sync.slots.insert(
+                            rec.id,
+                            ProfileSlotBaseline {
+                                brew_type: rec.brew_type.as_str().into(),
+                                checksum: rec.content_hash,
+                                community_version_id: None,
+                            },
+                        );
+                    }
+                }
+                rt.profile_sync.baselined = true;
+                true
             }
+        };
+        if should_persist {
+            self.persist_profile_sync_async().await;
         }
-        rt.profile_sync.baselined = true;
-        let _ = self.storage.save_profile_sync(&rt.profile_sync);
     }
 
     async fn pull_and_apply_deliveries(&self, app: &App, token: &str) {
@@ -1463,8 +1616,59 @@ impl CommunityService {
         )
     }
 
-    async fn push_machine_profile_changes(&self, app: &App, token: &str) {
-        let current = unified_profiles::list_profiles(app, None, true);
+    pub(super) fn should_skip_profile_push(&self, slot_id: &str, key: &str, now: i64) -> bool {
+        let rt = self.runtime.lock();
+        let Some(fail) = rt.volatile.profile_push_failures.get(slot_id) else {
+            return false;
+        };
+        if fail.key != key {
+            return false;
+        }
+        fail.permanent_4xx || fail.attempts >= PROFILE_PUSH_MAX_RETRIES || now < fail.next_retry_at
+    }
+
+    pub(super) fn record_profile_push_failure(
+        &self,
+        slot_id: &str,
+        key: &str,
+        status: Option<u16>,
+        err: &str,
+    ) {
+        let now = unix_now();
+        let is_permanent_4xx =
+            status.is_some_and(|s| (400..=499).contains(&s) && !matches!(s, 401 | 403 | 408 | 429));
+        let mut rt = self.runtime.lock();
+        let prev_attempts = rt
+            .volatile
+            .profile_push_failures
+            .get(slot_id)
+            .filter(|f| f.key == key)
+            .map_or(0, |f| f.attempts);
+        let attempts = prev_attempts.saturating_add(1);
+        let backoff = (PROFILE_PUSH_INITIAL_BACKOFF_SECS
+            .saturating_mul(1_i64 << (attempts.saturating_sub(1)).min(10)))
+        .min(PROFILE_PUSH_MAX_BACKOFF_SECS);
+        rt.volatile.profile_push_failures.insert(
+            slot_id.to_string(),
+            ProfilePushFailure {
+                key: key.to_string(),
+                attempts,
+                next_retry_at: now + backoff,
+                permanent_4xx: is_permanent_4xx,
+            },
+        );
+        rt.profile_sync.last_error = Some(err.to_string());
+    }
+
+    async fn push_machine_profile_changes(&self, app: &Arc<App>, token: &str) {
+        let limited_access = crate::limited_access::is_limited_access(&app.config);
+        let pour_over_available = app.pour_over.is_available();
+        let app_clone = Arc::clone(app);
+        let current = tokio::task::spawn_blocking(move || {
+            unified_profiles::list_profiles(&app_clone, None, true)
+        })
+        .await
+        .unwrap_or_default();
         let (installation_id, seed, key_id, key_version, offset, slots_snapshot) = {
             let rt = self.runtime.lock();
             let (Some(key_id), Some(key_version)) =
@@ -1483,6 +1687,7 @@ impl CommunityService {
         };
 
         let mut seen_ids = BTreeSet::new();
+        let now = unix_now();
 
         // 1. Created or modified profiles on machine -> upload to Community.
         for rec in current {
@@ -1492,6 +1697,9 @@ impl CommunityService {
             seen_ids.insert(rec.id.clone());
             let baseline = slots_snapshot.get(&rec.id);
             if baseline.is_some_and(|b| b.checksum == rec.content_hash) {
+                continue;
+            }
+            if self.should_skip_profile_push(&rec.id, &rec.content_hash, now) {
                 continue;
             }
             let base_version = baseline.and_then(|b| b.community_version_id.clone());
@@ -1508,7 +1716,7 @@ impl CommunityService {
                 &rec.id,
                 &rec.content_hash,
             );
-            if let Ok((200..=299, text)) = self
+            match self
                 .send_signed_request(
                     reqwest::Method::POST,
                     crypto::PATH_PROFILE_SYNC_CHANGES,
@@ -1522,31 +1730,58 @@ impl CommunityService {
                 )
                 .await
             {
-                let new_version = serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("communityVersionId")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
-                    .or(base_version);
-                let mut rt = self.runtime.lock();
-                rt.profile_sync.slots.insert(
-                    rec.id.clone(),
-                    ProfileSlotBaseline {
-                        brew_type: rec.brew_type.as_str().into(),
-                        checksum: rec.content_hash.clone(),
-                        community_version_id: new_version,
-                    },
-                );
-                rt.profile_sync.last_sync_at = Some(unix_now());
-                let _ = self.storage.save_profile_sync(&rt.profile_sync);
+                Ok((200..=299, text)) => {
+                    let new_version = serde_json::from_str::<Value>(&text)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("communityVersionId")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .or(base_version);
+                    {
+                        let mut rt = self.runtime.lock();
+                        rt.volatile.profile_push_failures.remove(&rec.id);
+                        rt.profile_sync.slots.insert(
+                            rec.id.clone(),
+                            ProfileSlotBaseline {
+                                brew_type: rec.brew_type.as_str().into(),
+                                checksum: rec.content_hash.clone(),
+                                community_version_id: new_version,
+                            },
+                        );
+                        rt.profile_sync.last_sync_at = Some(unix_now());
+                    }
+                    self.persist_profile_sync_async().await;
+                }
+                Ok((status, text)) => {
+                    self.record_profile_push_failure(
+                        &rec.id,
+                        &rec.content_hash,
+                        Some(status),
+                        &format!("profile_push_http_{status}: {text}"),
+                    );
+                }
+                Err(err) => {
+                    self.record_profile_push_failure(&rec.id, &rec.content_hash, None, &err);
+                }
             }
         }
 
         // 2. Profiles removed from machine -> notify Community (never deletes Community data).
         for (slot_id, baseline) in slots_snapshot {
             if seen_ids.contains(&slot_id) {
+                continue;
+            }
+            // Guard against spurious mass deletes when limited-access mode hides full
+            // espresso profiles or when Pour Over storage is temporarily unavailable.
+            if baseline.brew_type == "espresso" && limited_access {
+                continue;
+            }
+            if baseline.brew_type == "pour_over" && !pour_over_available {
+                continue;
+            }
+            if self.should_skip_profile_push(&slot_id, "delete", now) {
                 continue;
             }
             let body = json!({
@@ -1560,7 +1795,7 @@ impl CommunityService {
                 &slot_id,
                 "delete",
             );
-            if let Ok((200..=299, _)) = self
+            match self
                 .send_signed_request(
                     reqwest::Method::POST,
                     crypto::PATH_PROFILE_SYNC_CHANGES,
@@ -1574,10 +1809,26 @@ impl CommunityService {
                 )
                 .await
             {
-                let mut rt = self.runtime.lock();
-                rt.profile_sync.slots.remove(&slot_id);
-                rt.profile_sync.last_sync_at = Some(unix_now());
-                let _ = self.storage.save_profile_sync(&rt.profile_sync);
+                Ok((200..=299, _)) => {
+                    {
+                        let mut rt = self.runtime.lock();
+                        rt.volatile.profile_push_failures.remove(&slot_id);
+                        rt.profile_sync.slots.remove(&slot_id);
+                        rt.profile_sync.last_sync_at = Some(unix_now());
+                    }
+                    self.persist_profile_sync_async().await;
+                }
+                Ok((status, text)) => {
+                    self.record_profile_push_failure(
+                        &slot_id,
+                        "delete",
+                        Some(status),
+                        &format!("profile_delete_http_{status}: {text}"),
+                    );
+                }
+                Err(err) => {
+                    self.record_profile_push_failure(&slot_id, "delete", None, &err);
+                }
             }
         }
     }
@@ -1668,9 +1919,4 @@ pub async fn run_worker(app: Arc<App>) {
             () = tokio::time::sleep(sleep) => {}
         }
     }
-}
-
-/// Ensure `BrewType` stays referenced even if callers import it through `community`.
-pub fn _brew_type_name(bt: BrewType) -> &'static str {
-    bt.as_str()
 }

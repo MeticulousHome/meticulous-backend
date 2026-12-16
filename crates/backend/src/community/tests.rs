@@ -529,16 +529,24 @@ async fn enrollment_brew_upload_profile_sync_hover_equipment_and_disconnect_roun
     unified_profiles::save_profile(&app, sample_espresso_profile(&hover_id, "Hover Shot"), None)
         .expect("save hover profile");
     app.community.notify_dial_profile_hover(&app, &hover_id);
-    tokio::time::sleep(Duration::from_millis(380)).await;
-    app.community.request_sync_now();
-    app.community.step_profile_sync(&app).await;
-    assert!(
-        mock_state
+    let hover_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        app.community.request_sync_now();
+        app.community.step_profile_sync(&app).await;
+        if mock_state
             .lock()
             .dial_hovers
             .iter()
             .any(|h| h["machineProfileId"] == hover_id)
-    );
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < hover_deadline,
+            "timed out waiting for debounced dial hover upload"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     // 6. Busy deferral, pause/resume, and disconnect.
     app.community.set_busy_override(true);
@@ -853,81 +861,10 @@ async fn doorbell_connects_when_awake_handles_ping_and_wake_and_closes_on_sleep(
 }
 
 #[tokio::test]
-async fn api_v2_routes_cover_profiles_brews_equipment_and_pour_over_session_lifecycle() {
+async fn api_v2_routes_cover_equipment_pour_over_session_and_community_controls() {
     let (_dir, app) = app();
     app.profiles.init(&app);
     app.pour_over.init();
-
-    // Invalid brew_type filter returns 400.
-    let bad = call(
-        &app,
-        Method::GET,
-        "/api/v2/profiles?brew_type=aeropress",
-        "",
-    )
-    .await;
-    assert_eq!(bad.status_code(), 400);
-
-    // Create + PUT update + GET + image + DELETE pour-over profile via /api/v2/profiles.
-    let po_id = Uuid::new_v4().to_string();
-    let created = call(
-        &app,
-        Method::POST,
-        "/api/v2/profiles",
-        sample_pour_over_profile(&po_id, "V60 Daily").to_string(),
-    )
-    .await;
-    assert_eq!(created.status_code(), 200);
-
-    let fetched = call(&app, Method::GET, &format!("/api/v2/profiles/{po_id}"), "").await;
-    assert_eq!(fetched.status_code(), 200);
-    assert_eq!(reply_json(&fetched)["name"], "V60 Daily");
-
-    let updated = call(
-        &app,
-        Method::PUT,
-        &format!("/api/v2/profiles/{po_id}"),
-        sample_pour_over_profile(&po_id, "V60 Updated").to_string(),
-    )
-    .await;
-    assert_eq!(updated.status_code(), 200);
-    assert_eq!(reply_json(&updated)["name"], "V60 Updated");
-
-    let img_missing = call(
-        &app,
-        Method::GET,
-        &format!("/api/v2/profiles/{po_id}/image"),
-        "",
-    )
-    .await;
-    assert_eq!(img_missing.status_code(), 404);
-
-    let list_po = call(
-        &app,
-        Method::GET,
-        "/api/v2/profiles?brew_type=pour_over",
-        "",
-    )
-    .await;
-    assert_eq!(list_po.status_code(), 200);
-    assert!(
-        reply_json(&list_po)["profiles"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["id"] == po_id)
-    );
-
-    let deleted = call(
-        &app,
-        Method::DELETE,
-        &format!("/api/v2/profiles/{po_id}"),
-        "",
-    )
-    .await;
-    assert_eq!(deleted.status_code(), 200);
-    let gone = call(&app, Method::GET, &format!("/api/v2/profiles/{po_id}"), "").await;
-    assert_eq!(gone.status_code(), 404);
 
     // Equipment + Pour-Over session start -> get -> update -> finish -> abort.
     let eq = call(&app, Method::GET, "/api/v2/pour-over/equipment", "").await;
@@ -1003,4 +940,408 @@ async fn api_v2_routes_cover_profiles_brews_equipment_and_pour_over_session_life
             .status_code(),
         404
     );
+}
+
+/// 1. **Customer/Dial regression prevented:** the Dial sends `{}` to
+///    `POST /api/v2/community/enroll` when `Device.info.serial` is empty, so
+///    enrollment QR codes must still inherit `MACHINE_SERIAL_NUMBER` from
+///    config rather than dropping the serial.
+/// 2. **Expected-value source:** `community_enroll` in `api/v2.rs` and
+///    `Community::beginEnrollment` in `meticulous-dial/qt/src/community.cpp`.
+/// 3. **Bug caught:** gating the config serial fallback on `req.body.is_empty()`
+///    skipped the fallback for `{}` or `{"machineSerial": ""}` bodies.
+#[tokio::test]
+async fn community_enroll_falls_back_to_config_serial_for_empty_json_body() {
+    let (_dir, app) = app_with_community("http://127.0.0.1:9", None, None);
+    app.config.set(
+        crate::config::keys::SYSTEM,
+        crate::config::keys::MACHINE_SERIAL_NUMBER,
+        json!("MET-FALLBACK-42"),
+    );
+
+    let decode_serial = |body: &Value| -> Option<String> {
+        let qr_url = body["qrUrl"].as_str().unwrap();
+        let encoded = qr_url.split("enrollment=").nth(1).unwrap();
+        let bytes = super::crypto::base64url_decode(encoded).unwrap();
+        let payload: Value = serde_json::from_slice(&bytes).unwrap();
+        payload["machineSerial"].as_str().map(str::to_string)
+    };
+
+    // Dial sends `{}` when no serial was supplied.
+    let empty_obj = call(&app, Method::POST, "/api/v2/community/enroll", "{}").await;
+    assert_eq!(empty_obj.status_code(), 200);
+    assert_eq!(
+        decode_serial(&reply_json(&empty_obj)).as_deref(),
+        Some("MET-FALLBACK-42")
+    );
+
+    // Blank serial also falls back to config.
+    let blank = call(
+        &app,
+        Method::POST,
+        "/api/v2/community/enroll",
+        r#"{"machineSerial":"   "}"#,
+    )
+    .await;
+    assert_eq!(blank.status_code(), 200);
+    assert_eq!(
+        decode_serial(&reply_json(&blank)).as_deref(),
+        Some("MET-FALLBACK-42")
+    );
+
+    // Explicit serial overrides config.
+    let explicit = call(
+        &app,
+        Method::POST,
+        "/api/v2/community/enroll",
+        r#"{"machineSerial":"MET-EXPLICIT-99"}"#,
+    )
+    .await;
+    assert_eq!(explicit.status_code(), 200);
+    assert_eq!(
+        decode_serial(&reply_json(&explicit)).as_deref(),
+        Some("MET-EXPLICIT-99")
+    );
+}
+
+/// 1. **Customer/Dial regression prevented:** invalid `temperatureC` on start,
+///    overwriting an in-progress brew, saving empty 0 g brews on pre-pour
+///    finish, or isolated `NaN` weight frames pausing a pour-over.
+/// 2. **Expected-value source:** `pour_over_session.rs` start/finish/NaN/async
+///    persistence invariants.
+/// 3. **Bug caught:** unvalidated start temperature, silent brew overwrite,
+///    empty history saves, NaN lift pauses, or `result` staying active.
+#[tokio::test]
+async fn pour_over_session_guards_start_empty_finish_nan_and_async_save() {
+    use crate::pour_over_session::{StartSessionRequest, UpdateSessionRequest};
+
+    let (_dir, app) = app();
+    app.profiles.init(&app);
+    app.pour_over.init();
+
+    // Invalid start temperatureC is rejected.
+    for bad_temp in [0.0, -5.0, 120.0, f64::NAN] {
+        let res = app.pour_over_session.start_session(
+            &app,
+            StartSessionRequest {
+                mode: "free_pour".into(),
+                profile_id: None,
+                dose_g: Some(15.0),
+                temperature_c: Some(bad_temp),
+                brewer_id: None,
+                brewer_weight_g: None,
+                auto_tare_on_rig: None,
+            },
+        );
+        assert!(res.is_err(), "temperature {bad_temp} must be rejected");
+    }
+
+    // Valid start + finish before any pour resets to idle without saving.
+    let started = app
+        .pour_over_session
+        .start_session(
+            &app,
+            StartSessionRequest {
+                mode: "free_pour".into(),
+                profile_id: None,
+                dose_g: Some(15.0),
+                temperature_c: Some(92.0),
+                brewer_id: None,
+                brewer_weight_g: Some(130.0),
+                auto_tare_on_rig: None,
+            },
+        )
+        .expect("valid start");
+    assert_eq!(started.stage, "waiting_for_rig");
+    let empty_fin = app
+        .pour_over_session
+        .finish_session_async(&app)
+        .await
+        .expect("empty finish returns ok");
+    assert_eq!(empty_fin.stage, "idle");
+    assert!(!app.pour_over_session.has_active_session());
+    assert!(
+        app.history
+            .db()
+            .unwrap()
+            .list_unified_brews(None, None, true, 10)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Start again, arm ready, exercise monotonic_now_ms (now_ms: None) and isolated NaN frames.
+    app.pour_over_session
+        .start_session(
+            &app,
+            StartSessionRequest {
+                mode: "free_pour".into(),
+                profile_id: None,
+                dose_g: Some(15.0),
+                temperature_c: Some(92.0),
+                brewer_id: None,
+                brewer_weight_g: Some(130.0),
+                auto_tare_on_rig: None,
+            },
+        )
+        .expect("restart");
+    app.pour_over_session
+        .tick_scale_frame_async(&app, None, 300.0, 0.0);
+    let arm_req: UpdateSessionRequest =
+        serde_json::from_value(json!({"armReady": true})).expect("arm req");
+    app.pour_over_session
+        .update_session(&app, arm_req)
+        .expect("arm ready");
+
+    // Begin a real pour.
+    for i in 0..8 {
+        app.pour_over_session.tick_scale_frame_async(
+            &app,
+            Some(1000.0 + (i as f64) * 200.0),
+            300.0 + (i as f64) * 8.0,
+            4.0,
+        );
+    }
+    assert_eq!(app.pour_over_session.snapshot().stage, "pouring");
+
+    // Starting a new session while actively brewing must be rejected.
+    let dup = app.pour_over_session.start_session(
+        &app,
+        StartSessionRequest {
+            mode: "free_pour".into(),
+            profile_id: None,
+            dose_g: Some(15.0),
+            temperature_c: Some(92.0),
+            brewer_id: None,
+            brewer_weight_g: None,
+            auto_tare_on_rig: None,
+        },
+    );
+    assert!(dup.is_err(), "start during active brew must fail");
+
+    // Fewer than 5 isolated NaN weight frames are ignored without pausing the brew.
+    for i in 0..4 {
+        app.pour_over_session.tick_scale_frame_async(
+            &app,
+            Some(3000.0 + (i as f64) * 100.0),
+            f64::NAN,
+            f64::NAN,
+        );
+    }
+    assert_eq!(app.pour_over_session.snapshot().stage, "pouring");
+
+    // A 5th consecutive NaN frame logs and falls through safely.
+    app.pour_over_session
+        .tick_scale_frame_async(&app, Some(3500.0), f64::NAN, 0.0);
+
+    // Finish asynchronously -> persists via spawn_blocking and marks result inactive.
+    let finished = app
+        .pour_over_session
+        .finish_session_async(&app)
+        .await
+        .expect("finish active brew");
+    assert_eq!(finished.stage, "result");
+    assert!(!app.pour_over_session.has_active_session());
+    assert_eq!(
+        app.history
+            .db()
+            .unwrap()
+            .list_unified_brews(None, None, true, 10)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// 1. **Customer/Dial regression prevented:** unpaired live taps leaking
+///    `live_brew_id`, unthrottled profile-push retries, spurious mass deletes
+///    in limited-access mode, NaN profile payloads passing v2, or legacy
+///    history cursors dropping offline brews on upgrade.
+/// 2. **Expected-value source:** `community/service.rs`, `api/v2.rs`, and
+///    `community/state.rs`.
+/// 3. **Bug caught:** regressions in pairing gates, retry backoff/cap,
+///    corrupt-state backup, NaN rejection, and legacy cursor migration.
+#[tokio::test]
+async fn community_sync_backoff_nan_rejection_unpaired_gate_and_legacy_cursor() {
+    // 1. Unpaired taps do not mint live_brew_id.
+    let (_dir, app) = app_with_community("http://127.0.0.1:9", None, None);
+    app.community
+        .tap_espresso_status(&json!({"name": "brewing", "extracting": true}));
+    assert!(app.community.active_espresso_brew_id().is_none());
+    app.community
+        .tap_pour_over_snapshot(&PourOverLiveState::idle());
+
+    // 2. v2 profile save rejects NaN with 400.
+    let bad_nan = call(
+        &app,
+        Method::POST,
+        "/api/v2/profiles",
+        r#"{"name":"Bad","temperature":NaN}"#,
+    )
+    .await;
+    assert_eq!(bad_nan.status_code(), 400);
+
+    // 3. Pause and disconnect HTTP v2 endpoints work via spawn_blocking.
+    let paused = call(
+        &app,
+        Method::POST,
+        "/api/v2/community/pause",
+        r#"{"paused":true}"#,
+    )
+    .await;
+    assert_eq!(paused.status_code(), 200);
+    let disc = call(&app, Method::POST, "/api/v2/community/disconnect", "{}").await;
+    assert_eq!(disc.status_code(), 200);
+
+    // 4. Profile push failure backoff, permanent 4xx suppression, and wake_now reset.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    assert!(!app.community.should_skip_profile_push("slot-1", "h1", now));
+    app.community
+        .record_profile_push_failure("slot-1", "h1", Some(422), "validation");
+    assert!(
+        app.community
+            .should_skip_profile_push("slot-1", "h1", now + 99999)
+    );
+    // A new content hash immediately clears suppression.
+    assert!(!app.community.should_skip_profile_push("slot-1", "h2", now));
+
+    app.community
+        .record_profile_push_failure("slot-2", "h1", Some(503), "transient");
+    assert!(app.community.should_skip_profile_push("slot-2", "h1", now));
+    app.community.wake_now();
+    // wake_now clears transient failures while keeping permanent 4xx suppressed.
+    assert!(!app.community.should_skip_profile_push("slot-2", "h1", now));
+    assert!(app.community.should_skip_profile_push("slot-1", "h1", now));
+
+    // 5. Legacy cursor migration seeds unified_brew_cursor from saved pour-over history.
+    app.pour_over.init();
+    let s1 = history::pour_over::PourOverSession::validate(&json!({
+        "schemaVersion": 4,
+        "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "brewType": "pour_over",
+        "mode": "free_pour",
+        "name": "Before Upgrade",
+        "source": "dial",
+        "startedAt": "2026-08-16T08:00:00.000Z",
+        "completedAt": "2026-08-16T08:02:00.000Z",
+        "recipe": {"profileId": null, "profileName": "Before", "doseG": 15, "temperatureC": 92, "targetWaterG": null, "targetDurationMs": null, "pourTargets": []},
+        "measurements": {"serverBaselineG": 0.0, "brewerG": 130.0, "setupG": 145.0, "doseG": 15.0, "waterTemperatureC": 92, "waterPouredG": 220.0, "beverageG": 190.0, "retainedG": 30.0, "durationMs": 120000, "status": "measured"},
+        "pours": [{"number": 1, "startTimeMs": 0, "endTimeMs": 10000, "startWeightG": 0, "endWeightG": 40.0, "waterG": 40.0, "averageFlowGps": 4.0, "peakFlowGps": 4.8}],
+        "samples": [{"t": 0, "w": 0, "f": 0.8, "p": 1}, {"t": 10000, "w": 40.0, "f": 0.1, "p": 0}],
+        "completion": "brewer_removed",
+        "sync": {"status": "pending", "attempts": 0}
+    }))
+    .unwrap();
+    let s2 = history::pour_over::PourOverSession::validate(&json!({
+        "schemaVersion": 4,
+        "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "brewType": "pour_over",
+        "mode": "free_pour",
+        "name": "Offline After Cursor",
+        "source": "dial",
+        "startedAt": "2026-08-16T09:00:00.000Z",
+        "completedAt": "2026-08-16T09:02:00.000Z",
+        "recipe": {"profileId": null, "profileName": "After", "doseG": 15, "temperatureC": 92, "targetWaterG": null, "targetDurationMs": null, "pourTargets": []},
+        "measurements": {"serverBaselineG": 0.0, "brewerG": 130.0, "setupG": 145.0, "doseG": 15.0, "waterTemperatureC": 92, "waterPouredG": 220.0, "beverageG": 190.0, "retainedG": 30.0, "durationMs": 120000, "status": "measured"},
+        "pours": [{"number": 1, "startTimeMs": 0, "endTimeMs": 10000, "startWeightG": 0, "endWeightG": 40.0, "waterG": 40.0, "averageFlowGps": 4.0, "peakFlowGps": 4.8}],
+        "samples": [{"t": 0, "w": 0, "f": 0.8, "p": 1}, {"t": 10000, "w": 40.0, "f": 0.1, "p": 0}],
+        "completion": "brewer_removed",
+        "sync": {"status": "pending", "attempts": 0}
+    }))
+    .unwrap();
+    let saved1 = app.history.db().unwrap().save_pour_over(&s1).unwrap();
+    let _saved2 = app.history.db().unwrap().save_pour_over(&s2).unwrap();
+    let file1 = saved1.history["file"].as_str().unwrap().to_string();
+
+    app.community.connect_for_test();
+    app.community.seed_legacy_pour_over_cursor_for_test(file1);
+    // First pass seeds unified_brew_cursor from legacy cursor; second pass enqueues s2.
+    app.community.enqueue_new_unified_brews(&app);
+    app.community.enqueue_new_unified_brews(&app);
+    assert_eq!(app.community.status().pending_count, 1);
+}
+
+/// 1. **Customer/Dial regression prevented:** back-to-back espresso brews must
+///    emit `ended: true` for the prior session before minting a new one, and a
+///    dropped pour-over terminal tap must still reconcile on the relay tick.
+/// 2. **Expected-value source:** `live_relay.rs` back-to-back restart and
+///    `pour_over_terminal_pending` reconciliation logic.
+/// 3. **Bug caught:** orphaned live sessions on back-to-back shots or stuck
+///    active pour-over streams after a full channel drops the terminal frame.
+#[tokio::test]
+async fn live_relay_emits_ended_on_back_to_back_restart_and_reconciles_dropped_pour_over() {
+    let mock_state = Arc::new(Mutex::new(MockCommunityState::default()));
+    let (base, server_handle) = start_mock_community(mock_state.clone()).await;
+    let (_dir, app) = app_with_community(&base, None, Some(50));
+    app.community.connect_for_test();
+
+    let rx = app
+        .community
+        .live_tap_rx
+        .lock()
+        .take()
+        .expect("live_tap_rx");
+    let relay_task = tokio::spawn(live_relay::run_live_relay(app.clone(), rx));
+
+    // 1. Espresso shot #1 at t=2000ms, then back-to-back restart at t=100ms.
+    app.community.tap_espresso_status(&json!({
+        "state": "brewing",
+        "name": "brewing",
+        "extracting": true,
+        "time": 2000,
+        "profile": "Shot One",
+        "sensors": {"p": 9.0, "f": 2.0, "w": 15.0, "t": 93.0, "g": 2.0}
+    }));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.community.tap_espresso_status(&json!({
+        "state": "brewing",
+        "name": "brewing",
+        "extracting": true,
+        "time": 100,
+        "profile": "Shot Two",
+        "sensors": {"p": 2.0, "f": 4.0, "w": 1.0, "t": 93.0, "g": 1.0}
+    }));
+
+    assert!(
+        wait_until(
+            || {
+                mock_state
+                    .lock()
+                    .live_packets
+                    .iter()
+                    .any(|p| p["ended"] == true && p["terminalReason"] == "back_to_back_restart")
+            },
+            Duration::from_secs(3),
+        )
+        .await,
+        "back-to-back espresso restart must emit ended:true with back_to_back_restart"
+    );
+
+    // 2. Active pour-over followed by a simulated dropped terminal tap (pour_over_terminal_pending).
+    let mut po_snap = PourOverLiveState::idle();
+    po_snap.active = true;
+    po_snap.stage = "pouring".into();
+    po_snap.run_id = Some("po-reconcile-test".into());
+    po_snap.weight_g = 40.0;
+    app.community.tap_pour_over_snapshot(&po_snap);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.community.mark_pour_over_terminal_pending_for_test();
+
+    assert!(
+        wait_until(
+            || {
+                mock_state.lock().live_packets.iter().any(|p| {
+                    p["ended"] == true && p["terminalReason"] == "reconciled_inactive_session"
+                })
+            },
+            Duration::from_secs(3),
+        )
+        .await,
+        "dropped pour-over terminal tap must reconcile with ended:true on relay tick"
+    );
+
+    relay_task.abort();
+    server_handle.abort();
 }

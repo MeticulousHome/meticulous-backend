@@ -103,7 +103,7 @@ pub fn contract_routes(app: &App) -> Vec<Route> {
     let mut wifi = wifi::routes();
     wifi.extend(emulation::routes());
     let mut routes = with_prefix(app, wifi);
-    routes.extend(v2_routes());
+    routes.extend(v2_routes_with_emulation(true));
     routes
 }
 
@@ -133,8 +133,12 @@ fn with_prefix(app: &App, wifi: Vec<Route>) -> Vec<Route> {
 }
 
 /// Unified `/api/v2/*` routes for espresso + Pour Over profiles and brews.
-pub fn v2_routes() -> Vec<Route> {
-    let mut routes = v2::routes();
+pub fn v2_routes(app: &App) -> Vec<Route> {
+    v2_routes_with_emulation(app.emulated())
+}
+
+fn v2_routes_with_emulation(emulated: bool) -> Vec<Route> {
+    let mut routes = v2::routes(emulated);
     for route in &mut routes {
         route.pattern = format!("/api/v2{}", route.pattern);
         route.regex = regex::Regex::new(&format!("^{}$", route.pattern))
@@ -148,7 +152,7 @@ pub fn v2_routes() -> Vec<Route> {
 /// tornado tries them: the API routes sorted by pattern, then the web UI.
 pub fn router(app: &App) -> Router {
     let mut routes = api_routes(app);
-    let v2 = v2_routes();
+    let v2 = v2_routes(app);
     tracing::info!("API Routes registered:");
     tracing::info!("  /api/v1");
     for route in &routes {

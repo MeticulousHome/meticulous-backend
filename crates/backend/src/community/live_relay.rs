@@ -1,12 +1,12 @@
 //! Isolated, lossy, read-only Cloud Live Brew relay for HTTPS off-Wi-Fi viewing.
 //!
-//! Hardware & Dial safety invariants (Astra-hardened):
+//! Hardware & Dial safety invariants:
 //! - **Non-blocking tap only:** `events.rs` and `pour_over_session.rs` feed a
 //!   bounded channel (`TAP_CAPACITY = 32`) via `try_send`. If the channel is
 //!   full, frames drop silently — ESP32 serial I/O and local Dial Socket.IO
 //!   NEVER wait on network I/O or lock contention.
-//! - **Bounded memory:** Ring buffer caps at `MAX_RING_SAMPLES` (256 points,
-//!   < 64 KB RAM) regardless of brew duration or WAN stalls.
+//! - **Bounded memory:** Ring buffer caps at `MAX_RING_SAMPLES` regardless of
+//!   brew duration or WAN stalls.
 //! - **Direct 10 Hz Supabase Realtime WebSocket fast-path:** At brew start,
 //!   requests a 256-bit ephemeral broadcast topic once from Community and
 //!   streams 100 ms ticks directly over persistent WSS (`vsn=1.0.0`,
@@ -14,8 +14,8 @@
 //!   non-blocking 3 s keyframe over private `live-brew:<userId>` for mid-shot
 //!   joins. Automatically falls back to non-blocking 4 Hz HTTP if WSS fails.
 //! - **Per-brew circuit breaker:** After `CIRCUIT_BREAKER_FAILURES` (3)
-//!   consecutive HTTP errors, goes completely silent for the remainder of that
-//!   brew so flaky Wi-Fi never burns CPU or radio bandwidth mid-shot.
+//!   consecutive HTTP errors, backs off with bounded cooldowns (2 s, 4 s, 8 s)
+//!   so flaky Wi-Fi does not burn CPU or radio bandwidth mid-shot.
 //! - **Strictly unidirectional:** Never accepts or dispatches machine commands.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -49,7 +49,7 @@ const KEYFRAME_INTERVAL: Duration = Duration::from_secs(3);
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
-const MAX_RING_SAMPLES: usize = 256;
+const MAX_RING_SAMPLES: usize = 512;
 const MAX_KEYFRAME_POINTS: usize = 120;
 const MAX_BATCH_SAMPLES: usize = 20;
 const CIRCUIT_BREAKER_FAILURES: u32 = 3;
@@ -185,9 +185,6 @@ const ACTIVE_POUR_OVER_STAGES: &[&str] = &[
     "waiting",
     "drawdown",
     "paused",
-    "finish_requested",
-    "measuring",
-    "replace_server",
 ];
 
 const NON_BREW_ESPRESSO_STATES: &[&str] = &[
@@ -258,6 +255,20 @@ fn opt_json_f64(obj: &Value, key: &str) -> Option<f64> {
     obj.get(key)
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite())
+}
+
+fn push_ring_decimated(ring: &mut Vec<Value>, sample: Value) {
+    if ring.len() >= MAX_RING_SAMPLES {
+        // Decimate in place (keep every 2nd point) so late joiners see the entire
+        // brew from t=0 in bounded memory instead of evicting the start.
+        let mut idx = 0usize;
+        ring.retain(|_| {
+            let keep = idx.is_multiple_of(2);
+            idx += 1;
+            keep
+        });
+    }
+    ring.push(sample);
 }
 
 fn downsample_values(points: &[Value], max_points: usize) -> Vec<Value> {
@@ -495,6 +506,17 @@ fn spawn_direct_ws_opener(
                         match incoming {
                             Some(Ok(Message::Ping(data))) => {
                                 let _ = write.send(Message::Pong(data)).await;
+                            }
+                            Some(Ok(Message::Text(text))) => {
+                                if let Ok(v) = serde_json::from_str::<Value>(&text)
+                                    && matches!(
+                                        v.get("event").and_then(Value::as_str),
+                                        Some("phx_error" | "phx_close")
+                                    )
+                                {
+                                    tracing::debug!("Supabase Realtime channel closed by server");
+                                    break;
+                                }
                             }
                             Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                             _ => {}
@@ -858,6 +880,40 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                             if let Some(prev_t) = relay.ring.last().and_then(|v| v.get("time")).and_then(Value::as_u64)
                                 && elapsed_ms < prev_t
                             {
+                                // Close out the previous session with ended: true before replacing it.
+                                relay.seq += 1;
+                                let old_ws_topic = relay
+                                    .ws_rx
+                                    .borrow()
+                                    .as_ref()
+                                    .filter(|w| w.is_alive())
+                                    .map(|w| w.stream_topic.clone());
+                                let (machine_name, serial) = app
+                                    .community
+                                    .live_relay_credentials(&app)
+                                    .await
+                                    .map(|(_, _, m, s)| (m, s))
+                                    .unwrap_or_else(|| ("Meticulous".into(), None));
+                                let end_payload = build_espresso_payload(
+                                    relay,
+                                    &machine_name,
+                                    serial.as_deref(),
+                                    old_ws_topic.as_deref(),
+                                    !relay.ring.is_empty(),
+                                    true,
+                                    "completed",
+                                    Some("back_to_back_restart"),
+                                );
+                                if let Some(ws) = relay.ws_rx.borrow().as_ref() {
+                                    ws.try_broadcast(&end_payload, relay.seq);
+                                }
+                                spawn_priority_http_relay(
+                                    app.clone(),
+                                    end_payload,
+                                    "espresso",
+                                    relay.session_id.clone(),
+                                );
+
                                 relay.ring.clear();
                                 relay.pending_batch.clear();
                                 let next_session_id = format!("esp-{}", Uuid::new_v4());
@@ -931,10 +987,7 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                             }
 
                             if extracting {
-                                if relay.ring.len() >= MAX_RING_SAMPLES {
-                                    relay.ring.remove(0);
-                                }
-                                relay.ring.push(sample.clone());
+                                push_ring_decimated(&mut relay.ring, sample.clone());
                                 if relay.pending_batch.len() >= MAX_BATCH_SAMPLES {
                                     relay.pending_batch.remove(0);
                                 }
@@ -1106,10 +1159,7 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                     relay.ring.clear();
                                     relay.pending_batch.clear();
                                 } else if matches!(snap.stage.as_str(), "pouring" | "waiting" | "drawdown") {
-                                    if relay.ring.len() >= MAX_RING_SAMPLES {
-                                        relay.ring.remove(0);
-                                    }
-                                    relay.ring.push(point.clone());
+                                    push_ring_decimated(&mut relay.ring, point.clone());
                                     if relay.pending_batch.len() >= MAX_BATCH_SAMPLES {
                                         relay.pending_batch.remove(0);
                                     }
@@ -1297,6 +1347,52 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                             }
                         }
                     }
+                }
+
+                if pour_over.is_some()
+                    && app.community.take_pour_over_terminal_pending()
+                    && let Some(mut finished) = pour_over.take()
+                {
+                    let latest = app.pour_over_session.snapshot();
+                    let lifecycle_state = if latest.stage.eq_ignore_ascii_case("result") {
+                        "completed"
+                    } else {
+                        "aborted"
+                    };
+                    finished.last_state = latest;
+                    finished.seq += 1;
+                    finished.source_observed_at_ms = unix_now_ms();
+                    let ws_topic = finished
+                        .ws_rx
+                        .borrow()
+                        .as_ref()
+                        .filter(|w| w.is_alive())
+                        .map(|w| w.stream_topic.clone());
+                    let (machine_name, serial) = app
+                        .community
+                        .live_relay_credentials(&app)
+                        .await
+                        .map(|(_, _, m, s)| (m, s))
+                        .unwrap_or_else(|| ("Meticulous".into(), None));
+                    let payload = build_pour_over_payload(
+                        &finished,
+                        &machine_name,
+                        serial.as_deref(),
+                        ws_topic.as_deref(),
+                        !finished.ring.is_empty(),
+                        true,
+                        lifecycle_state,
+                        Some("reconciled_inactive_session"),
+                    );
+                    if let Some(ws) = finished.ws_rx.borrow().as_ref() {
+                        ws.try_broadcast(&payload, finished.seq);
+                    }
+                    spawn_priority_http_relay(
+                        app.clone(),
+                        payload,
+                        "pour-over",
+                        finished.session_id.clone(),
+                    );
                 }
 
                 if let Some(relay) = pour_over.as_mut() {
@@ -1674,5 +1770,21 @@ mod tests {
         assert_eq!(payload["lifecycleState"], json!("active"));
         assert!(payload["producerGeneration"].as_u64().unwrap_or(0) > 0);
         assert!(payload.get("terminalReason").is_none());
+    }
+
+    /// 1. **Customer/Dial regression prevented:** late-joining live viewers
+    ///    must still see the start of a long brew rather than having early
+    ///    samples evicted.
+    /// 2. **Expected-value source:** `push_ring_decimated` and `MAX_RING_SAMPLES`.
+    /// 3. **Bug caught:** evicting t=0 or exceeding `MAX_RING_SAMPLES`.
+    #[test]
+    fn push_ring_decimated_preserves_start_and_bounds_length() {
+        let mut ring = Vec::new();
+        for i in 0..=MAX_RING_SAMPLES {
+            push_ring_decimated(&mut ring, json!({"t": i}));
+        }
+        assert_eq!(ring.len(), MAX_RING_SAMPLES / 2 + 1);
+        assert_eq!(ring.first().unwrap()["t"], json!(0));
+        assert_eq!(ring.last().unwrap()["t"], json!(MAX_RING_SAMPLES));
     }
 }

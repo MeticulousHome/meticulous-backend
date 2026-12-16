@@ -16,9 +16,9 @@ use crate::unified_profiles::{self, BrewType, UnifiedProfileError};
 use super::history::py_int;
 use super::local_only;
 
-pub fn routes() -> Vec<Route> {
+pub fn routes(emulated: bool) -> Vec<Route> {
     let m = "api.v2";
-    vec![
+    let mut routes = vec![
         Route::new("/capabilities", Kind::Base, m, "CapabilitiesV2Handler").get(capabilities),
         Route::new(
             "/community/status",
@@ -54,22 +54,6 @@ pub fn routes() -> Vec<Route> {
             "CommunitySyncNowV2Handler",
         )
         .post(community_sync_now),
-        Route::new(
-            "/community/test-busy",
-            Kind::Base,
-            m,
-            "CommunityTestBusyV2Handler",
-        )
-        .prepare(local_only)
-        .post(community_test_busy),
-        Route::new(
-            "/community/test-sleep",
-            Kind::Base,
-            m,
-            "CommunityTestSleepV2Handler",
-        )
-        .prepare(local_only)
-        .post(community_test_sleep),
         Route::new("/profiles", Kind::Base, m, "ProfilesV2Handler")
             .get(list_profiles)
             .post(save_profile_post),
@@ -127,7 +111,30 @@ pub fn routes() -> Vec<Route> {
             "PourOverSessionAbortV2Handler",
         )
         .post(pour_over_session_abort),
-    ]
+    ];
+    if emulated {
+        routes.push(
+            Route::new(
+                "/community/test-busy",
+                Kind::Base,
+                m,
+                "CommunityTestBusyV2Handler",
+            )
+            .prepare(local_only)
+            .post(community_test_busy),
+        );
+        routes.push(
+            Route::new(
+                "/community/test-sleep",
+                Kind::Base,
+                m,
+                "CommunityTestSleepV2Handler",
+            )
+            .prepare(local_only)
+            .post(community_test_sleep),
+        );
+    }
+    routes
 }
 
 fn error(status: u16, message: impl Into<String>) -> Reply {
@@ -189,24 +196,38 @@ async fn community_status(app: Arc<App>, _req: Request) -> Reply {
 }
 
 async fn community_enroll(app: Arc<App>, req: Request) -> Reply {
-    let serial = if req.body.is_empty() {
-        app.config
-            .get(
-                crate::config::keys::SYSTEM,
-                crate::config::keys::MACHINE_SERIAL_NUMBER,
-            )
-            .as_str()
-            .map(str::to_string)
-    } else {
-        req.json().ok().and_then(|v| {
+    let serial = req
+        .json()
+        .ok()
+        .and_then(|v| {
             v.get("machineSerial")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(str::to_string)
         })
-    };
-    match app.community.begin_enrollment(&app, serial) {
-        Ok(payload) => Reply::base().json(payload),
-        Err(err) => error(500, err),
+        .or_else(|| {
+            app.config
+                .get(
+                    crate::config::keys::SYSTEM,
+                    crate::config::keys::MACHINE_SERIAL_NUMBER,
+                )
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    let app_for_blocking = Arc::clone(&app);
+    match tokio::task::spawn_blocking(move || {
+        app_for_blocking
+            .community
+            .begin_enrollment(&app_for_blocking, serial)
+    })
+    .await
+    {
+        Ok(Ok(payload)) => Reply::base().json(payload),
+        Ok(Err(err)) => error(500, err),
+        Err(err) => error(500, format!("enroll task failed: {err}")),
     }
 }
 
@@ -216,9 +237,17 @@ async fn community_pause(app: Arc<App>, req: Request) -> Reply {
         .ok()
         .and_then(|v| v.get("paused").and_then(Value::as_bool))
         .unwrap_or(false);
-    match app.community.set_paused(&app, paused) {
-        Ok(status) => Reply::base().json(json!(status)),
-        Err(err) => error(500, err),
+    let app_for_blocking = Arc::clone(&app);
+    match tokio::task::spawn_blocking(move || {
+        app_for_blocking
+            .community
+            .set_paused(&app_for_blocking, paused)
+    })
+    .await
+    {
+        Ok(Ok(status)) => Reply::base().json(json!(status)),
+        Ok(Err(err)) => error(500, err),
+        Err(err) => error(500, format!("pause task failed: {err}")),
     }
 }
 
@@ -300,9 +329,9 @@ async fn save_profile_common(app: Arc<App>, req: Request, forced_id: Option<Stri
     if crate::pour_over::looks_like_pour_over(&req.body) {
         return crate::pour_over::error_reply(&profile::PourOverProfileError::TooLarge);
     }
-    let mut data: Value = match req.json() {
+    let mut data: Value = match super::profiles::parse_profile_body(&req.body) {
         Ok(value) => value,
-        Err(err) => return error(400, format!("Invalid JSON: {}", err.message)),
+        Err(err) => return error(400, format!("Invalid JSON: {err}")),
     };
     if let Some(id) = forced_id {
         let Some(map) = data.as_object_mut() else {
@@ -388,14 +417,20 @@ async fn list_brews(app: Arc<App>, req: Request) -> Reply {
     let after = req.get_query_argument("after");
     match tokio::task::spawn_blocking(move || {
         app.history.db().and_then(|db| {
-            db.list_unified_brews(filter.as_deref(), after.as_deref(), descending, limit)
+            db.list_unified_brews(filter.as_deref(), after.as_deref(), descending, limit + 1)
                 .map_err(|e| e.to_string())
         })
     })
     .await
     {
-        Ok(Ok(entries)) => {
-            let next_cursor = entries.last().map(|entry| entry.cursor.clone());
+        Ok(Ok(mut entries)) => {
+            let has_more = entries.len() > limit as usize;
+            entries.truncate(limit as usize);
+            let next_cursor = if has_more {
+                entries.last().map(|entry| entry.cursor.clone())
+            } else {
+                None
+            };
             let brews: Vec<Value> = entries.iter().map(|entry| entry.to_json()).collect();
             Reply::base().json(json!({
                 "brews": brews,
@@ -464,7 +499,7 @@ async fn pour_over_session_update(app: Arc<App>, req: Request) -> Reply {
 }
 
 async fn pour_over_session_finish(app: Arc<App>, _req: Request) -> Reply {
-    match app.pour_over_session.finish_session(&app) {
+    match app.pour_over_session.finish_session_async(&app).await {
         Ok(state) => Reply::base().json(json!(state)),
         Err(msg) => error(409, msg),
     }

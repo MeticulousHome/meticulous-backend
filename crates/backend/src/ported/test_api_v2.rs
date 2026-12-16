@@ -280,7 +280,7 @@ fn community_state_preserves_legacy_qt_dial_pairing_and_queue_on_upgrade() {
                 "sourceShotId": "2026-10-02/07-30-00.pour-over.json",
                 "historyPath": "2026-10-02/07-30-00.pour-over.json",
                 "historyKind": "pour_over",
-                "bodyFile": "queue/legacy.json",
+                "bodyFile": format!("{queued_id}.json"),
                 "attemptCount": 3,
                 "nextAttemptAt": 1700000123,
                 "lastError": "network"
@@ -295,6 +295,11 @@ fn community_state_preserves_legacy_qt_dial_pairing_and_queue_on_upgrade() {
         serde_json::to_vec_pretty(&legacy_json).expect("serialize legacy state"),
     )
     .expect("write legacy state");
+    let queue_dir = root.join(state::QUEUE_DIR);
+    std::fs::create_dir_all(&queue_dir).expect("create queue dir");
+    let legacy_body = br#"{"contractVersion":1,"shot":{"id":"legacy-po"}}"#;
+    std::fs::write(queue_dir.join(format!("{queued_id}.json")), legacy_body)
+        .expect("write legacy queue body");
 
     let storage = state::Storage::new(root);
     let loaded = storage
@@ -304,11 +309,20 @@ fn community_state_preserves_legacy_qt_dial_pairing_and_queue_on_upgrade() {
     assert_eq!(loaded.authorization_id, Some(auth_id));
     assert_eq!(loaded.key_id, Some(key_id));
     assert_eq!(loaded.key_version, Some(2));
-    assert_eq!(loaded.enrollment.as_ref().map(|e| e.expires_at), Some(0));
+    assert_eq!(
+        loaded.enrollment.as_ref().map(|e| e.expires_at),
+        Some(1700000000 + 900)
+    );
     assert_eq!(loaded.queue.len(), 1);
     assert_eq!(loaded.queue[0].queue_id, queued_id);
     assert_eq!(loaded.queue[0].brew_type.as_deref(), Some("pour_over"));
     assert_eq!(loaded.queue[0].attempts, 3);
+    assert_eq!(
+        storage
+            .read_queue_body(loaded.queue[0].queue_id)
+            .expect("legacy queued body must be readable"),
+        legacy_body
+    );
 }
 
 #[tokio::test]

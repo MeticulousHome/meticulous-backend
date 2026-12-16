@@ -5,6 +5,7 @@
 //! enrollments so already-paired machines upgrade seamlessly without re-pairing.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -52,7 +53,7 @@ pub struct QueuedShot {
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistentState {
     pub installation_id: Uuid,
@@ -83,6 +84,25 @@ pub struct PersistentState {
     pub last_error: Option<String>,
     #[serde(default)]
     pub last_retry_at: Option<i64>,
+}
+
+impl fmt::Debug for PersistentState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PersistentState")
+            .field("installation_id", &self.installation_id)
+            .field("private_seed", &redactor::REDACTED)
+            .field("public_key", &self.public_key)
+            .field("enrollment", &self.enrollment)
+            .field("authorization_id", &self.authorization_id)
+            .field("key_id", &self.key_id)
+            .field("key_version", &self.key_version)
+            .field("paused", &self.paused)
+            .field("queue_len", &self.queue.len())
+            .field("last_success_at", &self.last_success_at)
+            .field("last_error", &self.last_error)
+            .field("last_retry_at", &self.last_retry_at)
+            .finish()
+    }
 }
 
 impl PersistentState {
@@ -196,6 +216,7 @@ impl CommunityStatus {
     }
 }
 
+#[derive(Clone)]
 pub struct Storage {
     root: PathBuf,
 }
@@ -236,8 +257,16 @@ impl Storage {
             return Ok(fresh);
         }
         let bytes = fs::read(&path).map_err(|e| format!("read state.json: {e}"))?;
-        let state: PersistentState =
+        let mut state: PersistentState =
             serde_json::from_slice(&bytes).map_err(|e| format!("parse state.json: {e}"))?;
+        // Legacy Qt Dial `state.json` omitted `expiresAt`; synthesize a 15-minute
+        // TTL from `issuedAt` so an in-flight enrollment does not immediately expire.
+        if let Some(enrollment) = state.enrollment.as_mut()
+            && enrollment.expires_at == 0
+            && enrollment.issued_at > 0
+        {
+            enrollment.expires_at = enrollment.issued_at + 900;
+        }
         // Validate private key seed matches stored public key.
         let kp = crypto::keypair_from_seed_b64(&state.private_seed)?;
         let derived_pub = crypto::base64url_encode(kp.public_key().as_ref());
@@ -289,6 +318,28 @@ impl Storage {
         }
         Ok(())
     }
+
+    /// Preserve an unparseable `state.json` under `state.json.corrupt.<ts>` so
+    /// recovery never silently destroys pairing credentials.
+    pub fn backup_corrupt_state(&self, ts: i64) -> Option<PathBuf> {
+        let src = self.state_path();
+        if !src.exists() {
+            return None;
+        }
+        let dst = self.root.join(format!("{STATE_FILE}.corrupt.{ts}"));
+        match fs::rename(&src, &dst) {
+            Ok(()) => Some(dst),
+            Err(err) => {
+                tracing::error!(
+                    src = %src.display(),
+                    dst = %dst.display(),
+                    error = %err,
+                    "Failed to back up corrupt Community state.json"
+                );
+                None
+            }
+        }
+    }
 }
 
 fn ensure_private_dir(path: &Path) -> Result<(), String> {
@@ -327,4 +378,36 @@ fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         return Err(format!("atomic write {}: {err}", path.display()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 1. **Customer/Dial regression prevented:** debug logs or panics must
+    ///    never leak the Ed25519 `private_seed`, and a corrupt `state.json`
+    ///    must be backed up rather than silently overwritten.
+    /// 2. **Expected-value source:** `redactor::REDACTED` and `Storage::backup_corrupt_state`.
+    /// 3. **Bug caught:** accidental secret exposure via `Debug` or silent unpairing.
+    #[test]
+    fn debug_redacts_private_seed_and_corrupt_state_is_backed_up() {
+        let state = PersistentState::fresh().expect("fresh state");
+        let seed = state.private_seed.clone();
+        let dbg = format!("{state:?}");
+        assert!(!dbg.contains(&seed));
+        assert!(dbg.contains(redactor::REDACTED));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = Storage::new(dir.path().join("community-upload"));
+        assert!(storage.backup_corrupt_state(12345).is_none());
+
+        storage.ensure_dirs().expect("dirs");
+        fs::write(storage.state_path(), b"{not-json").expect("write corrupt");
+        let backup = storage
+            .backup_corrupt_state(12345)
+            .expect("backup path returned");
+        assert!(backup.ends_with("state.json.corrupt.12345"));
+        assert!(backup.exists());
+        assert!(!storage.state_path().exists());
+    }
 }
