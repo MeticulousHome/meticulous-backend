@@ -1771,4 +1771,20 @@ mod tests {
         assert!(payload["producerGeneration"].as_u64().unwrap_or(0) > 0);
         assert!(payload.get("terminalReason").is_none());
     }
+
+    /// 1. **Customer/Dial regression prevented:** late-joining live viewers
+    ///    must still see the start of a long brew rather than having early
+    ///    samples evicted.
+    /// 2. **Expected-value source:** `push_ring_decimated` and `MAX_RING_SAMPLES`.
+    /// 3. **Bug caught:** evicting t=0 or exceeding `MAX_RING_SAMPLES`.
+    #[test]
+    fn push_ring_decimated_preserves_start_and_bounds_length() {
+        let mut ring = Vec::new();
+        for i in 0..=MAX_RING_SAMPLES {
+            push_ring_decimated(&mut ring, json!({"t": i}));
+        }
+        assert_eq!(ring.len(), MAX_RING_SAMPLES / 2 + 1);
+        assert_eq!(ring.first().unwrap()["t"], json!(0));
+        assert_eq!(ring.last().unwrap()["t"], json!(MAX_RING_SAMPLES));
+    }
 }

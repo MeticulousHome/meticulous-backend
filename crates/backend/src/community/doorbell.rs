@@ -176,3 +176,29 @@ pub async fn run_doorbell(app: Arc<App>) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 1. **Customer/Dial regression prevented:** doorbell logs must never
+    ///    print query tokens or credentials embedded in `COMMUNITY_WAKE_WS_URL`.
+    /// 2. **Expected-value source:** `redact_ws_url` and `redactor::REDACTED`.
+    /// 3. **Bug caught:** leaking `?apikey=`/`?token=` or userinfo at info/warn.
+    #[test]
+    fn redact_ws_url_strips_query_userinfo_and_invalid_urls() {
+        let with_query = redact_ws_url("wss://community.example/ws?token=supersecret");
+        assert!(!with_query.contains("supersecret"));
+        assert!(with_query.starts_with("wss://community.example/ws?"));
+
+        let with_creds = redact_ws_url("wss://user:pass@community.example/ws");
+        assert!(!with_creds.contains("user"));
+        assert!(!with_creds.contains("pass"));
+
+        assert_eq!(
+            redact_ws_url("wss://community.example/ws"),
+            "wss://community.example/ws"
+        );
+        assert_eq!(redact_ws_url("not a url"), redactor::REDACTED);
+    }
+}

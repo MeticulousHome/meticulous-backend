@@ -2138,14 +2138,13 @@ impl PourOverSessionManager {
 
     async fn persist_record_async(&self, app: Arc<App>, record: Value) -> Result<(), String> {
         let app_for_blocking = Arc::clone(&app);
-        let result = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             app_for_blocking
                 .pour_over_session
                 .persist_record_sync(&app_for_blocking, record)
         })
         .await
-        .map_err(|e| format!("pour-over save task failed: {e}"))?;
-        result
+        .map_err(|e| format!("pour-over save task failed: {e}"))?
     }
 
     fn persist_record_sync(&self, app: &App, record: Value) -> Result<(), String> {

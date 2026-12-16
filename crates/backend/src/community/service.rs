@@ -393,18 +393,17 @@ impl CommunityService {
                 .store(false, Ordering::Release);
         }
         let was_active = self.pour_over_tap_active.swap(active, Ordering::Relaxed);
-        if active || was_active {
-            if self
+        if (active || was_active)
+            && self
                 .live_tap_tx
                 .try_send(LiveTapEvent::PourOver(Box::new(snap.clone())))
                 .is_err()
-                && !active
-                && was_active
-            {
-                // Signal live_relay tick to close the pour-over stream even though try_send dropped.
-                self.pour_over_terminal_pending
-                    .store(true, Ordering::Release);
-            }
+            && !active
+            && was_active
+        {
+            // Signal live_relay tick to close the pour-over stream even though try_send dropped.
+            self.pour_over_terminal_pending
+                .store(true, Ordering::Release);
         }
     }
 
@@ -893,6 +892,21 @@ impl CommunityService {
         self.connected.store(true, Ordering::Release);
         rt.persistent.unified_brew_baselined = true;
         rt.persistent.unified_brew_cursor = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_legacy_pour_over_cursor_for_test(&self, cursor: String) {
+        let mut rt = self.runtime.lock();
+        rt.persistent.unified_brew_baselined = false;
+        rt.persistent.unified_brew_cursor = None;
+        rt.persistent.pour_over_history_baselined = true;
+        rt.persistent.pour_over_history_cursor = Some(cursor);
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_pour_over_terminal_pending_for_test(&self) {
+        self.pour_over_terminal_pending
+            .store(true, Ordering::Release);
     }
 
     pub(crate) fn enqueue_new_unified_brews(&self, app: &App) {
@@ -1602,7 +1616,7 @@ impl CommunityService {
         )
     }
 
-    fn should_skip_profile_push(&self, slot_id: &str, key: &str, now: i64) -> bool {
+    pub(super) fn should_skip_profile_push(&self, slot_id: &str, key: &str, now: i64) -> bool {
         let rt = self.runtime.lock();
         let Some(fail) = rt.volatile.profile_push_failures.get(slot_id) else {
             return false;
@@ -1613,7 +1627,7 @@ impl CommunityService {
         fail.permanent_4xx || fail.attempts >= PROFILE_PUSH_MAX_RETRIES || now < fail.next_retry_at
     }
 
-    fn record_profile_push_failure(
+    pub(super) fn record_profile_push_failure(
         &self,
         slot_id: &str,
         key: &str,

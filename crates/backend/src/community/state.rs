@@ -379,3 +379,35 @@ fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 1. **Customer/Dial regression prevented:** debug logs or panics must
+    ///    never leak the Ed25519 `private_seed`, and a corrupt `state.json`
+    ///    must be backed up rather than silently overwritten.
+    /// 2. **Expected-value source:** `redactor::REDACTED` and `Storage::backup_corrupt_state`.
+    /// 3. **Bug caught:** accidental secret exposure via `Debug` or silent unpairing.
+    #[test]
+    fn debug_redacts_private_seed_and_corrupt_state_is_backed_up() {
+        let state = PersistentState::fresh().expect("fresh state");
+        let seed = state.private_seed.clone();
+        let dbg = format!("{state:?}");
+        assert!(!dbg.contains(&seed));
+        assert!(dbg.contains(redactor::REDACTED));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = Storage::new(dir.path().join("community-upload"));
+        assert!(storage.backup_corrupt_state(12345).is_none());
+
+        storage.ensure_dirs().expect("dirs");
+        fs::write(storage.state_path(), b"{not-json").expect("write corrupt");
+        let backup = storage
+            .backup_corrupt_state(12345)
+            .expect("backup path returned");
+        assert!(backup.ends_with("state.json.corrupt.12345"));
+        assert!(backup.exists());
+        assert!(!storage.state_path().exists());
+    }
+}
