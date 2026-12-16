@@ -942,16 +942,11 @@ impl CommunityService {
                     .and_then(|rows| {
                         rows.into_iter()
                             .filter(|entry| {
-                                legacy_espresso_cursor
-                                    .as_deref()
-                                    .is_some_and(|c| {
-                                        entry.brew_type == "espresso"
-                                            && matches_legacy(&entry.file, c)
-                                    })
-                                    || legacy_pour_over_cursor.as_deref().is_some_and(|c| {
-                                        entry.brew_type == "pour_over"
-                                            && matches_legacy(&entry.file, c)
-                                    })
+                                legacy_espresso_cursor.as_deref().is_some_and(|c| {
+                                    entry.brew_type == "espresso" && matches_legacy(&entry.file, c)
+                                }) || legacy_pour_over_cursor.as_deref().is_some_and(|c| {
+                                    entry.brew_type == "pour_over" && matches_legacy(&entry.file, c)
+                                })
                             })
                             .map(|entry| entry.cursor)
                             .min()
@@ -1618,11 +1613,16 @@ impl CommunityService {
         fail.permanent_4xx || fail.attempts >= PROFILE_PUSH_MAX_RETRIES || now < fail.next_retry_at
     }
 
-    fn record_profile_push_failure(&self, slot_id: &str, key: &str, status: Option<u16>, err: &str) {
+    fn record_profile_push_failure(
+        &self,
+        slot_id: &str,
+        key: &str,
+        status: Option<u16>,
+        err: &str,
+    ) {
         let now = unix_now();
-        let is_permanent_4xx = status.is_some_and(|s| {
-            (400..=499).contains(&s) && !matches!(s, 401 | 403 | 408 | 429)
-        });
+        let is_permanent_4xx =
+            status.is_some_and(|s| (400..=499).contains(&s) && !matches!(s, 401 | 403 | 408 | 429));
         let mut rt = self.runtime.lock();
         let prev_attempts = rt
             .volatile

@@ -1110,53 +1110,7 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                     breaker_tripped: Arc::new(AtomicBool::new(false)),
                                 });
                             }
-                            if pour_over.is_some()
-                    && app.community.take_pour_over_terminal_pending()
-                    && let Some(mut finished) = pour_over.take()
-                {
-                    let latest = app.pour_over_session.snapshot();
-                    let lifecycle_state = if latest.stage.eq_ignore_ascii_case("result") {
-                        "completed"
-                    } else {
-                        "aborted"
-                    };
-                    finished.last_state = latest;
-                    finished.seq += 1;
-                    finished.source_observed_at_ms = unix_now_ms();
-                    let ws_topic = finished
-                        .ws_rx
-                        .borrow()
-                        .as_ref()
-                        .filter(|w| w.is_alive())
-                        .map(|w| w.stream_topic.clone());
-                    let (machine_name, serial) = app
-                        .community
-                        .live_relay_credentials(&app)
-                        .await
-                        .map(|(_, _, m, s)| (m, s))
-                        .unwrap_or_else(|| ("Meticulous".into(), None));
-                    let payload = build_pour_over_payload(
-                        &finished,
-                        &machine_name,
-                        serial.as_deref(),
-                        ws_topic.as_deref(),
-                        !finished.ring.is_empty(),
-                        true,
-                        lifecycle_state,
-                        Some("reconciled_inactive_session"),
-                    );
-                    if let Some(ws) = finished.ws_rx.borrow().as_ref() {
-                        ws.try_broadcast(&payload, finished.seq);
-                    }
-                    spawn_priority_http_relay(
-                        app.clone(),
-                        payload,
-                        "pour-over",
-                        finished.session_id.clone(),
-                    );
-                }
-
-                if let Some(relay) = pour_over.as_mut() {
+                            if let Some(relay) = pour_over.as_mut() {
                                 let stage_changed = relay.last_state.stage != snap.stage;
                                 let setup_milestone_changed =
                                     relay.last_state.prep_rig_settled != snap.prep_rig_settled
