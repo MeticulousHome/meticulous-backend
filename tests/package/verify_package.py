@@ -40,9 +40,11 @@ INSTALL_ROOT = Path("opt/meticulous-backend")
 DATA_FILES = [
     "UI_timezones.json",
     "simple_profile.json",
+    "spring_lever_profiles.json",
     "sounds/*",
     "images/default/*.png",
     "images/default/accent_colors.json",
+    "images/spring_lever/*.png",
 ]
 
 BINARY = Path("usr/bin/meticulous-backend")

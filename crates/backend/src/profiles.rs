@@ -201,6 +201,7 @@ struct State {
     known: HashMap<String, Value>,
     changes: Vec<Value>,
     default_images: Vec<String>,
+    spring_lever_images: Vec<String>,
     accent_colors: Map<String, Value>,
     known_images: Vec<String>,
     hover: Hover,
@@ -211,6 +212,7 @@ pub struct ProfileManager {
     profiles_dir: PathBuf,
     images_dir: PathBuf,
     default_images_dir: PathBuf,
+    spring_lever_images_dir: PathBuf,
     config: Arc<ConfigStore>,
     sio: Arc<Sio>,
     profile_events: tokio::sync::broadcast::Sender<crate::unified_profiles::ProfileMutationEvent>,
@@ -222,6 +224,7 @@ impl ProfileManager {
         profiles_dir: PathBuf,
         images_dir: PathBuf,
         default_images_dir: PathBuf,
+        spring_lever_images_dir: PathBuf,
         config: Arc<ConfigStore>,
         sio: Arc<Sio>,
         profile_events: tokio::sync::broadcast::Sender<
@@ -232,6 +235,7 @@ impl ProfileManager {
             profiles_dir,
             images_dir,
             default_images_dir,
+            spring_lever_images_dir,
             config,
             sio,
             profile_events,
@@ -246,6 +250,7 @@ impl ProfileManager {
         }
         self.refresh_image_list();
         app.simple_profile.load();
+        app.spring_lever_profiles.load();
         self.refresh_profile_list(app);
         self.ensure_manual_mode_profile(app);
         self.delete_unused_images();
@@ -801,19 +806,48 @@ impl ProfileManager {
             defaults.push(name);
         }
         tracing::info!("Found {} default images", defaults.len());
+        let mut spring_lever = Vec::new();
+        if self.spring_lever_images_dir.exists() {
+            let mut sl_files: Vec<PathBuf> = std::fs::read_dir(&self.spring_lever_images_dir)
+                .map(|d| d.filter_map(Result::ok).map(|e| e.path()).collect())
+                .unwrap_or_default();
+            sl_files.sort();
+            for path in sl_files {
+                if !path.is_file() {
+                    continue;
+                }
+                let extension = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| format!(".{}", e.to_lowercase()))
+                    .unwrap_or_default();
+                if !IMAGE_EXTENSIONS.contains(&extension.as_str()) {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                let name = format!("{}{extension}", hex::encode(Md5::digest(&bytes)));
+                if let Err(error) = std::fs::write(self.images_dir.join(&name), &bytes) {
+                    tracing::warn!("Could not copy {}: {error}", path.display());
+                }
+                spring_lever.push(name);
+            }
+        }
         let known_images = list_names(&self.images_dir);
         let mut state = self.state.lock();
         if let Some(colors) = accent_colors {
             state.accent_colors = colors;
         }
         state.default_images = defaults;
+        state.spring_lever_images = spring_lever;
         state.known_images = known_images;
     }
 
     /// `_delete_unused_images`.
     pub fn delete_unused_images(&self) {
         tracing::info!("Garbage collecting unused images");
-        let (referenced, known, defaults) = {
+        let (referenced, known, defaults, spring_lever) = {
             let state = self.state.lock();
             let referenced: HashSet<String> = state
                 .known
@@ -825,10 +859,14 @@ impl ProfileManager {
                 referenced,
                 state.known_images.clone(),
                 state.default_images.clone(),
+                state.spring_lever_images.clone(),
             )
         };
         for name in known {
-            if defaults.contains(&name) || referenced.contains(&name) {
+            if defaults.contains(&name)
+                || spring_lever.contains(&name)
+                || referenced.contains(&name)
+            {
                 continue;
             }
             match std::fs::remove_file(self.images_dir.join(&name)) {

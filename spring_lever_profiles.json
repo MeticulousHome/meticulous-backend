@@ -1,0 +1,558 @@
+[
+  {
+    "name": "Classic 9-Bar Spring",
+    "id": "a1e04b10-6c21-4d8a-9101-000000000001",
+    "author": "Meticulous",
+    "author_id": "50e75a28-2b94-400a-bc6b-f4b9e6f3709a",
+    "temperature": 92.5,
+    "final_weight": 40,
+    "display": {
+      "accentColor": "#9C5A2B",
+      "shortDescription": "Spring lever · 8.8→3 bar taper · balanced, syrupy espresso",
+      "description": "Classic 58 mm spring lever curve. Gentle 2.5 bar pre-infusion into an 8.8 bar peak that tapers smoothly with piston travel for syrupy body and sweet balance.",
+      "image": "/api/v1/profile/image/005e0d4be75aa09efc1fdedc1e8558c7.png"
+    },
+    "variables": [],
+    "stages": [
+      {
+        "name": "Pre-infusion",
+        "key": "preinfusion_1",
+        "type": "pressure",
+        "dynamics": {
+          "points": [
+            [
+              0,
+              2.5
+            ]
+          ],
+          "over": "time",
+          "interpolation": "linear"
+        },
+        "exit_triggers": [
+          {
+            "type": "time",
+            "value": 6.0,
+            "relative": true,
+            "comparison": ">="
+          }
+        ],
+        "limits": [
+          {
+            "type": "flow",
+            "value": 6.0
+          }
+        ]
+      },
+      {
+        "name": "Spring Stroke",
+        "key": "spring_2",
+        "type": "pressure",
+        "dynamics": {
+          "points": [
+            [
+              0,
+              8.8
+            ],
+            [
+              10,
+              6.8
+            ],
+            [
+              22,
+              4.6
+            ],
+            [
+              34,
+              3.0
+            ]
+          ],
+          "over": "piston_position",
+          "interpolation": "linear"
+        },
+        "exit_triggers": [
+          {
+            "type": "time",
+            "value": 65,
+            "relative": true,
+            "comparison": ">="
+          }
+        ],
+        "limits": [
+          {
+            "type": "pressure",
+            "value": 11.0
+          },
+          {
+            "type": "flow",
+            "value": 6.5
+          }
+        ]
+      }
+    ],
+    "previous_authors": []
+  },
+  {
+    "name": "Commercial Twin-Spring",
+    "id": "a1e04b10-6c21-4d8a-9101-000000000002",
+    "author": "Meticulous",
+    "author_id": "50e75a28-2b94-400a-bc6b-f4b9e6f3709a",
+    "temperature": 92.0,
+    "final_weight": 38,
+    "display": {
+      "accentColor": "#A45C32",
+      "shortDescription": "Spring lever · 9.5→4.5 bar high-torque · rich, bold body",
+      "description": "High-force twin-spring curve. Starts with a firm 9.5 bar release and holds stronger pressure deeper through the stroke for dense, chocolatey espresso.",
+      "image": "/api/v1/profile/image/ac304ad2b36bb89f046fcdf7031dbd62.png"
+    },
+    "variables": [],
+    "stages": [
+      {
+        "name": "Pre-infusion",
+        "key": "preinfusion_1",
+        "type": "pressure",
+        "dynamics": {
+          "points": [
+            [
+              0,
+              3.2
+            ]
+          ],
+          "over": "time",
+          "interpolation": "linear"
+        },
+        "exit_triggers": [
+          {
+            "type": "time",
+            "value": 9.0,
+            "relative": true,
+            "comparison": ">="
+          }
+        ],
+        "limits": [
+          {
+            "type": "flow",
+            "value": 6.0
+          }
+        ]
+      },
+      {
+        "name": "Spring Stroke",
+        "key": "spring_2",
+        "type": "pressure",
+        "dynamics": {
+          "points": [
+            [
+              0,
+              9.0
+            ],
+            [
+              11,
+              7.2
+            ],
+            [
+              23,
+              5.2
+            ],
+            [
+              35,
+              3.6
+            ]
+          ],
+          "over": "piston_position",
+          "interpolation": "linear"
+        },
+        "exit_triggers": [
+          {
+            "type": "time",
+            "value": 65,
+            "relative": true,
+            "comparison": ">="
+          }
+        ],
+        "limits": [
+          {
+            "type": "pressure",
+            "value": 11.0
+          },
+          {
+            "type": "flow",
+            "value": 6.5
+          }
+        ]
+      }
+    ],
+    "previous_authors": []
+  },
+  {
+    "name": "Light 6-Bar Spring",
+    "id": "a1e04b10-6c21-4d8a-9101-000000000003",
+    "author": "Meticulous",
+    "author_id": "50e75a28-2b94-400a-bc6b-f4b9e6f3709a",
+    "temperature": 93.5,
+    "final_weight": 44,
+    "display": {
+      "accentColor": "#D49A4A",
+      "shortDescription": "Spring lever · 6.5→2.5 bar gentle taper · bright, sweet clarity",
+      "description": "Low-pressure spring lever curve designed for light roasts. Soft 6.5 bar peak tapers gently down to 2.5 bar to reduce channeling and highlight floral clarity.",
+      "image": "/api/v1/profile/image/51d39137ab14bf79b03afb7308fb8dd5.png"
+    },
+    "variables": [],
+    "stages": [
+      {
+        "name": "Pre-infusion",
+        "key": "preinfusion_1",
+        "type": "pressure",
+        "dynamics": {
+          "points": [
+            [
+              0,
+              2.0
+            ]
+          ],
+          "over": "time",
+          "interpolation": "linear"
+        },
+        "exit_triggers": [
+          {
+            "type": "time",
+            "value": 7.0,
+            "relative": true,
+            "comparison": ">="
+          }
+        ],
+        "limits": [
+          {
+            "type": "flow",
+            "value": 6.0
+          }
+        ]
+      },
+      {
+        "name": "Spring Stroke",
+        "key": "spring_2",
+        "type": "pressure",
+        "dynamics": {
+          "points": [
+            [
+              0,
+              6.0
+            ],
+            [
+              12,
+              5.0
+            ],
+            [
+              26,
+              3.6
+            ],
+            [
+              38,
+              2.5
+            ]
+          ],
+          "over": "piston_position",
+          "interpolation": "linear"
+        },
+        "exit_triggers": [
+          {
+            "type": "time",
+            "value": 70,
+            "relative": true,
+            "comparison": ">="
+          }
+        ],
+        "limits": [
+          {
+            "type": "pressure",
+            "value": 11.0
+          },
+          {
+            "type": "flow",
+            "value": 6.5
+          }
+        ]
+      }
+    ],
+    "previous_authors": []
+  },
+  {
+    "name": "Neapolitan Café Lever",
+    "id": "a1e04b10-6c21-4d8a-9101-000000000004",
+    "author": "Meticulous",
+    "author_id": "50e75a28-2b94-400a-bc6b-f4b9e6f3709a",
+    "temperature": 91.0,
+    "final_weight": 34,
+    "display": {
+      "accentColor": "#5C3018",
+      "shortDescription": "Spring lever · 8.5→4.8 bar sustained · thick, creamy crema",
+      "description": "Traditional Italian café spring curve. Long saturation into a steady, slower-decaying 8.5→4.8 bar stroke for velvety texture and classic dark-roast sweetness.",
+      "image": "/api/v1/profile/image/7fba00a87c6260b0841fccc72cc64111.png"
+    },
+    "variables": [],
+    "stages": [
+      {
+        "name": "Pre-infusion",
+        "key": "preinfusion_1",
+        "type": "pressure",
+        "dynamics": {
+          "points": [
+            [
+              0,
+              1.8
+            ]
+          ],
+          "over": "time",
+          "interpolation": "linear"
+        },
+        "exit_triggers": [
+          {
+            "type": "time",
+            "value": 5.0,
+            "relative": true,
+            "comparison": ">="
+          }
+        ],
+        "limits": [
+          {
+            "type": "flow",
+            "value": 6.0
+          }
+        ]
+      },
+      {
+        "name": "Spring Stroke",
+        "key": "spring_2",
+        "type": "pressure",
+        "dynamics": {
+          "points": [
+            [
+              0,
+              9.8
+            ],
+            [
+              8,
+              7.6
+            ],
+            [
+              18,
+              4.8
+            ],
+            [
+              30,
+              2.8
+            ]
+          ],
+          "over": "piston_position",
+          "interpolation": "linear"
+        },
+        "exit_triggers": [
+          {
+            "type": "time",
+            "value": 60,
+            "relative": true,
+            "comparison": ">="
+          }
+        ],
+        "limits": [
+          {
+            "type": "pressure",
+            "value": 11.0
+          },
+          {
+            "type": "flow",
+            "value": 6.5
+          }
+        ]
+      }
+    ],
+    "previous_authors": []
+  },
+  {
+    "name": "Swiss Direct Lever",
+    "id": "a1e04b10-6c21-4d8a-9101-000000000005",
+    "author": "Meticulous",
+    "author_id": "50e75a28-2b94-400a-bc6b-f4b9e6f3709a",
+    "temperature": 92.5,
+    "final_weight": 36,
+    "display": {
+      "accentColor": "#B89B74",
+      "shortDescription": "Direct lever · 5.5→7.8→2.5 bar rise & taper · silky, nuanced",
+      "description": "Emulates a manual direct-lever pull. Pressure builds smoothly from 5.5 to 7.8 bar over the first 4 mm of travel, then tapers gracefully to 2.5 bar.",
+      "image": "/api/v1/profile/image/6da2249106e57c7393c41fce149bce22.png"
+    },
+    "variables": [],
+    "stages": [
+      {
+        "name": "Pre-infusion",
+        "key": "preinfusion_1",
+        "type": "pressure",
+        "dynamics": {
+          "points": [
+            [
+              0,
+              2.0
+            ]
+          ],
+          "over": "time",
+          "interpolation": "linear"
+        },
+        "exit_triggers": [
+          {
+            "type": "time",
+            "value": 6.5,
+            "relative": true,
+            "comparison": ">="
+          }
+        ],
+        "limits": [
+          {
+            "type": "flow",
+            "value": 6.0
+          }
+        ]
+      },
+      {
+        "name": "Spring Stroke",
+        "key": "spring_2",
+        "type": "pressure",
+        "dynamics": {
+          "points": [
+            [
+              0,
+              5.5
+            ],
+            [
+              4,
+              7.8
+            ],
+            [
+              14,
+              6.0
+            ],
+            [
+              26,
+              3.4
+            ],
+            [
+              36,
+              2.2
+            ]
+          ],
+          "over": "piston_position",
+          "interpolation": "linear"
+        },
+        "exit_triggers": [
+          {
+            "type": "time",
+            "value": 65,
+            "relative": true,
+            "comparison": ">="
+          }
+        ],
+        "limits": [
+          {
+            "type": "pressure",
+            "value": 11.0
+          },
+          {
+            "type": "flow",
+            "value": 6.5
+          }
+        ]
+      }
+    ],
+    "previous_authors": []
+  },
+  {
+    "name": "Dual-Stage Progressive",
+    "id": "a1e04b10-6c21-4d8a-9101-000000000006",
+    "author": "Meticulous",
+    "author_id": "50e75a28-2b94-400a-bc6b-f4b9e6f3709a",
+    "temperature": 93.0,
+    "final_weight": 42,
+    "display": {
+      "accentColor": "#F0380F",
+      "shortDescription": "Spring lever · 9→6→2.8 bar two-rate taper · sweet & clean",
+      "description": "Two-stage progressive spring curve. Holds higher pressure early for strong extraction, then relaxes into a softer low-pressure finish for a clean, sweet cup.",
+      "image": "/api/v1/profile/image/c82afc65fad92394db5f99a70597a954.png"
+    },
+    "variables": [],
+    "stages": [
+      {
+        "name": "Pre-infusion",
+        "key": "preinfusion_1",
+        "type": "pressure",
+        "dynamics": {
+          "points": [
+            [
+              0,
+              2.5
+            ]
+          ],
+          "over": "time",
+          "interpolation": "linear"
+        },
+        "exit_triggers": [
+          {
+            "type": "time",
+            "value": 5.5,
+            "relative": true,
+            "comparison": ">="
+          }
+        ],
+        "limits": [
+          {
+            "type": "flow",
+            "value": 6.0
+          }
+        ]
+      },
+      {
+        "name": "Spring Stroke",
+        "key": "spring_2",
+        "type": "pressure",
+        "dynamics": {
+          "points": [
+            [
+              0,
+              9.5
+            ],
+            [
+              7,
+              6.2
+            ],
+            [
+              20,
+              5.4
+            ],
+            [
+              34,
+              4.4
+            ]
+          ],
+          "over": "piston_position",
+          "interpolation": "linear"
+        },
+        "exit_triggers": [
+          {
+            "type": "time",
+            "value": 70,
+            "relative": true,
+            "comparison": ">="
+          }
+        ],
+        "limits": [
+          {
+            "type": "pressure",
+            "value": 11.0
+          },
+          {
+            "type": "flow",
+            "value": 6.5
+          }
+        ]
+      }
+    ],
+    "previous_authors": []
+  }
+]

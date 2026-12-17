@@ -222,6 +222,7 @@ impl Fx {
             )
             .expect("copy accent colors");
             env.paths.default_images = defaults;
+            env.paths.spring_lever_images = user.join("spring-lever-images");
         });
         std::fs::create_dir_all(&app.env.paths.profiles).expect("mkdir profiles");
         app.config
@@ -1687,14 +1688,43 @@ async fn image_route_serves_a_stored_image_and_404s_a_missing_one() {
     );
 }
 
-/// tests/test_api_profiles.py::TestEspressoProfileRoutes::test_defaults_returns_the_bundled_simple_profile
+/// `GET /api/v1/profile/defaults` returns the bundled Simple profile first
+/// followed by the 6 bundled Spring Lever profiles (after the other defaults)
+/// on an unlocked machine, and serves each Spring Lever profile's artwork image.
+/// Factory limited-access mode stays covered by `limited_list_defaults_and_get`.
+/// Regressions prevented: the Dial's '+' Defaults menu would miss the Spring
+/// Lever profiles, reorder them ahead of Simple, or fail to load their artwork.
+/// Expected values: `simple_profile.json` + `spring_lever_profiles.json`.
+/// Catches: missing Spring Lever entries in `/profile/defaults`, wrong order,
+/// or artwork GC deleting unreferenced Spring Lever images on boot.
 #[tokio::test]
-async fn defaults_returns_the_bundled_simple_profile() {
-    let fx = Fx::new();
+async fn defaults_returns_the_bundled_simple_and_spring_lever_profiles() {
+    let (_dir, app) = app_custom(BackendMode::Emulator, |_| {});
+    app.config
+        .set(keys::USER, keys::UPDATE_CHANNEL, json!("stable"));
+    app.profiles.init(&app);
+
+    let mut expected = vec![simple_profile()];
+    let spring_lever: Vec<Value> = serde_json::from_str(
+        &std::fs::read_to_string(repo().join("spring_lever_profiles.json"))
+            .expect("spring_lever_profiles.json"),
+    )
+    .expect("spring lever array");
+    expected.extend(spring_lever.clone());
     assert_eq!(
-        fx.get_json("/profile/defaults").await,
-        json!({"default": [simple_profile()], "community": []})
+        crate::testing::json(&call(&app, Method::GET, "/api/v1/profile/defaults", "").await),
+        json!({"default": expected, "community": []})
     );
+    // Every bundled Spring Lever profile's artwork must be served after init
+    // (and survive delete_unused_images GC even when no user profile references it).
+    for profile in &spring_lever {
+        let img = profile["display"]["image"].as_str().expect("display.image");
+        assert_eq!(
+            call(&app, Method::GET, img, "").await.status_code(),
+            200,
+            "missing artwork at {img}"
+        );
+    }
 }
 
 // --- from_manual -----------------------------------------------------------
