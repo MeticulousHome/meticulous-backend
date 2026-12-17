@@ -23,12 +23,13 @@ aarch64-linux-gnu-objcopy --strip-debug --add-gnu-debuglink="$split/meticulous-b
 
 pkg=$(mktemp -d)
 cp -r debian/. "$pkg/"
-# The database revision the package states, from the source just compiled.
+# The database revisions the package states, from the source just compiled.
 db_revision="$(bash packaging/db-revision.sh)"
-[ -n "$db_revision" ] || { echo "packaging/db-revision.sh printed no database revision" >&2; exit 1; }
+db_revisions="$(bash packaging/db-revision.sh --known)"
+{ [ -n "$db_revision" ] && [ -n "$db_revisions" ]; } || { echo "packaging/db-revision.sh printed no database revision" >&2; exit 1; }
 # shellcheck disable=SC2016  # envsubst takes the variable names literally
-VERSION="$version" ARCH=arm64 DB_REVISION="$db_revision" \
-    envsubst '${VERSION} ${ARCH} ${DB_REVISION}' < debian/DEBIAN/control > "$pkg/DEBIAN/control"
+VERSION="$version" ARCH=arm64 DB_REVISION="$db_revision" DB_REVISIONS="$db_revisions" \
+    envsubst '${VERSION} ${ARCH} ${DB_REVISION} ${DB_REVISIONS}' < debian/DEBIAN/control > "$pkg/DEBIAN/control"
 install -D -m 755 "$split/meticulous-backend" "$pkg/usr/bin/meticulous-backend"
 chmod 755 "$pkg/DEBIAN/postinst" "$pkg/usr/bin/met-config"
 mkdir -p "$pkg/opt/meticulous-venv/bin" "$pkg/opt/meticulous-backend/api/web_ui" \

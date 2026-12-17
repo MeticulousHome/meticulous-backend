@@ -103,6 +103,15 @@ The history database keeps the alembic schema and revision ids of the Python bac
 
 Set `DB_VERSION_REQUIRED` to an earlier revision: at the next boot the backend downgrades the database to it.
 
+An older backend does not know the newer revisions, so it cannot do that for itself. `meticulous-backend migrate-db <revision>` lets the newer one do it before it is replaced:
+
+```bash
+systemctl stop meticulous-backend
+meticulous-backend migrate-db b71d84a4c2ef
+```
+
+It migrates in one transaction, so after a failure or a power cut the database is as it was, and it refuses to run while anything else has the database open. What the older schema has no place for is lost (the columns and tables its `downgrade` drops). The app update installer of meticulous-machine runs it, after a backup, and reads from the control field `Meticulous-Db-Revisions` of the installed package that it can.
+
 ## Packaging and Deploying
 
 ```bash

@@ -64,18 +64,20 @@ RUN if [ -z "$VERSION" ]; then \
 WORKDIR /pkg
 
 # Static debian packaging skeleton with version, architecture and the history
-# database revision filled in. The revision is read here, from the source this
-# image is built from, and not passed in: a build argument could name another
-# revision than the binary in the package needs.
+# database revisions filled in. The revisions are read here, from the source
+# this image is built from, and not passed in: a build argument could name
+# others than the binary in the package knows.
 COPY debian/ /pkg/
-COPY packaging/db-revision.sh crates/history/src/migrate/mod.rs /db-revision/
+COPY packaging/db-revision.sh crates/history/src/migrate/mod.rs \
+    crates/history/src/migrate/revisions.rs /db-revision/
 RUN DB_REVISION="$(bash /db-revision/db-revision.sh /db-revision/mod.rs)" \
-    && if [ -z "$DB_REVISION" ]; then \
+    && DB_REVISIONS="$(bash /db-revision/db-revision.sh --known /db-revision/revisions.rs)" \
+    && if [ -z "$DB_REVISION" ] || [ -z "$DB_REVISIONS" ]; then \
         echo "packaging/db-revision.sh printed no database revision" >&2; \
         exit 1; \
     fi \
-    && export DB_REVISION \
-    && envsubst '${VERSION} ${ARCH} ${DB_REVISION}' < /pkg/DEBIAN/control > /pkg/DEBIAN/control.tmp \
+    && export DB_REVISION DB_REVISIONS \
+    && envsubst '${VERSION} ${ARCH} ${DB_REVISION} ${DB_REVISIONS}' < /pkg/DEBIAN/control > /pkg/DEBIAN/control.tmp \
     && mv /pkg/DEBIAN/control.tmp /pkg/DEBIAN/control
 
 COPY --from=builder /meticulous-backend /pkg/usr/bin/meticulous-backend

@@ -5,12 +5,16 @@
 //! source with the script. It must print `DB_VERSION_REQUIRED` exactly, and
 //! fail when it cannot tell: a wrong revision in the package would let an
 //! installer put a backend on a database it does not fit.
+//!
+//! `--known` prints the chain the field `Meticulous-Db-Revisions` states. The
+//! installer reads from it which of two revisions is the older one, and with
+//! that whether an update has to migrate the database down first.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use history::migrate::DB_VERSION_REQUIRED;
+use history::migrate::{DB_VERSION_REQUIRED, revision_ids};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -177,4 +181,81 @@ fn fails_on_a_missing_file_and_on_extra_arguments() {
     assert!(!output.status.success());
     assert_eq!(stdout(&output), "");
     assert!(stderr(&output).contains("usage:"), "{}", stderr(&output));
+}
+
+#[test]
+fn known_prints_the_chain_of_this_checkout_oldest_first() {
+    let expected = format!("{}\n", revision_ids().join(" "));
+    let elsewhere = tempfile::tempdir().unwrap();
+    let source = repo_root().join("crates/history/src/migrate/revisions.rs");
+    for args in [
+        &[Path::new("--known")][..],
+        &[Path::new("--known"), &source][..],
+    ] {
+        let output = run(elsewhere.path(), args);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(stdout(&output), expected);
+    }
+}
+
+/// A chain read wrong would make the installer take a newer revision for an
+/// older one, or miss that a package can migrate the database at all.
+#[test]
+fn known_fails_when_it_cannot_read_the_whole_chain() {
+    let entry = |id: &str, down: &str| {
+        format!("    Revision {{\n        id: {id},\n        down: {down},\n    }},\n")
+    };
+    let array = |count: usize, entries: &[String]| {
+        format!(
+            "pub const REVISIONS: [Revision; {count}] = [\n{}];\n",
+            entries.concat()
+        )
+    };
+    let first = entry("\"0123456789ab\"", "None");
+    let second = entry("\"ba9876543210\"", "Some(\"0123456789ab\")");
+
+    let known = |content: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("revisions.rs");
+        std::fs::write(&file, content).unwrap();
+        run(dir.path(), &[Path::new("--known"), &file])
+    };
+    let output = known(&array(2, &[first.clone(), second.clone()]));
+    assert_eq!(stdout(&output), "0123456789ab ba9876543210\n");
+
+    for (content, reason) in [
+        (String::new(), "no REVISIONS array"),
+        // Not closed: the file was cut or the layout changed.
+        (
+            array(1, std::slice::from_ref(&first)).replace("];\n", ""),
+            "no REVISIONS array",
+        ),
+        (array(0, &[]), "read 0 revisions"),
+        (
+            array(3, &[first.clone(), second.clone()]),
+            "read 2 revisions",
+        ),
+        (
+            array(2, &[second.clone(), first.clone()]),
+            "does not follow",
+        ),
+        (array(2, &[first.clone(), first.clone()]), "does not follow"),
+        (
+            array(1, &[entry("FIRST", "None")]),
+            "12 character lowercase hex",
+        ),
+        (
+            array(1, &[entry("\"0123456789AB\"", "None")]),
+            "12 character lowercase hex",
+        ),
+    ] {
+        let output = known(&content);
+        assert!(!output.status.success(), "accepted {content:?}");
+        assert_eq!(stdout(&output), "", "printed a chain for {content:?}");
+        assert!(
+            stderr(&output).contains(reason),
+            "stderr for {content:?} does not say {reason:?}: {}",
+            stderr(&output)
+        );
+    }
 }
