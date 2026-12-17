@@ -683,7 +683,11 @@ async fn post_temperature_controls_reject_invalid_values() {
     let r3 = bench
         .post_settings(json!({"boiling_temperature": 70.0}))
         .await;
-    bench.assert_rejected(&r3, 400, "boiling_temperature must be between 85.0 and 102.0 C");
+    bench.assert_rejected(
+        &r3,
+        400,
+        "boiling_temperature must be between 85.0 and 102.0 C",
+    );
 }
 
 #[tokio::test]

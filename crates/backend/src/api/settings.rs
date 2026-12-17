@@ -152,7 +152,10 @@ pub fn validate_screen_brightness(value: f64) -> Result<(), String> {
 pub fn validate_temperature_scale(value: &Value) -> Result<(), String> {
     match value.as_str() {
         Some(v) if config::TEMPERATURE_SCALES.contains(&v) => Ok(()),
-        _ => Err(format!("unsupported temperature scale: {}", python_str(value))),
+        _ => Err(format!(
+            "unsupported temperature scale: {}",
+            python_str(value)
+        )),
     }
 }
 
@@ -382,11 +385,13 @@ async fn post(app: Arc<App>, req: Request) -> Reply {
             keys::TEMPERATURE_SCALE => app
                 .machine
                 .set_temperature_scale(value.as_str().unwrap_or(config::TEMPERATURE_SCALE_CLASSIC)),
-            keys::HEATING_AGGRESSION => app.machine.set_heating_aggression(
-                value.as_str().unwrap_or(config::HEATING_AGGRESSION_TURBO),
-            ),
+            keys::HEATING_AGGRESSION => app
+                .machine
+                .set_heating_aggression(value.as_str().unwrap_or(config::HEATING_AGGRESSION_TURBO)),
             keys::BOILING_TEMPERATURE => app.machine.set_boiling_temperature(
-                value.as_f64().unwrap_or(config::BOILING_TEMPERATURE_DEFAULT),
+                value
+                    .as_f64()
+                    .unwrap_or(config::BOILING_TEMPERATURE_DEFAULT),
             ),
             keys::SHOT_DATA_SHARING => app.shot_sharing.on_setting_changed(&app, &value),
             keys::SCREEN_BRIGHTNESS => {
