@@ -79,10 +79,6 @@
         ],
         "limits": [
           {
-            "type": "pressure",
-            "value": 11.0
-          },
-          {
             "type": "flow",
             "value": 6.5
           }
@@ -170,10 +166,6 @@
           }
         ],
         "limits": [
-          {
-            "type": "pressure",
-            "value": 11.0
-          },
           {
             "type": "flow",
             "value": 6.5
@@ -263,10 +255,6 @@
         ],
         "limits": [
           {
-            "type": "pressure",
-            "value": 11.0
-          },
-          {
             "type": "flow",
             "value": 6.5
           }
@@ -354,10 +342,6 @@
           }
         ],
         "limits": [
-          {
-            "type": "pressure",
-            "value": 11.0
-          },
           {
             "type": "flow",
             "value": 6.5
@@ -451,10 +435,6 @@
         ],
         "limits": [
           {
-            "type": "pressure",
-            "value": 11.0
-          },
-          {
             "type": "flow",
             "value": 6.5
           }
@@ -542,10 +522,6 @@
           }
         ],
         "limits": [
-          {
-            "type": "pressure",
-            "value": 11.0
-          },
           {
             "type": "flow",
             "value": 6.5

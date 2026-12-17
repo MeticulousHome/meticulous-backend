@@ -159,6 +159,35 @@ mod tests {
         }
     }
 
+    /// Regression prevented: the mobile app opens every Spring Lever profile
+    /// with a "Stage might contain unintentional behaviours" warning, and its
+    /// stage editor drops the limit when the user edits the other one.
+    /// Expected value: the app's rule in meticulous-mobile
+    /// `src/utils/getProfileWarnings.ts` (a limit of the stage's own type is
+    /// unsupported; a pressure stage keeps only a flow limit, and the reverse).
+    /// Catches: a template that carries a limit of its stage's own type again,
+    /// such as the 11 bar pressure limit the pressure stages first shipped with.
+    #[test]
+    fn bundled_spring_lever_stages_carry_no_limit_of_their_own_type() {
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let profiles = SpringLeverProfiles::new(repo.join("spring_lever_profiles.json")).get();
+        assert_eq!(profiles.len(), 6);
+        for p in &profiles {
+            for stage in p["stages"].as_array().expect("stages") {
+                let stage_type = stage["type"].as_str().expect("stage type");
+                let limits = stage["limits"].as_array().cloned().unwrap_or_default();
+                assert!(
+                    limits
+                        .iter()
+                        .all(|limit| limit["type"].as_str() != Some(stage_type)),
+                    "{} / {}: a {stage_type} stage must not carry a {stage_type} limit",
+                    p["name"],
+                    stage["name"]
+                );
+            }
+        }
+    }
+
     /// Regressions prevented: a stripped package without `spring_lever_profiles.json`
     /// on disk would drop the Spring Lever defaults, while a malformed override
     /// would be silently hidden.
