@@ -120,6 +120,14 @@ pub struct SensorData {
     /// `kalman_weight` plus its dripping prediction, which ends the shot.
     /// 0.0 from older firmware.
     pub predicted_kalman_weight: PyNum,
+    /// Brew Temperature v4 internal precise brew temperature (degC). `"NaN"` from older firmware.
+    pub precise_temp: PyNum,
+    /// Brew Temperature v4 classic-mapped temperature readout (degC). `"NaN"` from older firmware.
+    pub classic_temp: PyNum,
+    /// Brew Temperature v4 progressive shot-ready ETA (s). `"NaN"` outside heating or on older firmware.
+    pub heating_eta_s: PyNum,
+    /// Brew Temperature v4 ETA confidence in [0, 1]. `"NaN"` outside heating or on older firmware.
+    pub heating_eta_conf: PyNum,
 }
 
 impl Default for SensorData {
@@ -151,6 +159,10 @@ impl Default for SensorData {
             weight_prediction: zero,
             kalman_weight: zero,
             predicted_kalman_weight: zero,
+            precise_temp: PyNum::NanString,
+            classic_temp: PyNum::NanString,
+            heating_eta_s: PyNum::NanString,
+            heating_eta_conf: PyNum::NanString,
         }
     }
 }
@@ -201,6 +213,10 @@ impl SensorData {
             weight_prediction: PyNum::safe_float_with_nan(arg(args, 22)?),
             kalman_weight: optional_reading(args, 23),
             predicted_kalman_weight: optional_reading(args, 24),
+            precise_temp: optional_nan_reading(args, 28),
+            classic_temp: optional_nan_reading(args, 29),
+            heating_eta_s: optional_nan_reading(args, 30),
+            heating_eta_conf: optional_nan_reading(args, 31),
         })
     }
 
@@ -236,6 +252,19 @@ impl SensorData {
         args.push(self.weight_prediction.to_py_string());
         args.push(self.kalman_weight.to_py_string());
         args.push(self.predicted_kalman_weight.to_py_string());
+        let has_neon_v4 = self.precise_temp != PyNum::NanString
+            || self.classic_temp != PyNum::NanString
+            || self.heating_eta_s != PyNum::NanString
+            || self.heating_eta_conf != PyNum::NanString;
+        if has_neon_v4 {
+            args.push("nan".to_string());
+            args.push("0".to_string());
+            args.push("nan".to_string());
+            args.push(self.precise_temp.to_py_string());
+            args.push(self.classic_temp.to_py_string());
+            args.push(self.heating_eta_s.to_py_string());
+            args.push(self.heating_eta_conf.to_py_string());
+        }
         args
     }
 
@@ -267,6 +296,10 @@ impl SensorData {
             ("weight_pred", self.weight_prediction.to_json()),
             ("weight_kalman", self.kalman_weight.to_json()),
             ("weight_pred_kalman", self.predicted_kalman_weight.to_json()),
+            ("t_precise", self.precise_temp.to_json()),
+            ("t_classic", self.classic_temp.to_json()),
+            ("heating_eta_s", self.heating_eta_s.to_json()),
+            ("heating_eta_conf", self.heating_eta_conf.to_json()),
         ])
     }
 
@@ -308,6 +341,10 @@ impl SensorData {
                         field("weight_pred", sensor_reading_type()),
                         field("weight_kalman", sensor_reading_type()),
                         field("weight_pred_kalman", sensor_reading_type()),
+                        field("t_precise", sensor_reading_type()),
+                        field("t_classic", sensor_reading_type()),
+                        field("heating_eta_s", sensor_reading_type()),
+                        field("heating_eta_conf", sensor_reading_type()),
                     ]),
             ),
         )
@@ -322,6 +359,15 @@ fn optional_reading<S: AsRef<str>>(args: &[S], index: usize) -> PyNum {
     match arg(args, index) {
         Some(value) if !value.is_empty() => PyNum::safe_float_with_nan(value),
         _ => PyNum::Float(0.0),
+    }
+}
+
+/// Optional reading where older firmware absence is `"NaN"` rather than 0.0
+/// (e.g. heating ETA, where 0.0 means "ready now").
+fn optional_nan_reading<S: AsRef<str>>(args: &[S], index: usize) -> PyNum {
+    match arg(args, index) {
+        Some(value) if !value.is_empty() => PyNum::safe_float_with_nan(value),
+        _ => PyNum::NanString,
     }
 }
 
@@ -348,6 +394,9 @@ pub struct EspInfo {
     pub tare_behavior: Option<String>,
     pub device_uuid: String,
     pub device_uuid_supported: bool,
+    pub temperature_scale: Option<String>,
+    pub heating_aggression: Option<String>,
+    pub boiling_temperature: Option<f64>,
 }
 
 impl Default for EspInfo {
@@ -366,11 +415,20 @@ impl Default for EspInfo {
             tare_behavior: None,
             device_uuid: String::new(),
             device_uuid_supported: false,
+            temperature_scale: None,
+            heating_aggression: None,
+            boiling_temperature: None,
         }
     }
 }
 
 impl EspInfo {
+    /// True when the firmware reported Brew Temperature v4 controls in `ESPInfo`.
+    pub fn temperature_controls_supported(&self) -> bool {
+        self.temperature_scale.is_some()
+            && self.heating_aggression.is_some()
+            && self.boiling_temperature.is_some()
+    }
     /// `ESPInfo.from_args`: the field count says which firmware generation
     /// sent the line. `None` when fewer than three fields arrive or a float
     /// field does not parse.
@@ -406,7 +464,24 @@ impl EspInfo {
             info.device_uuid = text(11);
             info.device_uuid_supported = true;
             // Firmware that still has the retired disturbance resilience
-            // setting sends it after the UUID: it is ignored.
+            // setting sends a single 13th field after the UUID: ignore it.
+            // Brew Temperature v4 sends 3 fields at indices 12..=14.
+            if n >= 15 {
+                let scale = text(12);
+                let aggr = text(13);
+                if matches!(scale.as_str(), "classic" | "precise")
+                    && matches!(
+                        aggr.as_str(),
+                        "gentle" | "fast" | "turbo" | "smooth" | "high" | "max"
+                    )
+                    && let Some(tb) = float(14)
+                    && tb.is_finite()
+                {
+                    info.temperature_scale = Some(scale);
+                    info.heating_aggression = Some(aggr);
+                    info.boiling_temperature = Some(tb);
+                }
+            }
         } else if n == 11 {
             // The device UUID arrived before tare behaviour existed: an
             // eleventh field that is a UUID is the UUID.
@@ -445,6 +520,15 @@ impl EspInfo {
                 args.push(String::new());
             }
             args.push(self.device_uuid.clone());
+            if let (Some(scale), Some(aggr), Some(tb)) = (
+                &self.temperature_scale,
+                &self.heating_aggression,
+                self.boiling_temperature,
+            ) {
+                args.push(scale.clone());
+                args.push(aggr.clone());
+                args.push(pyfmt::repr_f64(tb));
+            }
         }
         args
     }

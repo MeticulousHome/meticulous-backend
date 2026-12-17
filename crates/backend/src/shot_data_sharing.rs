@@ -66,7 +66,7 @@ fn keep_all(keys: &[&'static str]) -> Schema {
 }
 
 /// `SHARED_SENSOR_FIELDS`.
-pub const SHARED_SENSOR_FIELDS: [&str; 25] = [
+pub const SHARED_SENSOR_FIELDS: [&str; 29] = [
     "external_1",
     "external_2",
     "bar_up",
@@ -92,11 +92,15 @@ pub const SHARED_SENSOR_FIELDS: [&str; 25] = [
     "weight_prediction",
     "kalman_weight",
     "predicted_kalman_weight",
+    "precise_temp",
+    "classic_temp",
+    "heating_eta_s",
+    "heating_eta_conf",
 ];
 
 /// The settings of `SHARED_SHOT_SCHEMA["config"]`: only those that change
 /// how a brew runs.
-pub const SHARED_CONFIG_FIELDS: [&str; 7] = [
+pub const SHARED_CONFIG_FIELDS: [&str; 10] = [
     "auto_purge_after_shot",
     "auto_start_shot",
     "tare_behavior",
@@ -104,6 +108,9 @@ pub const SHARED_CONFIG_FIELDS: [&str; 7] = [
     "heat_on_boot",
     "heating_timeout",
     "allow_stage_skipping",
+    "temperature_scale",
+    "heating_aggression",
+    "boiling_temperature",
 ];
 
 /// `SHARED_SHOT_SCHEMA`: anything not listed is dropped, so a field added to

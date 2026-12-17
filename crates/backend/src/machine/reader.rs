@@ -480,6 +480,17 @@ fn handle_esp_info(app: &Arc<App>, info: esp::EspInfo) {
         other => crate::metconfig::py_repr(&other),
     };
     machine.set_tare_behavior(&tare);
+    if let Value::String(scale) = app.config.get(keys::USER, keys::TEMPERATURE_SCALE) {
+        machine.set_temperature_scale(&scale);
+    }
+    if let Value::String(aggr) = app.config.get(keys::USER, keys::HEATING_AGGRESSION) {
+        machine.set_heating_aggression(&aggr);
+    }
+    let boiling_temp = app
+        .config
+        .get_f64(keys::USER, keys::BOILING_TEMPERATURE)
+        .unwrap_or(crate::config::BOILING_TEMPERATURE_DEFAULT);
+    machine.set_boiling_temperature(boiling_temp);
     machine.sync_device_uuid(app, &info.device_uuid, info.device_uuid_supported);
 
     let assigned = |v: &str| !v.is_empty() && v != "NOT_ASSIGNED";

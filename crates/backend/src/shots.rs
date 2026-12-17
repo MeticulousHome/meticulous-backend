@@ -74,6 +74,10 @@ pub fn sensor_dict(s: &SensorData) -> Value {
         "predicted_kalman_weight".into(),
         s.predicted_kalman_weight.to_json(),
     );
+    map.insert("precise_temp".into(), s.precise_temp.to_json());
+    map.insert("classic_temp".into(), s.classic_temp.to_json());
+    map.insert("heating_eta_s".into(), s.heating_eta_s.to_json());
+    map.insert("heating_eta_conf".into(), s.heating_eta_conf.to_json());
     Value::Object(map)
 }
 

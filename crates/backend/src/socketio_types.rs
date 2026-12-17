@@ -180,6 +180,12 @@ mod tests {
                 .to_string(),
             "Sensors,90.1,91.2,92,93,94,95,85,40,50,10.5,100,5,2.5,1,3,9,0.1,0.2,0.3,0.4,true,40,18.5,inf,nan,"
                 .to_string(),
+            // Brew Temperature v4 fields (precise, classic, heating_eta_s, heating_eta_conf):
+            // finite numbers, NaN, and infinity to exercise every SensorReading union member.
+            "Sensors,90.1,91.2,92,93,94,95,85,40,50,10.5,100,5,2.5,1,3,9,0.1,0.2,0.3,0.4,true,40,18.5,17.2,18.7,nan,0,nan,88.5,92.4,45.0,0.85,"
+                .to_string(),
+            "Sensors,90.1,91.2,92,93,94,95,85,40,50,10.5,100,5,2.5,1,3,9,0.1,0.2,0.3,0.4,true,40,18.5,17.2,18.7,nan,0,nan,inf,inf,inf,inf,"
+                .to_string(),
         ];
         for (i, line) in golden_lines().iter().chain(&extra).enumerate() {
             match esp::classify_line(line) {
