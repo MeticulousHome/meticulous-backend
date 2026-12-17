@@ -57,6 +57,7 @@ mod sio;
 mod smoke_validation;
 mod socketio_types;
 mod sounds;
+mod spring_lever_profiles;
 mod ssh_manager;
 mod system_services;
 #[cfg(test)]

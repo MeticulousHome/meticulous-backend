@@ -168,8 +168,10 @@ def _environment(data_dir: Path, code_root: Path, port: int) -> dict:
         "ISSUE_PATH": data_dir / "etc-issue",
         "METICULOUS_PACKAGE_ROOT": code_root,
         "DEFAULT_IMAGES": code_root / "images" / "default",
+        "SPRING_LEVER_IMAGES": code_root / "images" / "spring_lever",
         "SYSTEM_SOUNDS": code_root / "sounds",
         "SIMPLE_PROFILE": code_root / "simple_profile.json",
+        "SPRING_LEVER_PROFILES": code_root / "spring_lever_profiles.json",
     }
     env = dict(os.environ)
     for key, value in paths.items():

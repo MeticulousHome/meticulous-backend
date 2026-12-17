@@ -20,6 +20,10 @@
 /// `simple_profile.json`, read by [`crate::simple_profile::SimpleProfile`].
 pub const SIMPLE_PROFILE: &str = include_str!("../../../simple_profile.json");
 
+/// `spring_lever_profiles.json`, read by
+/// [`crate::spring_lever_profiles::SpringLeverProfiles`].
+pub const SPRING_LEVER_PROFILES: &str = include_str!("../../../spring_lever_profiles.json");
+
 /// `sounds/default/config.json`: the default sound theme's event to file
 /// map, read by [`crate::sounds::SoundPlayer`].
 pub const DEFAULT_SOUND_THEME: &str = include_str!("../../../sounds/default/config.json");
@@ -67,8 +71,10 @@ mod tests {
                 }
             }
             env.paths.default_images = images;
+            env.paths.spring_lever_images = root.join("images/spring_lever");
             env.paths.system_sounds = root.join("sounds");
             env.paths.simple_profile = root.join("simple_profile.json");
+            env.paths.spring_lever_profiles = root.join("spring_lever_profiles.json");
             env.paths.package_root = root.clone();
         });
         app.profiles.init(&app);

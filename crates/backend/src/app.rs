@@ -37,6 +37,7 @@ use crate::simple_profile::SimpleProfile;
 use crate::sio::Sio;
 use crate::smoke_validation::SmokeValidationManager;
 use crate::sounds::SoundPlayer;
+use crate::spring_lever_profiles::SpringLeverProfiles;
 use crate::ssh_manager::SshManager;
 use crate::system_services::SystemServices;
 use crate::timezone::TimezoneManager;
@@ -59,6 +60,7 @@ pub struct App {
     pub debug_shots: ShotDebugManager,
     pub profiles: ProfileManager,
     pub simple_profile: SimpleProfile,
+    pub spring_lever_profiles: SpringLeverProfiles,
     pub pour_over: PourOverProfileManager,
     pub pour_over_session: crate::pour_over_session::PourOverSessionManager,
     pub history: crate::shot_database::History,
@@ -178,11 +180,14 @@ impl App {
             env.paths.profiles.clone(),
             env.paths.images.clone(),
             env.paths.default_images.clone(),
+            env.paths.spring_lever_images.clone(),
             config.clone(),
             sio.clone(),
             profile_events.clone(),
         );
         let simple_profile = SimpleProfile::new(env.paths.simple_profile.clone());
+        let spring_lever_profiles =
+            SpringLeverProfiles::new(env.paths.spring_lever_profiles.clone());
         let env_paths_pour_over = env.paths.pour_over_profiles.clone();
         let system = &env.paths.system;
         let os_update = Arc::new(OsUpdateStatus::new(sio.clone()));
@@ -268,6 +273,7 @@ impl App {
             debug_shots,
             profiles,
             simple_profile,
+            spring_lever_profiles,
             pour_over: PourOverProfileManager::new(env_paths_pour_over),
             pour_over_session,
             history,
