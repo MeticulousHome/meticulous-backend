@@ -1000,3 +1000,53 @@ impl HeaterTimeoutInfo {
         ])
     }
 }
+
+/// Whether a raw `Sensors` UART line carried any non-finite (`NaN`/`Inf`)
+/// value in the safety-critical motor/pressure fields (`motor_temp`,
+/// `motor_speed`, `motor_power`, `motor_current`, `pressure_sensor`) before
+/// `safe_float` clamped them to `0.0` for Python Socket.IO parity.
+pub fn raw_sensors_line_has_nonfinite_motor_fields(line: &str) -> bool {
+    let body = line
+        .strip_prefix("Sensors,")
+        .or_else(|| line.strip_prefix("Sensors:"))
+        .unwrap_or(line);
+    let replaced = COLOR_SENSOR_REGEX.replace_all(body, ",");
+    let mut fields: Vec<&str> = replaced.split(',').collect();
+    if fields.first() == Some(&"") {
+        fields.remove(0);
+    }
+    // Indices 7 (motor_temp), 10 (motor_speed), 11 (motor_power),
+    // 12 (motor_current), 15 (pressure_sensor).
+    [7usize, 10, 11, 12, 15].into_iter().any(|idx| {
+        fields
+            .get(idx)
+            .and_then(|s| py_float(strip_crlf(s).trim()))
+            .is_some_and(|v| !v.is_finite())
+    })
+}
+
+#[cfg(test)]
+mod raw_sensors_tests {
+    use super::raw_sensors_line_has_nonfinite_motor_fields;
+
+    /// Regression prevented: `SensorData::from_args` clamps `nan`/`inf` motor
+    /// fields to `0.0` for Python Socket.IO parity, which would otherwise mask
+    /// invalid motor power/current/speed from `MotorSafetyGuard`.
+    #[test]
+    fn detects_nonfinite_motor_fields_in_raw_sensors_line() {
+        let clean = "Sensors,25,25,90,90,90,90,90,38,40,32.7,0.5,45.0,2.5,0,0,8.5,0,0,0,0,true,0,0";
+        assert!(!raw_sensors_line_has_nonfinite_motor_fields(clean));
+
+        let nan_power =
+            "Sensors,25,25,90,90,90,90,90,38,40,32.7,0.5,nan,2.5,0,0,8.5,0,0,0,0,true,0,0";
+        assert!(raw_sensors_line_has_nonfinite_motor_fields(nan_power));
+
+        let inf_current =
+            "Sensors,25,25,90,90,90,90,90,38,40,32.7,0.5,45.0,inf,0,0,8.5,0,0,0,0,true,0,0";
+        assert!(raw_sensors_line_has_nonfinite_motor_fields(inf_current));
+
+        let nan_speed =
+            "Sensors,25,25,90,90,90,90,90,38,40,32.7,NaN,45.0,2.5,0,0,8.5,0,0,0,0,true,0,0";
+        assert!(raw_sensors_line_has_nonfinite_motor_fields(nan_speed));
+    }
+}
