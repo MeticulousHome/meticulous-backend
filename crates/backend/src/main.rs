@@ -1,7 +1,9 @@
 //! `meticulous-backend`: the espresso machine's backend service.
 //!
 //! With no arguments it serves (what `/usr/bin/meticulous-backend` started in
-//! the Python package). `met-config` reads and edits the settings file.
+//! the Python package). `met-config` reads and edits the settings file,
+//! `migrate-db` moves the history database of a stopped backend to another
+//! revision.
 
 // The port lands piece by piece: services expose what the pieces still being
 // ported (the machine runtime, the settings API) will call.
@@ -86,6 +88,13 @@ enum Command {
     Serve,
     /// Inspect and modify the configuration (met-config.py).
     MetConfig(metconfig::Args),
+    /// Bring the history database to a revision this backend knows, older or
+    /// newer, while the service is stopped. All or nothing: after a failure
+    /// the database is as it was.
+    MigrateDb {
+        /// The alembic revision id.
+        revision: String,
+    },
     /// Print the HTTP routes, Socket.IO events, payload keys and default
     /// settings as the contract snapshots record them.
     Contract {
@@ -106,6 +115,7 @@ fn main() -> std::process::ExitCode {
             logging::init(&level.to_uppercase());
             metconfig::run(args)
         }
+        Command::MigrateDb { revision } => migrate_db(&revision),
         Command::Contract { typescript: false } => contract(),
         Command::Contract { typescript: true } => match socketio_types::typescript() {
             Ok(text) => {
@@ -174,6 +184,25 @@ fn serve() -> std::process::ExitCode {
             }
         }
     })
+}
+
+/// `meticulous-backend migrate-db`. meticulous-machine's app update installer
+/// runs it before it installs an older backend. It relies on the exit status
+/// and then reads the revision from the database, so the line printed here is
+/// for its log.
+fn migrate_db(revision: &str) -> std::process::ExitCode {
+    logging::init("INFO");
+    let database = env::Env::from_process().paths.database();
+    match history::migrate::migrate_stopped(&database, revision) {
+        Ok(outcome) => {
+            println!("{}: {revision} ({outcome:?})", database.display());
+            std::process::ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("cannot bring {} to {revision}: {error}", database.display());
+            std::process::ExitCode::from(1)
+        }
+    }
 }
 
 /// `meticulous-backend contract`: built from a throwaway environment so it

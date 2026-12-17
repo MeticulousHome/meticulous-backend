@@ -162,8 +162,7 @@ fn history_uuid_upgrade(op: &mut Ops<'_, '_>) -> Result<()> {
     )?;
     // PARITY: history_uuid is NOT NULL without a value for existing rows, so a
     // database with a shot rating fails here (tests/test_db_migrations.py
-    // xfail) and keeps the empty _alembic_tmp_shot_annotation that the first
-    // batch created before pysqlite opened the step's transaction.
+    // xfail) and stays at 0bdd1c635e7a.
     op.batch(
         "shot_annotation",
         &[

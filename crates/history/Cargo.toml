@@ -23,6 +23,7 @@ zstd = "0.13"
 
 [dev-dependencies]
 chrono-tz = "0.10"
+rusqlite = { version = "0.40", features = ["hooks"] }
 tempfile = "3"
 
 [lints]
