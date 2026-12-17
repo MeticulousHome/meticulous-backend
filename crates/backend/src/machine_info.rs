@@ -76,6 +76,7 @@ pub fn machine_info(app: &App) -> Value {
         "pour_over_profile_schema_version".into(),
         if pour_over { json!(1) } else { Value::Null },
     );
+    response.insert("piston_position_profiles_supported".into(), json!(true));
     response.insert(
         "serial".into(),
         app.config.get(keys::SYSTEM, keys::MACHINE_SERIAL_NUMBER),
@@ -101,4 +102,15 @@ pub fn machine_info(app: &App) -> Value {
     };
     response.insert("version_history".into(), history);
     Value::Object(response)
+}
+
+/// Comma-separated capability tokens sent to Community on Cloud Sync polls so
+/// Community can gate profile types (such as `piston_position` spring-lever
+/// profiles) without requiring a local Wi-Fi session first.
+pub fn machine_capabilities_header(app: &App) -> String {
+    if app.pour_over.is_available() {
+        "piston_position_profiles,pour_over_profiles".to_string()
+    } else {
+        "piston_position_profiles".to_string()
+    }
 }

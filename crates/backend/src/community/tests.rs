@@ -64,6 +64,7 @@ struct MockCommunityState {
     live_packets: Vec<Value>,
     live_open_ws_url: Option<String>,
     live_fail_next_http: usize,
+    profile_sync_capabilities: Vec<String>,
     revoked: bool,
 }
 
@@ -141,8 +142,14 @@ async fn start_mock_community(
         .route(
             crypto::PATH_PROFILE_SYNC,
             get(
-                |State(st): State<Arc<Mutex<MockCommunityState>>>| async move {
+                |State(st): State<Arc<Mutex<MockCommunityState>>>, headers: HeaderMap| async move {
                     let mut s = st.lock();
+                    if let Some(caps) = headers
+                        .get(crypto::HEADER_CAPABILITIES)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        s.profile_sync_capabilities.push(caps.to_string());
+                    }
                     let delivery = s.profile_deliveries.pop_front();
                     let active_profile = s.active_profile_from_cloud.take();
                     json_resp(
@@ -460,6 +467,12 @@ async fn enrollment_brew_upload_profile_sync_hover_equipment_and_disconnect_roun
     app.community.step_profile_sync(&app).await;
     {
         let st = mock_state.lock();
+        assert!(
+            st.profile_sync_capabilities
+                .iter()
+                .any(|caps| caps.split(',').any(|tok| tok == "piston_position_profiles")),
+            "profile-sync poll must advertise piston_position_profiles in x-meticulous-capabilities"
+        );
         assert_eq!(st.delivery_reports.len(), 3);
         assert_eq!(st.delivery_reports[0].1["status"], "delivered");
         assert_eq!(st.delivery_reports[1].1["status"], "delivered");

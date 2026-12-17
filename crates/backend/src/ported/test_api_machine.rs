@@ -115,6 +115,7 @@ async fn reports_every_machine_field_from_esp_config_and_image_metadata() {
             "tare_behavior_supported": true,
             "pour_over_profiles_supported": true,
             "pour_over_profile_schema_version": 1,
+            "piston_position_profiles_supported": true,
             "serial": "1234",
             "color": "black",
             "batch_number": "B-07",
@@ -166,6 +167,7 @@ async fn fresh_machine_without_esp_or_image_metadata_reports_empty_defaults() {
             "tare_behavior_supported": false,
             "pour_over_profiles_supported": false,
             "pour_over_profile_schema_version": null,
+            "piston_position_profiles_supported": true,
             "serial": null,
             "color": "",
             "batch_number": "",
@@ -201,6 +203,34 @@ async fn firmware_without_tare_behavior_reports_tare_behavior_unsupported() {
     assert_eq!(machine["firmware"], json!("1.0.0"));
     assert_eq!(machine["mainVoltage"], json!(120.0));
     assert_eq!(machine["tare_behavior_supported"], json!(false));
+}
+
+/// 1. Customer/Dial regression prevented: Community cannot distinguish updated
+///    machines that support Spring Lever (`piston_position`) profiles from
+///    older machines and either blocks updated users or sends unsupported
+///    profiles to older software.
+/// 2. Expected-value source: `GET /api/v1/machine` capability contract and the
+///    `x-meticulous-capabilities` Community Cloud Sync header.
+/// 3. Bug caught: dropping `piston_position_profiles_supported` from
+///    `machine_info` or omitting the capability token from
+///    `machine_capabilities_header`.
+#[tokio::test]
+async fn reports_piston_position_profile_capability_over_http_and_header() {
+    let (_dir, app) = app();
+    machine_on_home_network(&app);
+
+    let before_po = body(&get_machine(&app).await);
+    assert_eq!(before_po["piston_position_profiles_supported"], json!(true));
+    assert_eq!(
+        crate::machine_info::machine_capabilities_header(&app),
+        "piston_position_profiles"
+    );
+
+    app.pour_over.init();
+    assert_eq!(
+        crate::machine_info::machine_capabilities_header(&app),
+        "piston_position_profiles,pour_over_profiles"
+    );
 }
 
 /// Deliberate fix (machine_info.rs): when the network configuration cannot
