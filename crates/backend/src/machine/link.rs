@@ -37,10 +37,12 @@ const FIKA_PINS: [(u32, u32, &str); 4] = [
     (3, 26, "buffer_pin"),
 ];
 
+#[cfg(target_os = "linux")]
 struct FikaPins {
     requests: Vec<(u32, gpiocdev::Request)>,
 }
 
+#[cfg(target_os = "linux")]
 impl FikaPins {
     /// `_requestPins`: every line an output at 0, like a gpiod v1 request
     /// without default values.
@@ -82,10 +84,58 @@ impl FikaPins {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+struct FikaPins;
+
+#[cfg(not(target_os = "linux"))]
+impl FikaPins {
+    fn request() -> Result<FikaPins, String> {
+        Err("GPIO lines are only available on Linux".into())
+    }
+
+    fn set(&self, _alias: &str, _high: bool) {}
+}
+
+enum LinkPort {
+    Serial(serialport::TTYPort),
+    #[cfg(target_os = "macos")]
+    Pty(std::fs::File),
+}
+
+#[cfg(target_os = "macos")]
+struct PtyReader {
+    file: std::fs::File,
+}
+
+#[cfg(target_os = "macos")]
+impl Read for PtyReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::fd::AsFd;
+        let mut fds = [nix::poll::PollFd::new(
+            self.file.as_fd(),
+            nix::poll::PollFlags::POLLIN,
+        )];
+        let timeout =
+            nix::poll::PollTimeout::try_from(READ_TIMEOUT).unwrap_or(nix::poll::PollTimeout::NONE);
+        match nix::poll::poll(&mut fds, timeout) {
+            Ok(0) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "pty read timed out",
+            )),
+            Ok(_) => self.file.read(buf),
+            Err(nix::errno::Errno::EINTR) => Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "pty poll interrupted",
+            )),
+            Err(err) => Err(std::io::Error::from_raw_os_error(err as i32)),
+        }
+    }
+}
+
 pub struct EspLink {
     pub kind: LinkKind,
     pub device: String,
-    port: serialport::TTYPort,
+    port: LinkPort,
     pins: Option<FikaPins>,
     /// The emulator behind an emulated link, which a reset sends to idle.
     pub emulator: Option<std::sync::Arc<super::emulator::EmulatorControl>>,
@@ -104,13 +154,7 @@ impl EspLink {
             LinkKind::Device(path) | LinkKind::Emulator(path) => (path.display().to_string(), None),
         };
         tracing::info!("Testing connect to {device}");
-        let port = serialport::new(&device, BAUDRATE)
-            .timeout(READ_TIMEOUT)
-            .open_native()
-            .map_err(|e| {
-                tracing::info!("Serial Exception raised while trying to connect: {e}");
-                "Couldn't connect to ESP32".to_string()
-            })?;
+        let port = Self::open_port(&kind, &device)?;
         tracing::info!("Successfully connected to {device}");
         tracing::info!("An ESP32 is connected");
         Ok(EspLink {
@@ -122,18 +166,76 @@ impl EspLink {
         })
     }
 
+    fn open_port(kind: &LinkKind, device: &str) -> Result<LinkPort, String> {
+        #[cfg(target_os = "macos")]
+        if matches!(kind, LinkKind::Emulator(_) | LinkKind::Device(_)) {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(device)
+                .map_err(|e| {
+                    tracing::info!("PTY Exception raised while trying to connect: {e}");
+                    "Couldn't connect to ESP32".to_string()
+                })?;
+            // Put PTY slave in raw mode so lines aren't echoed back to the emulator.
+            if let Ok(mut termios) = nix::sys::termios::tcgetattr(&file) {
+                nix::sys::termios::cfmakeraw(&mut termios);
+                let _ = nix::sys::termios::tcsetattr(
+                    &file,
+                    nix::sys::termios::SetArg::TCSANOW,
+                    &termios,
+                );
+            }
+            return Ok(LinkPort::Pty(file));
+        }
+        let _ = kind;
+        let port = serialport::new(device, BAUDRATE)
+            .timeout(READ_TIMEOUT)
+            .open_native()
+            .map_err(|e| {
+                tracing::info!("Serial Exception raised while trying to connect: {e}");
+                "Couldn't connect to ESP32".to_string()
+            })?;
+        Ok(LinkPort::Serial(port))
+    }
+
     /// A second handle on the same port for the reader thread.
-    pub fn reader(&self) -> Result<Box<dyn SerialPort>, String> {
-        self.port.try_clone().map_err(|e| e.to_string())
+    pub fn reader(&self) -> Result<Box<dyn Read + Send>, String> {
+        match &self.port {
+            LinkPort::Serial(port) => port
+                .try_clone()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>)
+                .map_err(|e| e.to_string()),
+            #[cfg(target_os = "macos")]
+            LinkPort::Pty(file) => file
+                .try_clone()
+                .map(|cloned| Box::new(PtyReader { file: cloned }) as Box<dyn Read + Send>)
+                .map_err(|e| e.to_string()),
+        }
     }
 
     pub fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        self.port.write_all(bytes)?;
-        self.port.flush()
+        match &mut self.port {
+            LinkPort::Serial(port) => {
+                port.write_all(bytes)?;
+                port.flush()
+            }
+            #[cfg(target_os = "macos")]
+            LinkPort::Pty(file) => {
+                file.write_all(bytes)?;
+                file.flush()
+            }
+        }
     }
 
     pub fn reset_input_buffer(&mut self) {
-        let _ = self.port.clear(serialport::ClearBuffer::Input);
+        match &mut self.port {
+            LinkPort::Serial(port) => {
+                let _ = port.clear(serialport::ClearBuffer::Input);
+            }
+            #[cfg(target_os = "macos")]
+            LinkPort::Pty(_) => {}
+        }
     }
 
     /// The board-specific reset, optionally into the ROM bootloader.
@@ -152,22 +254,26 @@ impl EspLink {
                     pins.set("io0", false);
                 }
             }
-            (LinkKind::Usb, _) => {
-                // esptool's ClassicReset for the bootloader, HardReset otherwise.
-                if bootloader {
-                    let _ = self.port.write_data_terminal_ready(false);
-                    let _ = self.port.write_request_to_send(true);
-                    std::thread::sleep(Duration::from_millis(100));
-                    let _ = self.port.write_data_terminal_ready(true);
-                    let _ = self.port.write_request_to_send(false);
-                    std::thread::sleep(Duration::from_millis(50));
-                    let _ = self.port.write_data_terminal_ready(false);
-                } else {
-                    let _ = self.port.write_request_to_send(true);
-                    std::thread::sleep(Duration::from_millis(100));
-                    let _ = self.port.write_request_to_send(false);
+            (LinkKind::Usb, _) => match &mut self.port {
+                LinkPort::Serial(port) => {
+                    // esptool's ClassicReset for the bootloader, HardReset otherwise.
+                    if bootloader {
+                        let _ = port.write_data_terminal_ready(false);
+                        let _ = port.write_request_to_send(true);
+                        std::thread::sleep(Duration::from_millis(100));
+                        let _ = port.write_data_terminal_ready(true);
+                        let _ = port.write_request_to_send(false);
+                        std::thread::sleep(Duration::from_millis(50));
+                        let _ = port.write_data_terminal_ready(false);
+                    } else {
+                        let _ = port.write_request_to_send(true);
+                        std::thread::sleep(Duration::from_millis(100));
+                        let _ = port.write_request_to_send(false);
+                    }
                 }
-            }
+                #[cfg(target_os = "macos")]
+                LinkPort::Pty(_) => {}
+            },
             (LinkKind::Emulator(_), _) => {
                 if let Some(control) = &self.emulator {
                     control.reset();
@@ -178,13 +284,23 @@ impl EspLink {
     }
 
     pub fn set_baud_rate(&mut self, baud: u32) {
-        let _ = self.port.set_baud_rate(baud);
+        match &mut self.port {
+            LinkPort::Serial(port) => {
+                let _ = port.set_baud_rate(baud);
+            }
+            #[cfg(target_os = "macos")]
+            LinkPort::Pty(_) => {}
+        }
     }
 
     /// A handle on the port for the flasher, which takes it by value; the
     /// reader is paused while it runs.
     pub fn flash_port(&self) -> Result<serialport::TTYPort, String> {
-        self.port.try_clone_native().map_err(|e| e.to_string())
+        match &self.port {
+            LinkPort::Serial(port) => port.try_clone_native().map_err(|e| e.to_string()),
+            #[cfg(target_os = "macos")]
+            LinkPort::Pty(_) => Err("ESP flashing is not supported on a macOS PTY".into()),
+        }
     }
 }
 
@@ -202,12 +318,12 @@ fn find_usb_device() -> Option<String> {
 
 /// `Machine.ReadLine`: lines out of a byte stream, with a deadline.
 pub struct LineReader {
-    port: Box<dyn SerialPort>,
+    port: Box<dyn Read + Send>,
     buf: Vec<u8>,
 }
 
 impl LineReader {
-    pub fn new(port: Box<dyn SerialPort>) -> LineReader {
+    pub fn new(port: Box<dyn Read + Send>) -> LineReader {
         LineReader {
             port,
             buf: Vec::new(),

@@ -213,6 +213,7 @@ pub struct ProfileManager {
     default_images_dir: PathBuf,
     config: Arc<ConfigStore>,
     sio: Arc<Sio>,
+    profile_events: tokio::sync::broadcast::Sender<crate::unified_profiles::ProfileMutationEvent>,
     state: Mutex<State>,
 }
 
@@ -223,6 +224,9 @@ impl ProfileManager {
         default_images_dir: PathBuf,
         config: Arc<ConfigStore>,
         sio: Arc<Sio>,
+        profile_events: tokio::sync::broadcast::Sender<
+            crate::unified_profiles::ProfileMutationEvent,
+        >,
     ) -> ProfileManager {
         ProfileManager {
             profiles_dir,
@@ -230,6 +234,7 @@ impl ProfileManager {
             default_images_dir,
             config,
             sio,
+            profile_events,
             state: Mutex::new(State::default()),
         }
     }
@@ -291,6 +296,17 @@ impl ProfileManager {
             "profile",
             &profile_event_payload(change, profile_id, change_id, brew_type),
         );
+        let parsed_brew_type = brew_type
+            .and_then(crate::unified_profiles::BrewType::parse)
+            .unwrap_or(crate::unified_profiles::BrewType::Espresso);
+        let _ = self
+            .profile_events
+            .send(crate::unified_profiles::ProfileMutationEvent {
+                change,
+                profile_id: profile_id.map(str::to_string),
+                change_id: change_id.map(str::to_string),
+                brew_type: parsed_brew_type,
+            });
     }
 
     fn set_last_profile(&self, profile: &Value) {

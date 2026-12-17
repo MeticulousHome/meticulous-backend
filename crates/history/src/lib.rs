@@ -22,12 +22,14 @@ mod pydantic;
 pub mod search;
 mod shots;
 mod sqlvalue;
+pub mod unified;
 
 pub use db::{HistoryDb, HistoryPaths};
 pub use error::{Error, Result};
 pub use localtime::LocalZone;
 pub use migrate::{DB_VERSION_REQUIRED, MigrationOutcome};
 pub use search::{SearchOrder, SearchOrderBy, SearchParams};
+pub use unified::{UnifiedBrewEntry, UnifiedBrewRaw};
 
 #[cfg(test)]
 mod tests {
