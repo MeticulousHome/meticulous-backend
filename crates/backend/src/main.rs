@@ -35,6 +35,7 @@ mod machine;
 mod machine_info;
 mod manual_mode;
 mod metconfig;
+mod notification_broker;
 mod notifications;
 mod os_update;
 mod ota;
@@ -256,5 +257,10 @@ fn after_listen(app: &Arc<app::App>) {
         app.wifi.start_in_background();
     }
     tokio::spawn(events::live(app.clone()));
+    if app.notification_broker.is_enabled()
+        && (!app.env.hooks.fake_hardware || app.notification_broker.has_explicit_url())
+    {
+        tokio::spawn(notification_broker::run_worker(app.clone()));
+    }
     app.imager.flash_if_required();
 }

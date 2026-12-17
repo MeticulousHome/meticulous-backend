@@ -90,6 +90,7 @@ pub struct App {
     pub timezone: Arc<TimezoneManager>,
     pub wifi: Arc<WifiManager>,
     pub gatt: Arc<GattServer>,
+    pub notification_broker: Arc<crate::notification_broker::NotificationBrokerService>,
 }
 
 impl App {
@@ -228,6 +229,11 @@ impl App {
         };
         let reports = BugReports::new(ReportsConfig::from_lookup(&env.paths, lookup));
         let shot_sharing = ShotDataSharing::new(SharingTarget::from_lookup(lookup));
+        let notification_broker =
+            Arc::new(crate::notification_broker::NotificationBrokerService::new(
+                &env.paths.config_dir,
+                &lookup,
+            ));
         Arc::new(App {
             env,
             log,
@@ -263,6 +269,7 @@ impl App {
             timezone,
             wifi,
             gatt,
+            notification_broker,
         })
     }
 

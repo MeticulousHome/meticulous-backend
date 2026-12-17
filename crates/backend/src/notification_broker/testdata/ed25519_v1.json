@@ -1,0 +1,115 @@
+{
+  "description": "Cross-language golden test vectors for meticulous-notifications v1 (Ed25519)",
+  "now_unix": 1800000500,
+  "public_keys": {
+    "test-k1": "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w",
+    "test-k2": "gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q",
+    "test-revoked": "7UkoxijRwsbq6QM4kFmVYSlZJzpcY_k2NsFGFKyHN9E"
+  },
+  "revoked_kids": [
+    "test-revoked"
+  ],
+  "vectors": [
+    {
+      "envelope": {
+        "payload": "eyJpZCI6IjAxOWIxZTNhLTdjNGQtN2YyYS04YjExLTllMmM0YTFkMDAwMSIsInRvcGljIjoiY29tcGFuaW9uLmJyb2FkY2FzdCIsImlzc3VlZF9hdCI6MTgwMDAwMDAwMCwiZXhwaXJlc19hdCI6MTgwMDA4NjQwMCwia2luZCI6ImFubm91bmNlbWVudCIsImRlbGl2ZXJ5Ijp7ImluYm94Ijp0cnVlLCJwdXNoIjp0cnVlLCJwcmlvcml0eSI6Im5vcm1hbCJ9LCJ0YXJnZXQiOnt9LCJjb250ZW50Ijp7InRpdGxlIjoiR29sZGVuIFZlY3RvciIsImJvZHkiOiJEZXRlcm1pbmlzdGljIEVkMjU1MTkgdmVyaWZpY2F0aW9uIHRlc3QiLCJhY3Rpb25fdXJsIjoibWV0aWN1bG91czovL3VwZGF0ZXMifSwiZGF0YSI6eyJ2ZXJzaW9uIjoiMS41LjAifX0",
+        "sigs": [
+          {
+            "alg": "ed25519",
+            "kid": "test-k1",
+            "sig": "AOPgLP1-5GnBWx6jwAMyLgbAoWQsEyAR6nLKPxrhsK3heYWXxY79b8gHcGHS6Z_aJYiY8RahY67G2fF231xVBw"
+          }
+        ],
+        "v": 1
+      },
+      "expected_result": "ok",
+      "expected_topic": "companion.broadcast",
+      "name": "valid_single_sig"
+    },
+    {
+      "envelope": {
+        "payload": "eyJpZCI6IjAxOWIxZTNhLTdjNGQtN2YyYS04YjExLTllMmM0YTFkMDAwMSIsInRvcGljIjoiY29tcGFuaW9uLmJyb2FkY2FzdCIsImlzc3VlZF9hdCI6MTgwMDAwMDAwMCwiZXhwaXJlc19hdCI6MTgwMDA4NjQwMCwia2luZCI6ImFubm91bmNlbWVudCIsImRlbGl2ZXJ5Ijp7ImluYm94Ijp0cnVlLCJwdXNoIjp0cnVlLCJwcmlvcml0eSI6Im5vcm1hbCJ9LCJ0YXJnZXQiOnt9LCJjb250ZW50Ijp7InRpdGxlIjoiR29sZGVuIFZlY3RvciIsImJvZHkiOiJEZXRlcm1pbmlzdGljIEVkMjU1MTkgdmVyaWZpY2F0aW9uIHRlc3QiLCJhY3Rpb25fdXJsIjoibWV0aWN1bG91czovL3VwZGF0ZXMifSwiZGF0YSI6eyJ2ZXJzaW9uIjoiMS41LjAifX0",
+        "sigs": [
+          {
+            "alg": "ed25519",
+            "kid": "test-revoked",
+            "sig": "P-fF2sLxHQQkoWBZ6z_efrUPP_tqve72x-M1_BNNjPVgcA4GQ-WZzEV-hoGURIezp3lnrAVKmMpBzSIyj3G0DA"
+          },
+          {
+            "alg": "ed25519",
+            "kid": "test-k2",
+            "sig": "uQxD6ZM2HQJ9uGhCrRCKvnFKWhBDhVeQ6NaPW3gJZXGwwsC16FQaYvK5qesOd6MsQ6ie-5hGArr3UAc34p4ZAw"
+          }
+        ],
+        "v": 1
+      },
+      "expected_result": "ok",
+      "expected_topic": "companion.broadcast",
+      "name": "valid_dual_sig_rotation"
+    },
+    {
+      "envelope": {
+        "payload": "WyJpZCI6IjAxOWIxZTNhLTdjNGQtN2YyYS04YjExLTllMmM0YTFkMDAwMSIsInRvcGljIjoiY29tcGFuaW9uLmJyb2FkY2FzdCIsImlzc3VlZF9hdCI6MTgwMDAwMDAwMCwiZXhwaXJlc19hdCI6MTgwMDA4NjQwMCwia2luZCI6ImFubm91bmNlbWVudCIsImRlbGl2ZXJ5Ijp7ImluYm94Ijp0cnVlLCJwdXNoIjp0cnVlLCJwcmlvcml0eSI6Im5vcm1hbCJ9LCJ0YXJnZXQiOnt9LCJjb250ZW50Ijp7InRpdGxlIjoiR29sZGVuIFZlY3RvciIsImJvZHkiOiJEZXRlcm1pbmlzdGljIEVkMjU1MTkgdmVyaWZpY2F0aW9uIHRlc3QiLCJhY3Rpb25fdXJsIjoibWV0aWN1bG91czovL3VwZGF0ZXMifSwiZGF0YSI6eyJ2ZXJzaW9uIjoiMS41LjAifX0",
+        "sigs": [
+          {
+            "alg": "ed25519",
+            "kid": "test-k1",
+            "sig": "AOPgLP1-5GnBWx6jwAMyLgbAoWQsEyAR6nLKPxrhsK3heYWXxY79b8gHcGHS6Z_aJYiY8RahY67G2fF231xVBw"
+          }
+        ],
+        "v": 1
+      },
+      "expected_result": "invalid_signature",
+      "expected_topic": "companion.broadcast",
+      "name": "invalid_tampered_payload"
+    },
+    {
+      "envelope": {
+        "payload": "eyJpZCI6IjAxOWIxZTNhLTdjNGQtN2YyYS04YjExLTllMmM0YTFkMDAwMSIsInRvcGljIjoiY29tcGFuaW9uLmJyb2FkY2FzdCIsImlzc3VlZF9hdCI6MTgwMDAwMDAwMCwiZXhwaXJlc19hdCI6MTgwMDA4NjQwMCwia2luZCI6ImFubm91bmNlbWVudCIsImRlbGl2ZXJ5Ijp7ImluYm94Ijp0cnVlLCJwdXNoIjp0cnVlLCJwcmlvcml0eSI6Im5vcm1hbCJ9LCJ0YXJnZXQiOnt9LCJjb250ZW50Ijp7InRpdGxlIjoiR29sZGVuIFZlY3RvciIsImJvZHkiOiJEZXRlcm1pbmlzdGljIEVkMjU1MTkgdmVyaWZpY2F0aW9uIHRlc3QiLCJhY3Rpb25fdXJsIjoibWV0aWN1bG91czovL3VwZGF0ZXMifSwiZGF0YSI6eyJ2ZXJzaW9uIjoiMS41LjAifX0",
+        "sigs": [
+          {
+            "alg": "ed25519",
+            "kid": "test-k1",
+            "sig": "AOPgLP1-5GnBWx6jwAMyLgbAoWQsEyAR6nLKPxrhsK3heYWXxY79b8gHcGHS6Z_aJYiY8RahY67G2fF231xVBw"
+          }
+        ],
+        "v": 1
+      },
+      "expected_result": "topic_mismatch",
+      "expected_topic": "machines.broadcast",
+      "name": "invalid_wrong_topic"
+    },
+    {
+      "envelope": {
+        "payload": "eyJpZCI6IjAxOWIxZTNhLTdjNGQtN2YyYS04YjExLTllMmM0YTFkMDAwMSIsInRvcGljIjoibWFjaGluZXMuYnJvYWRjYXN0IiwiaXNzdWVkX2F0IjoxODAwMDAwMDAwLCJleHBpcmVzX2F0IjoxODAwMDAwMTAwLCJraW5kIjoiYW5ub3VuY2VtZW50IiwiZGVsaXZlcnkiOnsiaW5ib3giOnRydWUsInB1c2giOnRydWUsInByaW9yaXR5Ijoibm9ybWFsIn0sInRhcmdldCI6e30sImNvbnRlbnQiOnsidGl0bGUiOiJHb2xkZW4gVmVjdG9yIiwiYm9keSI6IkRldGVybWluaXN0aWMgRWQyNTUxOSB2ZXJpZmljYXRpb24gdGVzdCIsImFjdGlvbl91cmwiOiJtZXRpY3Vsb3VzOi8vdXBkYXRlcyJ9LCJkYXRhIjp7InZlcnNpb24iOiIxLjUuMCJ9fQ",
+        "sigs": [
+          {
+            "alg": "ed25519",
+            "kid": "test-k1",
+            "sig": "earXTVLu0JVRdhLWnLZYxnIOODADF2l8CvF4sIJZqmgMN8PlY8rCqUZAPNltQ_ZUhooKL4Pcrh2tYvjQ4lcxAA"
+          }
+        ],
+        "v": 1
+      },
+      "expected_result": "expired",
+      "expected_topic": "machines.broadcast",
+      "name": "invalid_expired"
+    },
+    {
+      "envelope": {
+        "payload": "eyJpZCI6IjAxOWIxZTNhLTdjNGQtN2YyYS04YjExLTllMmM0YTFkMDAwMSIsInRvcGljIjoiY29tcGFuaW9uLmJyb2FkY2FzdCIsImlzc3VlZF9hdCI6MTgwMDAwMDAwMCwiZXhwaXJlc19hdCI6MTgwMDA4NjQwMCwia2luZCI6ImFubm91bmNlbWVudCIsImRlbGl2ZXJ5Ijp7ImluYm94Ijp0cnVlLCJwdXNoIjp0cnVlLCJwcmlvcml0eSI6Im5vcm1hbCJ9LCJ0YXJnZXQiOnt9LCJjb250ZW50Ijp7InRpdGxlIjoiR29sZGVuIFZlY3RvciIsImJvZHkiOiJEZXRlcm1pbmlzdGljIEVkMjU1MTkgdmVyaWZpY2F0aW9uIHRlc3QiLCJhY3Rpb25fdXJsIjoibWV0aWN1bG91czovL3VwZGF0ZXMifSwiZGF0YSI6eyJ2ZXJzaW9uIjoiMS41LjAifX0",
+        "sigs": [
+          {
+            "alg": "ed25519",
+            "kid": "test-revoked",
+            "sig": "P-fF2sLxHQQkoWBZ6z_efrUPP_tqve72x-M1_BNNjPVgcA4GQ-WZzEV-hoGURIezp3lnrAVKmMpBzSIyj3G0DA"
+          }
+        ],
+        "v": 1
+      },
+      "expected_result": "revoked_key",
+      "expected_topic": "companion.broadcast",
+      "name": "invalid_revoked_kid"
+    }
+  ]
+}
