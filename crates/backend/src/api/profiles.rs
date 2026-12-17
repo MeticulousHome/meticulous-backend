@@ -308,6 +308,9 @@ async fn load_by_id(app: Arc<App>, req: Request) -> Reply {
                 400,
                 json!({"status": "error", "error": format!("JSON validation error: {message}")}),
             ),
+            Some(Err(ProfileError::UnsupportedFirmware(message))) => {
+                error(400, json!({"status": "error", "error": message}))
+            }
             // PARITY: other errors are uncaught on this path in Python.
             _ => Reply::error(Kind::Base, 500, &req),
         };
@@ -335,6 +338,9 @@ async fn load_by_id(app: Arc<App>, req: Request) -> Reply {
             400,
             json!({"status": "error", "error": format!("JSON validation error: {message}")}),
         ),
+        Some(Err(ProfileError::UnsupportedFirmware(message))) => {
+            error(400, json!({"status": "error", "error": message}))
+        }
         Some(Err(e)) => {
             tracing::warn!("Failed to execute profile in place: {e}");
             error(
@@ -383,6 +389,9 @@ async fn load_posted(app: Arc<App>, req: Request) -> Reply {
             400,
             json!({"status": "error", "error": format!("variable error: {class}:{message}")}),
         ),
+        Some(Err(ProfileError::UnsupportedFirmware(message))) => {
+            error(400, json!({"status": "error", "error": message}))
+        }
         Some(Err(e)) => {
             tracing::warn!("Failed to execute profile in place: {e}");
             error(
@@ -413,16 +422,51 @@ async fn legacy(app: Arc<App>, req: Request) -> Reply {
             );
         }
     };
+    // Never allow the legacy raw-upload route to bypass displacement safety
+    // validation, firmware version gating, or active motor/pressure interlocks.
+    if profile::uses_piston_position_dynamics(&data) {
+        if app
+            .alarms
+            .end_time(crate::alarms::AlarmType::MotorStressed)
+            .is_some()
+            || app.machine.is_over_pressure_active()
+        {
+            return error(
+                400,
+                json!({"status": "error", "error": "refused legacy displacement upload while safety interlock is active"}),
+            );
+        }
+        if let Err(err) = profile::validate_displacement_stages(&data) {
+            return error(
+                400,
+                json!({"status": "error", "error": format!("JSON validation error: {err}")}),
+            );
+        }
+        if !esp::supports_piston_position_dynamics(app.machine.firmware_running().as_ref()) {
+            let message = format!(
+                "Displacement-based profiles require EspressoFirmware >= {} (running {}). Update firmware before loading this profile.",
+                esp::MIN_PISTON_POSITION_FIRMWARE,
+                app.machine.firmware_running_label()
+            );
+            return error(400, json!({"status": "error", "error": message}));
+        }
+    }
     let sent = data.clone();
-    blocking({
+    let transmitted = blocking({
         let app = app.clone();
         move || {
             app.profiles
                 .remember_last_profile(&crate::profiles::legacy_dummy_profile());
-            app.machine.send_json_with_hash(&app, &sent);
+            app.machine.send_json_with_hash(&app, &sent)
         }
     })
     .await;
+    if transmitted != Some(true) {
+        return error(
+            400,
+            json!({"status": "error", "error": "failed to load profile to ESP32"}),
+        );
+    }
     let missing = ["name", "id"].into_iter().find(|k| data.get(*k).is_none());
     match missing {
         Some(key) => error(
@@ -530,5 +574,219 @@ mod tests {
             parse_profile_body(b""),
             Err("Expecting value: line 1 column 1 (char 0)".into())
         );
+    }
+
+    fn spring_lever_profile(points: Value) -> Value {
+        json!({
+            "name": "Commercial Twin-Spring",
+            "id": "c8f20e10-91a4-4f88-a7b2-5019e7c30101",
+            "author": "Meticulous",
+            "author_id": "50e75a28-2b94-400a-bc6b-f4b9e6f3709a",
+            "temperature": 92,
+            "final_weight": 38,
+            "display": {},
+            "variables": [
+                {"name": "Spring Stroke", "key": "stroke_end", "type": "piston_position", "value": 35}
+            ],
+            "stages": [
+                {
+                    "name": "Spring Stroke",
+                    "key": "spring_1",
+                    "type": "pressure",
+                    "dynamics": {
+                        "points": points,
+                        "over": "piston_position",
+                        "interpolation": "linear"
+                    },
+                    "exit_triggers": [
+                        {"type": "time", "value": 65, "relative": true, "comparison": ">="}
+                    ],
+                    "limits": [
+                        {"type": "pressure", "value": 11.0},
+                        {"type": "flow", "value": 6.5}
+                    ]
+                }
+            ]
+        })
+    }
+
+    /// Regression prevented: streaming an `over: "piston_position"` profile to an
+    /// older ESP32 firmware that does not implement displacement curves would let it
+    /// misinterpret displacement points as time. Users must still be able to save
+    /// the profile, while loading is refused with a user notification and zero UART
+    /// writes until firmware >= `esp::MIN_PISTON_POSITION_FIRMWARE` is running.
+    #[tokio::test]
+    async fn displacement_profile_saves_before_fw_update_and_gates_load() {
+        let (_dir, app) = crate::testing::app();
+        std::fs::create_dir_all(&app.env.paths.profiles).expect("mkdir profiles");
+        std::fs::create_dir_all(&app.env.paths.images).expect("mkdir images");
+        let profile = spring_lever_profile(json!([[0, 9.0], ["$stroke_end", 3.6]]));
+        let id = profile["id"].as_str().expect("id");
+
+        // Older firmware running on ESP32 (`0.2.24` < `MIN_PISTON_POSITION_FIRMWARE`).
+        app.machine.state.lock().firmware_running =
+            esp::parse_version_string(Some("0.2.24-251-gd519a85"));
+
+        // Saving succeeds even before firmware upgrade so profiles can sync/edit offline.
+        let save_reply = crate::testing::call(
+            &app,
+            http::Method::POST,
+            "/api/v1/profile/save",
+            profile.to_string(),
+        )
+        .await;
+        assert_eq!(save_reply.status_code(), 200);
+
+        // Loading by body and by id must both be refused with 400 and zero UART writes.
+        let load_body = crate::testing::call(
+            &app,
+            http::Method::POST,
+            "/api/v1/profile/load",
+            profile.to_string(),
+        )
+        .await;
+        assert_eq!(load_body.status_code(), 400);
+        let err_text = crate::testing::json(&load_body)["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(err_text.contains(esp::MIN_PISTON_POSITION_FIRMWARE));
+        assert!(app.machine.uart_writes.lock().is_empty());
+        assert!(app.profiles.last_profile().is_none());
+
+        let load_id = crate::testing::call(
+            &app,
+            http::Method::GET,
+            &format!("/api/v1/profile/load/{id}"),
+            "",
+        )
+        .await;
+        assert_eq!(load_id.status_code(), 400);
+        let load_id_err = crate::testing::json(&load_id)["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(load_id_err.contains(esp::MIN_PISTON_POSITION_FIRMWARE));
+        assert!(app.machine.uart_writes.lock().is_empty());
+
+        // Hyphenated pre-release (`0.2.24-rc1`) is rejected and error preserves full label.
+        app.machine.state.lock().firmware_running = esp::parse_version_string(Some("0.2.24-rc1"));
+        let load_rc = crate::testing::call(
+            &app,
+            http::Method::GET,
+            &format!("/api/v1/profile/load/{id}"),
+            "",
+        )
+        .await;
+        assert_eq!(load_rc.status_code(), 400);
+        let rc_err = crate::testing::json(&load_rc)["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(rc_err.contains("0.2.24-rc1"));
+        assert!(app.machine.uart_writes.lock().is_empty());
+
+        // Legacy raw-upload route must ALSO reject pre-resolved numeric displacement
+        // curves on `0.2.24-rc1` (specifically hitting the legacy firmware gate, not
+        // raw-point parsing) as well as unsafe inverted numeric curves.
+        app.config.set(
+            crate::config::keys::USER,
+            crate::config::keys::ALLOW_LEGACY_JSON,
+            json!(true),
+        );
+        let numeric_legacy = spring_lever_profile(json!([[0, 9.0], [35, 3.6]]));
+        let legacy_rc = crate::testing::call(
+            &app,
+            http::Method::POST,
+            "/api/v1/profile/legacy",
+            numeric_legacy.to_string(),
+        )
+        .await;
+        assert_eq!(legacy_rc.status_code(), 400);
+        let legacy_rc_err = crate::testing::json(&legacy_rc)["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(legacy_rc_err.contains(esp::MIN_PISTON_POSITION_FIRMWARE));
+        assert!(legacy_rc_err.contains("0.2.24-rc1"));
+        assert!(app.machine.uart_writes.lock().is_empty());
+
+        let inverted_legacy = spring_lever_profile(json!([[40, 9.0], [5, 3.6]]));
+        let legacy_inv = crate::testing::call(
+            &app,
+            http::Method::POST,
+            "/api/v1/profile/legacy",
+            inverted_legacy.to_string(),
+        )
+        .await;
+        assert_eq!(legacy_inv.status_code(), 400);
+        let legacy_inv_err = crate::testing::json(&legacy_inv)["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(legacy_inv_err.contains("strictly increasing"));
+        assert!(app.machine.uart_writes.lock().is_empty());
+
+        // Once firmware meets MIN_PISTON_POSITION_FIRMWARE, loading streams one
+        // exact hashed upload frame to UART.
+        app.machine.state.lock().firmware_running =
+            esp::parse_version_string(Some("0.2.24-546-g8c7eded7"));
+        let load_ok = crate::testing::call(
+            &app,
+            http::Method::GET,
+            &format!("/api/v1/profile/load/{id}"),
+            "",
+        )
+        .await;
+        assert_eq!(load_ok.status_code(), 200);
+        let writes = app.machine.uart_writes.lock().clone();
+        assert_eq!(writes.len(), 1);
+        let written = String::from_utf8_lossy(&writes[0]).to_string();
+        assert!(written.starts_with("hash,"));
+        assert!(written.contains("\x03json\n"));
+        assert!(written.contains("\"over\": \"piston_position\""));
+        assert!(written.contains("[35, 3.6]"));
+    }
+
+    /// Regression prevented: saving or loading an unsafe inverted displacement curve
+    /// (`[[70, 9.0], [10, 3.0]]`) through the HTTP API must be rejected with 400
+    /// `JSON validation error: ...` and never written to the ESP32.
+    #[tokio::test]
+    async fn save_and_load_reject_inverted_displacement_curve() {
+        let (_dir, app) = crate::testing::app();
+        std::fs::create_dir_all(&app.env.paths.profiles).expect("mkdir profiles");
+        std::fs::create_dir_all(&app.env.paths.images).expect("mkdir images");
+        app.machine.state.lock().firmware_running = esp::parse_version_string(Some("0.3.0"));
+        let inverted = spring_lever_profile(json!([[70, 9.0], [10, 3.0]]));
+
+        let save_reply = crate::testing::call(
+            &app,
+            http::Method::POST,
+            "/api/v1/profile/save",
+            inverted.to_string(),
+        )
+        .await;
+        assert_eq!(save_reply.status_code(), 400);
+        let save_err = crate::testing::json(&save_reply)["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(save_err.starts_with("JSON validation error:"));
+        assert!(save_err.contains("strictly increasing"));
+
+        let load_reply = crate::testing::call(
+            &app,
+            http::Method::POST,
+            "/api/v1/profile/load",
+            inverted.to_string(),
+        )
+        .await;
+        assert_eq!(load_reply.status_code(), 400);
+        let load_err = crate::testing::json(&load_reply)["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(load_err.contains("strictly increasing"));
+        assert!(app.machine.uart_writes.lock().is_empty());
     }
 }

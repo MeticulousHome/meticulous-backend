@@ -13,6 +13,7 @@
 //! Python bugs that clients can observe are kept and marked `PARITY:`.
 
 pub mod converter;
+pub mod displacement;
 pub mod manual_mode;
 pub mod manual_program;
 pub mod pour_over;
@@ -25,6 +26,12 @@ pub mod pyround;
 pub mod schema;
 
 pub use converter::ReferenceIds;
+pub use displacement::{
+    DisplacementValidationError, MAX_DISPLACEMENT_FINAL_WEIGHT_G, MAX_DISPLACEMENT_FLOW,
+    MAX_DISPLACEMENT_MM, MAX_DISPLACEMENT_POWER, MAX_DISPLACEMENT_PRESSURE,
+    MAX_POWER_DISPLACEMENT_TIMEOUT_S, MAX_TOTAL_DISPLACEMENT_TIMEOUT_S, MIN_DISPLACEMENT_STEP_MM,
+    MIN_EFFECTIVE_LIMIT, uses_piston_position_dynamics, validate_displacement_stages,
+};
 pub use manual_mode::{
     LocalDateTime, ManualShotEnv, ManualShotError, build_profile_from_manual_shot,
     manual_shot_search_ids, pick_manual_shot,

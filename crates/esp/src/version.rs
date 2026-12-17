@@ -302,6 +302,53 @@ impl FirmwareVersion {
     }
 }
 
+/// Minimum ESP32 firmware version that executes `dynamics.over == "piston_position"`
+/// profiles (displacement-driven curves with active pressure/flow limits).
+/// Older firmware must not receive displacement curves.
+pub const MIN_PISTON_POSITION_FIRMWARE: &str = "0.2.24-319";
+
+const MIN_PISTON_POSITION_RELEASE: &str = "0.2.24";
+const MIN_PISTON_POSITION_EXTRA_COMMITS: u64 = 319;
+
+static MIN_PISTON_POSITION_VERSION: LazyLock<Pep440Version> = LazyLock::new(|| {
+    Pep440Version::parse(MIN_PISTON_POSITION_RELEASE)
+        .expect("MIN_PISTON_POSITION_RELEASE is a valid PEP 440 version")
+});
+
+/// Whether a running ESP32 firmware version supports `over: "piston_position"` dynamics.
+/// Returns `false` when the version is unknown (`None`), below [`MIN_PISTON_POSITION_FIRMWARE`],
+/// or a pre-release of `0.2.24` (e.g. `0.2.24-rc1`).
+pub fn supports_piston_position_dynamics(running: Option<&FirmwareVersion>) -> bool {
+    let Some(version) = running else {
+        return false;
+    };
+    if version.release > *MIN_PISTON_POSITION_VERSION {
+        return true;
+    }
+    if version.release < *MIN_PISTON_POSITION_VERSION {
+        return false;
+    }
+    // `version.release == 0.2.24`: require a `git describe` post-release commit
+    // count >= `MIN_PISTON_POSITION_EXTRA_COMMITS` (rejects bare `0.2.24`,
+    // earlier `0.2.24-<n>` builds, and hyphenated pre-releases like `0.2.24-rc1`).
+    match &version.extra_commits {
+        ExtraCommits::Default => false,
+        ExtraCommits::Text(commits) => {
+            !commits.is_empty()
+                && commits.chars().all(|c| c.is_ascii_digit())
+                && commits
+                    .parse::<u64>()
+                    .is_ok_and(|n| n >= MIN_PISTON_POSITION_EXTRA_COMMITS)
+        }
+    }
+}
+
+/// Convenience check on a raw firmware version string (such as `EspInfo.firmware_v`).
+pub fn supports_piston_position_firmware_str(version_str: Option<&str>) -> bool {
+    let parsed = parse_version_string(version_str);
+    supports_piston_position_dynamics(parsed.as_ref())
+}
+
 /// `Machine._parseVersionString`: `git describe`-style text split on `-`
 /// into release, extra commits, sha and modifier. `None` for `None`, the
 /// empty string, or a release that is not PEP 440 (Python logs a warning).
@@ -456,6 +503,39 @@ mod tests {
             parse_version_string(Some("1.2.3")),
             parse_version_string(Some("1.2.3-0"))
         );
+    }
+
+    /// Protects older ESP32 firmware from receiving `over: "piston_position"` profiles
+    /// that it does not support.
+    /// Expected threshold: `MIN_PISTON_POSITION_FIRMWARE` (`0.2.24-319`).
+    #[test]
+    fn piston_position_firmware_gate_checks_minimum_release() {
+        assert!(!supports_piston_position_dynamics(None));
+        assert!(!supports_piston_position_firmware_str(None));
+        assert!(!supports_piston_position_firmware_str(Some("")));
+        assert!(!supports_piston_position_firmware_str(Some("dirty")));
+        assert!(!supports_piston_position_firmware_str(Some("0.0.0")));
+        assert!(!supports_piston_position_firmware_str(Some("0.2.23")));
+        assert!(!supports_piston_position_firmware_str(Some("0.2.24")));
+        assert!(!supports_piston_position_firmware_str(Some("0.2.24rc1")));
+        assert!(!supports_piston_position_firmware_str(Some("0.2.24-rc1")));
+        assert!(!supports_piston_position_firmware_str(Some("0.2.24-dev1")));
+        assert!(!supports_piston_position_firmware_str(Some(
+            "0.2.24-251-gd519a85"
+        )));
+        assert!(!supports_piston_position_firmware_str(Some(
+            "0.2.24-318-gabcdef0"
+        )));
+
+        assert!(supports_piston_position_firmware_str(Some(
+            "0.2.24-319-gb0c7e15c"
+        )));
+        assert!(supports_piston_position_firmware_str(Some(
+            "0.2.24-546-g8c7eded7"
+        )));
+        assert!(supports_piston_position_firmware_str(Some("0.2.25")));
+        assert!(supports_piston_position_firmware_str(Some("0.3.0")));
+        assert!(supports_piston_position_firmware_str(Some("1.0.0")));
     }
 }
 

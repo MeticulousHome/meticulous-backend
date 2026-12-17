@@ -237,6 +237,13 @@ fn point_x_type(stage: &Value) -> Result<Value, Raised> {
     let over = getitem_str(getitem_str(stage, "dynamics")?, "over")?;
     check_hashable(over)?;
     Ok(match over {
+        // Deliberate fix: Python looked `over` up as a key on `stage`
+        // (`stage.get(stage["dynamics"]["over"], "time")`), which made
+        // `$piston_position` variables fail as X coordinates on displacement
+        // stages. Resolve `piston_position` directly; keep the legacy fallback
+        // for other `over` values so existing Python-parity goldens stay
+        // unchanged.
+        Value::String(key) if key == "piston_position" => Value::String("piston_position".into()),
         Value::String(key) => stage
             .get(key)
             .cloned()

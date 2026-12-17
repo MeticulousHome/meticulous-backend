@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 use serde_json::{Map, Value, json};
 
 use crate::converter::ReferenceIds;
+use crate::displacement::{DisplacementValidationError, validate_displacement_stages};
 use crate::manual_program::{ProgramError, ProgramSettings, build_manual_program};
 use crate::preprocessor::{PreprocessError, process_variables};
 use crate::pynum::{float_value, py_eq};
@@ -81,6 +82,9 @@ pub enum ProfileError {
     /// `jsonschema.validate` raised this `best_match` error.
     #[error("{}", .0.message)]
     Schema(Box<ValidationError>),
+    /// A displacement-driven (`over: "piston_position"`) stage violated safety bounds.
+    #[error("{0}")]
+    Displacement(DisplacementValidationError),
     /// `build_manual_program` failed.
     #[error("{0}")]
     Program(ProgramError),
@@ -92,15 +96,16 @@ impl ProfileError {
         match self {
             ProfileError::Preprocess(err) => err.class_name(),
             ProfileError::MissingId => "KeyError",
-            ProfileError::Schema(_) => "ValidationError",
+            ProfileError::Schema(_) | ProfileError::Displacement(_) => "ValidationError",
             ProfileError::Program(err) => err.class_name(),
         }
     }
 
-    /// `JSON validation error: <message>` for a schema error.
+    /// `JSON validation error: <message>` for a schema or displacement safety error.
     pub fn validation_message(&self) -> Option<String> {
         match self {
             ProfileError::Schema(err) => Some(format!("JSON validation error: {}", err.message)),
+            ProfileError::Displacement(err) => Some(format!("JSON validation error: {err}")),
             _ => None,
         }
     }
@@ -118,22 +123,36 @@ impl From<PreprocessError> for ProfileError {
     }
 }
 
+impl From<DisplacementValidationError> for ProfileError {
+    fn from(err: DisplacementValidationError) -> Self {
+        ProfileError::Displacement(err)
+    }
+}
+
 impl From<ProgramError> for ProfileError {
     fn from(err: ProgramError) -> Self {
         ProfileError::Program(err)
     }
 }
 
-/// `ProfileManager.validate_profile(data)`: the variables must resolve, then
-/// the document (with its `$references` unresolved) must match the schema.
+/// `ProfileManager.validate_profile(data)`: the variables must resolve, the
+/// document (with its `$references` unresolved) must match the schema, and
+/// any displacement-driven (`over: "piston_position"`) stages must stay
+/// within safe travel and target bounds.
 pub fn validate_profile(data: &Value) -> Result<(), ProfileError> {
-    process_variables(data)?;
+    validate_and_preprocess(data).map(|_| ())
+}
+
+fn validate_and_preprocess(data: &Value) -> Result<Value, ProfileError> {
+    let preprocessed = process_variables(data)?;
     if data.get("id").is_none() {
         return Err(ProfileError::MissingId);
     }
     espresso_validator()
         .validate(data)
-        .map_err(ProfileError::Schema)
+        .map_err(ProfileError::Schema)?;
+    validate_displacement_stages(&preprocessed)?;
+    Ok(preprocessed)
 }
 
 /// `ProfileManager._profile_for_esp32(profile)`: the runtime fields, in
@@ -163,8 +182,7 @@ pub fn prepare_for_esp32(
     settings: &ProgramSettings,
     reference_ids: &mut ReferenceIds,
 ) -> Result<Value, ProfileError> {
-    validate_profile(data)?;
-    let preprocessed = process_variables(data)?;
+    let preprocessed = validate_and_preprocess(data)?;
     let program = if data.get("manual") == Some(&Value::Bool(true)) {
         build_manual_program(&preprocessed, settings, reference_ids)?
     } else {

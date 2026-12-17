@@ -177,6 +177,9 @@ pub enum ProfileError {
     /// and message, for `"variable error: {class}:{message}"`.
     #[error("{message}")]
     Variable { class: String, message: String },
+    /// Running ESP32 firmware is too old (or unknown) for a feature the profile requires.
+    #[error("{0}")]
+    UnsupportedFirmware(String),
     #[error("{0}")]
     Other(String),
 }
@@ -185,6 +188,7 @@ impl From<profile::ProfileError> for ProfileError {
     fn from(error: profile::ProfileError) -> ProfileError {
         match error {
             profile::ProfileError::Schema(err) => ProfileError::Validation(err.message.clone()),
+            profile::ProfileError::Displacement(err) => ProfileError::Validation(err.to_string()),
             profile::ProfileError::Preprocess(err) if err.is_variable_error() => {
                 ProfileError::Variable {
                     class: err.class_name().to_string(),
@@ -597,6 +601,19 @@ impl ProfileManager {
         tracing::info!("processing simplified profile");
         let started = std::time::Instant::now();
         let program = prepare_for_esp32(app, &data)?;
+        if profile::uses_piston_position_dynamics(&program) {
+            let running = app.machine.firmware_running();
+            if !esp::supports_piston_position_dynamics(running.as_ref()) {
+                let running_label = app.machine.firmware_running_label();
+                let message = format!(
+                    "Displacement-based profiles require EspressoFirmware >= {} (running {running_label}). Update firmware before loading this profile.",
+                    esp::MIN_PISTON_POSITION_FIRMWARE
+                );
+                tracing::warn!("{message}");
+                app.alarms.notify(&message, WARNING_TRIANGLE_IMAGE);
+                return Err(ProfileError::UnsupportedFirmware(message));
+            }
+        }
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         if ms > 10.0 {
             tracing::info!("Preprocessing and variable expansion took {} ms", ms as u64);
@@ -610,7 +627,11 @@ impl ProfileManager {
             "simplified profile streamed to ESP32: data MD5={}",
             payload_md5(&program)
         );
-        app.machine.send_json_with_hash(app, &program);
+        if !app.machine.send_json_with_hash(app, &program) {
+            return Err(ProfileError::Other(
+                "failed to stream profile to ESP32".to_string(),
+            ));
+        }
         self.set_last_profile(&data);
         let id = data
             .get("id")
@@ -1059,13 +1080,19 @@ fn validate_schema_only(data: &Value) -> Result<(), ProfileError> {
         tracing::info!("validating profile: {id}");
     }
     profile::validate_profile(data).map_err(|error| {
-        if let profile::ProfileError::Schema(err) = &error {
-            tracing::error!("JSON validation error: {}", err.message);
-        } else {
-            tracing::info!(
-                "Profile variables could not be processed: {}: {error}",
-                error.class_name()
-            );
+        match &error {
+            profile::ProfileError::Schema(err) => {
+                tracing::error!("JSON validation error: {}", err.message);
+            }
+            profile::ProfileError::Displacement(err) => {
+                tracing::error!("JSON validation error: {err}");
+            }
+            _ => {
+                tracing::info!(
+                    "Profile variables could not be processed: {}: {error}",
+                    error.class_name()
+                );
+            }
         }
         ProfileError::from(error)
     })?;
