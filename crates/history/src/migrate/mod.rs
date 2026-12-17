@@ -32,7 +32,7 @@ pub use revisions::{INITIAL_PRAGMAS, REVISIONS, Revision};
 use sql::{StepRunner, run};
 
 /// `db_migration_updater.DB_VERSION_REQUIRED`.
-pub const DB_VERSION_REQUIRED: &str = "c4d2e9f1a7b3";
+pub const DB_VERSION_REQUIRED: &str = "be4c40000001";
 
 /// The revision chain, oldest first (`ScriptDirectory.walk_revisions()` reversed).
 pub fn revision_ids() -> Vec<&'static str> {

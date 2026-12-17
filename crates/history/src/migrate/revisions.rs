@@ -282,8 +282,18 @@ fn contact_downgrade(op: &mut Ops<'_, '_>) -> Result<()> {
     )
 }
 
+// be4c40000001 bench only: a table the revision before has no place for
+fn bench_upgrade(op: &mut Ops<'_, '_>) -> Result<()> {
+    op.execute("CREATE TABLE bench_note (note TEXT NOT NULL)")?;
+    op.execute("INSERT INTO bench_note VALUES ('only the newer revision has this')")
+}
+
+fn bench_downgrade(op: &mut Ops<'_, '_>) -> Result<()> {
+    op.drop_table("bench_note")
+}
+
 /// The revision chain, oldest first.
-pub const REVISIONS: [Revision; 7] = [
+pub const REVISIONS: [Revision; 8] = [
     Revision {
         id: "ebb6a77afd0e",
         down: None,
@@ -367,5 +377,17 @@ pub const REVISIONS: [Revision; 7] = [
         },
         upgrade: contact_upgrade,
         downgrade: contact_downgrade,
+    },
+    Revision {
+        id: "be4c40000001",
+        down: Some("c4d2e9f1a7b3"),
+        script: Script {
+            file_name: "2099_01_01_0000-be4c40000001_bench_only.py",
+            contents: include_str!(
+                "../../alembic_scripts/2099_01_01_0000-be4c40000001_bench_only.py.txt"
+            ),
+        },
+        upgrade: bench_upgrade,
+        downgrade: bench_downgrade,
     },
 ];
