@@ -49,6 +49,12 @@ const STABLE_TIME_THRESHOLD: f64 = 2.0;
 
 pub use esp::encode::{ALLOWED_BACKEND_ACTIONS, ALLOWED_ESP_ACTIONS};
 
+/// Program loaded onto the ESP32 during a specific connection/reset generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LoadedProgram {
+    pub generation: u64,
+}
+
 /// The machine's last known state, as the rest of the backend reads it.
 pub(crate) struct State {
     pub info_ready: bool,
@@ -58,6 +64,15 @@ pub(crate) struct State {
     info_requested_at: Option<f64>,
     pub profile_ready: bool,
     old_profile_ready: bool,
+    pub esp_generation: u64,
+    pub loaded_program: Option<LoadedProgram>,
+    pub last_data_at: Option<f64>,
+    pub last_sensors_at: Option<f64>,
+    pub last_active_drive_at: Option<f64>,
+    /// Armed (`Some(force_stop)`) whenever a protective stop UART write fails,
+    /// so retries execute on every subsequent `Sensors` frame or timeout tick
+    /// independently of `MotorStressed` until a write succeeds.
+    pub pending_protective_stop_force: Option<bool>,
     pub data_sensors: ShotData,
     pub sensor_sensors: Option<SensorData>,
     pub esp_info: Option<EspInfo>,
@@ -100,6 +115,12 @@ impl State {
             info_requested_at: None,
             profile_ready: false,
             old_profile_ready: false,
+            esp_generation: 0,
+            loaded_program: None,
+            last_data_at: None,
+            last_sensors_at: None,
+            last_active_drive_at: None,
+            pending_protective_stop_force: None,
             data_sensors: ShotData {
                 state: MachineStatus::IDLE.to_string(),
                 status: Some(MachineStatus::IDLE.to_string()),
@@ -139,10 +160,15 @@ impl State {
 pub struct Machine {
     pub emulated: bool,
     backend: BackendMode,
+    /// Serializes safety-sensitive UART command decisions, ESP generation
+    /// transitions, and writes. Strict global lock order:
+    /// `command_gate` -> `state` -> `safety_guard` -> `link`.
+    pub(crate) command_gate: Mutex<()>,
     link: Mutex<Option<EspLink>>,
     stop_comm: AtomicBool,
     pub(crate) state: Mutex<State>,
     pub(crate) energy: Mutex<EnergyCalculator>,
+    safety_guard: Mutex<esp::MotorSafetyGuard>,
     /// Bumped whenever the device UUID retry timer is cancelled, so a timer
     /// that fires late does nothing.
     uuid_timer_generation: AtomicU64,
@@ -167,10 +193,12 @@ impl Machine {
         Machine {
             emulated: backend == BackendMode::Emulator,
             backend,
+            command_gate: Mutex::new(()),
             link: Mutex::new(None),
             stop_comm: AtomicBool::new(false),
             state: Mutex::new(State::new(0.0)),
             energy: Mutex::new(EnergyCalculator::motor()),
+            safety_guard: Mutex::new(esp::MotorSafetyGuard::new()),
             uuid_timer_generation: AtomicU64::new(0),
             clock,
             frames: tokio::sync::Notify::new(),
@@ -427,22 +455,37 @@ impl Machine {
 
     /// `Machine.write`: dropped while the ESP is being flashed.
     pub fn write(&self, bytes: &[u8]) {
+        let _ = self.write_checked(bytes);
+    }
+
+    /// Like [`Machine::write`], returning `true` only when the bytes were
+    /// actually accepted for transmission (not dropped due to `stop_comm`,
+    /// missing link, or a serial write error).
+    pub(crate) fn write_checked(&self, bytes: &[u8]) -> bool {
         if self.stop_comm.load(Ordering::Relaxed) {
-            return;
+            return false;
         }
         #[cfg(test)]
         {
             self.uart_writes.lock().push(bytes.to_vec());
             if let Some(writes) = self.recording_port.lock().as_mut() {
                 writes.push(bytes.to_vec());
-                return;
+                return true;
+            }
+            if self.link.lock().is_none() {
+                return true;
             }
         }
-        if let Some(link) = self.link.lock().as_mut()
-            && let Err(error) = link.write_all(bytes)
-        {
+        let mut link_guard = self.link.lock();
+        let Some(link) = link_guard.as_mut() else {
+            tracing::warn!("Writing to the ESP32 failed: no link");
+            return false;
+        };
+        if let Err(error) = link.write_all(bytes) {
             tracing::warn!("Writing to the ESP32 failed: {error}");
+            return false;
         }
+        true
     }
 
     fn connected(&self) -> bool {
@@ -457,8 +500,9 @@ impl Machine {
         self.write(&encode::action(action));
     }
 
-    /// `Machine.action`: refused while the motor rests; `start` without a
-    /// loaded profile first sends the last one.
+    /// `Machine.action`: refused while the motor rests or an active over-pressure
+    /// interlock is latched; `start` verifies a compatible loaded program for the
+    /// current ESP generation (reloading `last_profile` when needed).
     pub fn action(&self, app: &App, action: &str) -> bool {
         let alarm = app.alarms.end_time(AlarmType::MotorStressed);
         if matches!(action, "purge" | "start")
@@ -469,7 +513,8 @@ impl Machine {
             tracing::warn!("{warning}");
             app.reporting
                 .capture_message(&warning, sentry::Level::Warning);
-            app.alarms.notify(
+            app.alarms
+                .notify(
                     &format!(
                         "Brewing has been disabled because of a recent high strain on the motor, let it rest for {} more minutes",
                         minutes_left(end)
@@ -478,23 +523,146 @@ impl Machine {
                 );
             return false;
         }
+        if matches!(action, "purge" | "start") && self.safety_guard.lock().is_over_pressure_active()
+        {
+            tracing::warn!("refusing action {action}, over-pressure interlock is active");
+            app.alarms.notify(
+                "Brewing is blocked until chamber pressure drops safely below 12 bar.",
+                WARNING_TRIANGLE_IMAGE,
+            );
+            return false;
+        }
         tracing::info!("sending action,{action}");
-        if action == "start" && !self.state.lock().profile_ready {
-            tracing::warn!("No profile loaded, sending last loaded profile to esp32");
-            let Some(last) = app.profiles.last_profile() else {
-                tracing::error!("No known last profile which could be sent to the esp32");
-                return false;
+        if action == "start" {
+            let needs_load = {
+                let state = self.state.lock();
+                !state.profile_ready
+                    || state
+                        .loaded_program
+                        .is_none_or(|lp| lp.generation != state.esp_generation)
             };
-            let profile = last.get("profile").cloned().unwrap_or(Value::Null);
-            if let Err(error) = app.profiles.send_profile_to_esp32(app, profile) {
-                tracing::warn!("Could not send the last profile: {error}");
+            if needs_load {
+                tracing::warn!(
+                    "No valid profile loaded for current ESP generation, sending last loaded profile to esp32"
+                );
+                let Some(last) = app.profiles.last_profile() else {
+                    tracing::error!("No known last profile which could be sent to the esp32");
+                    return false;
+                };
+                let profile = last.get("profile").cloned().unwrap_or(Value::Null);
+                match app.profiles.send_profile_to_esp32(app, profile) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        tracing::warn!("Refusing start: sending last profile was blocked");
+                        return false;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            "Refusing start because last profile could not be prepared: {error}"
+                        );
+                        return false;
+                    }
+                }
             }
+
+            // Atomically verify generation and safety interlocks together with
+            // the UART `action,start` write under `command_gate` so no concurrent
+            // reset, upload, or interlock can interleave between verification
+            // and transmission.
+            let _gate = self.command_gate.lock();
+            let loaded_ok = {
+                let state = self.state.lock();
+                state.profile_ready
+                    && state
+                        .loaded_program
+                        .is_some_and(|lp| lp.generation == state.esp_generation)
+            };
+            if !loaded_ok {
+                tracing::warn!("Refusing start: loaded program invalidated before start");
+                return false;
+            }
+            if app.alarms.end_time(AlarmType::MotorStressed).is_some()
+                || self.safety_guard.lock().is_over_pressure_active()
+            {
+                tracing::warn!("Refusing start: safety interlock triggered before start");
+                return false;
+            }
+            return self.write_checked(&encode::action("start"));
+        }
+        let _gate = self.command_gate.lock();
+        if action == "purge"
+            && (app.alarms.end_time(AlarmType::MotorStressed).is_some()
+                || self.safety_guard.lock().is_over_pressure_active())
+        {
+            tracing::warn!("Refusing purge: safety interlock triggered before purge");
+            return false;
         }
         if action == "home" || action == "purge" {
             self.state.lock().profile_ready = true;
         }
-        self.write(&encode::action(action));
-        true
+        self.write_checked(&encode::action(action))
+    }
+
+    /// Single-command protective halt for hardware safety faults (`OverPressure`,
+    /// `OverTemperature`, `Stalled`, `TelemetryLoss`), avoiding duplicate `home`
+    /// commands while stopping active motion cleanly.
+    ///
+    /// When `force_stop` is `true` (e.g. motor telemetry shows active drive or
+    /// telemetry went silent during drive), never trust a stale cached `idle`
+    /// status—always issue `action,stop`.
+    fn protective_stop(&self, app: &App, force_stop: bool) {
+        let issued = {
+            let _gate = self.command_gate.lock();
+            let (status, state, has_pending) = {
+                let s = self.state.lock();
+                (
+                    s.data_sensors.status.clone().unwrap_or_default(),
+                    s.data_sensors.state.clone(),
+                    s.pending_protective_stop_force.is_some(),
+                )
+            };
+            if status == MachineStatus::IDLE && !force_stop && !has_pending {
+                false
+            } else {
+                tracing::error!(
+                    "Issuing protective stop from state={state:?} status={status:?} force_stop={force_stop}"
+                );
+                let non_extraction_stage = [
+                    "heating",
+                    "Pour water and click to continue",
+                    "click to start",
+                    "purge",
+                    "closing valve",
+                    MachineStatus::IDLE,
+                ];
+                let cmd = if state == "brewing" && !non_extraction_stage.contains(&status.as_str())
+                {
+                    "home"
+                } else {
+                    "stop"
+                };
+                tracing::info!("sending action,{cmd}");
+                let written = self.write_checked(&encode::action(cmd));
+                let mut s = self.state.lock();
+                if written {
+                    s.last_active_drive_at = None;
+                    s.pending_protective_stop_force = None;
+                    if cmd == "home" {
+                        s.profile_ready = true;
+                    }
+                } else {
+                    let combined = s.pending_protective_stop_force.unwrap_or(false) || force_stop;
+                    s.pending_protective_stop_force = Some(combined);
+                    tracing::error!(
+                        "Protective stop action,{cmd} write failed; keeping protective stop retry armed"
+                    );
+                }
+                written
+            }
+        };
+        if issued {
+            app.sounds.play_event(SoundEvent::Abort);
+        }
     }
 
     /// `end_profile`: stop a running shot the way the stage allows.
@@ -524,17 +692,48 @@ impl Machine {
         app.sounds.play_event(SoundEvent::Abort);
     }
 
+    /// Invalidate firmware identity, loaded-program authorization, and transient
+    /// session debounce timers whenever the ESP32 resets, boots, or starts
+    /// flashing. Preserves any active physical over-pressure interlock until
+    /// fresh telemetry confirms pressure <= `OVER_PRESSURE_RESET_BAR`.
+    pub(crate) fn invalidate_esp_session(&self) {
+        let _gate = self.command_gate.lock();
+        {
+            let mut state = self.state.lock();
+            state.esp_generation = state.esp_generation.wrapping_add(1);
+            state.esp_info = None;
+            state.firmware_running = None;
+            state.loaded_program = None;
+            state.last_data_at = None;
+            state.last_sensors_at = None;
+            state.last_active_drive_at = None;
+            state.pending_protective_stop_force = None;
+            state.info_ready = false;
+            state.profile_ready = false;
+        }
+        self.safety_guard.lock().reset_session();
+    }
+
     /// `Machine.reset`.
     pub fn reset(&self) {
+        let _gate = self.command_gate.lock();
         {
             let mut state = self.state.lock();
             state.esp_restart_request = true;
             let now = self.monotonic();
             state.observability.begin_expected_reset(now);
+            state.esp_generation = state.esp_generation.wrapping_add(1);
+            state.esp_info = None;
+            state.firmware_running = None;
+            state.loaded_program = None;
+            state.last_data_at = None;
+            state.last_sensors_at = None;
+            state.last_active_drive_at = None;
             state.info_ready = false;
             state.profile_ready = false;
             state.start_time = now_seconds();
         }
+        self.safety_guard.lock().reset_session();
         if let Some(link) = self.link.lock().as_mut() {
             link.reset(false);
         }
@@ -542,25 +741,51 @@ impl Machine {
 
     /// `send_json_with_hash`: stream a profile with the hash the firmware
     /// checks it against, then mark it loaded for the debug shot.
-    pub fn send_json_with_hash(&self, app: &App, profile: &Value) {
+    ///
+    /// Serialized under `command_gate` so concurrent uploads, resets, or start
+    /// commands cannot reorder publication relative to UART transmission.
+    pub fn send_json_with_hash(&self, app: &App, profile: &Value) -> bool {
         let upload = encode::send_json_with_hash(profile);
-        tracing::debug!("streaming JSON to the machine");
-        tracing::info!("JSON Hash: {}", upload.md5_hex);
-        let started = Instant::now();
-        self.write(&upload.bytes);
-        let ms = started.elapsed().as_secs_f64() * 1000.0;
-        if ms > 10.0 {
-            tracing::info!("Streaming profile to ESP32 took {} ms", ms as u64);
-        } else {
-            tracing::info!(
-                "Streaming profile to ESP32 took {} ns",
-                (ms * 1000.0) as u64
-            );
+        let published = {
+            let _gate = self.command_gate.lock();
+            let generation = self.state.lock().esp_generation;
+            tracing::debug!("streaming JSON to the machine");
+            tracing::info!("JSON Hash: {}", upload.md5_hex);
+            let started = Instant::now();
+            if !self.write_checked(&upload.bytes) {
+                let mut state = self.state.lock();
+                state.profile_ready = false;
+                state.loaded_program = None;
+                false
+            } else {
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                if ms > 10.0 {
+                    tracing::info!("Streaming profile to ESP32 took {} ms", ms as u64);
+                } else {
+                    tracing::info!(
+                        "Streaming profile to ESP32 took {} ns",
+                        (ms * 1000.0) as u64
+                    );
+                }
+                let mut state = self.state.lock();
+                if state.esp_generation != generation {
+                    state.profile_ready = false;
+                    state.loaded_program = None;
+                    false
+                } else {
+                    state.profile_ready = true;
+                    state.loaded_program = Some(LoadedProgram { generation });
+                    true
+                }
+            }
+        };
+        if !published {
+            return false;
         }
-        self.state.lock().profile_ready = true;
         // Python spins until the reader thread opened the debug shot; here the
         // debug shot keeps the program until it starts.
         app.debug_shots.set_node_json(profile.clone());
+        true
     }
 
     /// `startScaleMasterCalibration`.
@@ -601,7 +826,23 @@ impl Machine {
         );
         self.report_esp_diagnostics(app, diagnostics);
         self.stop_comm.store(true, Ordering::Relaxed);
-        self.state.lock().esp_restart_request = true;
+        {
+            let _gate = self.command_gate.lock();
+            {
+                let mut state = self.state.lock();
+                state.esp_restart_request = true;
+                state.esp_generation = state.esp_generation.wrapping_add(1);
+                state.esp_info = None;
+                state.firmware_running = None;
+                state.loaded_program = None;
+                state.last_data_at = None;
+                state.last_sensors_at = None;
+                state.last_active_drive_at = None;
+                state.info_ready = false;
+                state.profile_ready = false;
+            }
+            self.safety_guard.lock().reset_session();
+        }
 
         let result = {
             let mut link = self.link.lock();
@@ -955,29 +1196,241 @@ impl Machine {
     }
 
     /// `stopMotorIfHot`: too much energy through the motor in the last ten
-    /// minutes stops the shot and blocks brewing for ten minutes.
-    fn stop_motor_if_hot(&self, app: &App, shot: &ShotData, sensors: &SensorData) {
+    /// minutes—or a sustained stall, over-temperature, or over-pressure detected
+    /// by `MotorSafetyGuard`—stops the shot and protects the piston/motor.
+    fn stop_motor_if_hot(
+        &self,
+        app: &App,
+        shot: &ShotData,
+        sensors: &SensorData,
+        motor_telemetry_corrupt: bool,
+    ) {
+        self.evaluate_motor_safety_at_with_integrity(
+            app,
+            shot,
+            sensors,
+            self.monotonic(),
+            motor_telemetry_corrupt,
+        );
+    }
+
+    /// Independent supervision called on the 500 ms reader loop tick so a
+    /// complete loss of `Sensors` frames during active forward drive cannot
+    /// disable runtime protection.
+    pub(crate) fn check_active_drive_telemetry_timeout(&self, app: &App, now: f64) {
+        let (pending_force, silent_s) = {
+            let state = self.state.lock();
+            let silent = match (state.last_active_drive_at, state.last_sensors_at) {
+                (Some(_), Some(last_sensors))
+                    if now >= last_sensors
+                        && (now - last_sensors) >= esp::TELEMETRY_LOSS_TRIP_SECONDS =>
+                {
+                    Some(now - last_sensors)
+                }
+                _ => None,
+            };
+            (state.pending_protective_stop_force, silent)
+        };
+        if let Some(silent_s) = silent_s {
+            tracing::error!(
+                "Motor telemetry silent for {silent_s:.1} s during active drive; issuing protective stop"
+            );
+            if app.alarms.end_time(AlarmType::MotorStressed).is_none() {
+                app.alarms.notify(
+                    "Brewing stopped because motor telemetry went silent during active drive.",
+                    WARNING_TRIANGLE_IMAGE,
+                );
+                app.alarms.set(
+                    AlarmType::MotorStressed,
+                    Some(now_seconds() + 600.0),
+                    true,
+                    false,
+                );
+            }
+            self.safety_guard.lock().reset_motor_timers();
+            self.protective_stop(app, true);
+        } else if let Some(force) = pending_force {
+            self.protective_stop(app, force);
+        }
+    }
+
+    #[cfg(test)]
+    fn evaluate_motor_safety_at(&self, app: &App, shot: &ShotData, sensors: &SensorData, now: f64) {
+        self.evaluate_motor_safety_at_with_integrity(app, shot, sensors, now, false);
+    }
+
+    fn evaluate_motor_safety_at_with_integrity(
+        &self,
+        app: &App,
+        shot: &ShotData,
+        sensors: &SensorData,
+        now: f64,
+        motor_telemetry_corrupt: bool,
+    ) {
         let energy = self.energy.lock().calculate_motor_energy(
             &sensors.motor_power,
             &sensors.motor_current,
             Some((&shot.flow, &shot.pressure)),
-            self.monotonic(),
+            now,
         );
-        let Ok(energy) = energy else { return };
-        if esp::motor::exceeds_max_energy(energy)
+        let energy_tripped = energy.is_ok_and(esp::motor::exceeds_max_energy);
+
+        let raw_power = sensors.motor_power.as_f64().unwrap_or(f64::NAN);
+        let raw_current = sensors.motor_current.as_f64().unwrap_or(f64::NAN);
+        let raw_driving = raw_power.is_finite()
+            && raw_power >= esp::EXTENDED_STALL_MIN_POWER_PCT
+            && raw_current.is_finite()
+            && raw_current.abs() >= esp::EXTENDED_STALL_MIN_CURRENT_A;
+
+        // Serialize interlock observation under `command_gate` (strict lock
+        // order: `command_gate -> state -> safety_guard`) so an over-pressure
+        // latch transition cannot race between `action("start"/"purge")`
+        // interlock verification and UART transmission.
+        let (actively_driving, guard) = {
+            let _gate = self.command_gate.lock();
+            let (actively_driving, pressure_unavailable) = {
+                let mut state = self.state.lock();
+                let was_active = state.last_active_drive_at.is_some()
+                    || shot.is_extracting
+                    || state.data_sensors.status.as_deref() != Some(MachineStatus::IDLE);
+                // If raw UART motor fields contained `NaN`/`Inf` (clamped to `0.0`
+                // by `safe_float` for Socket.IO parity), preserve active-drive
+                // supervision while the machine is active instead of letting `0.0`
+                // disable telemetry-loss detection.
+                let driving = raw_driving || (motor_telemetry_corrupt && was_active);
+                state.last_sensors_at = Some(now);
+                state.last_active_drive_at = driving.then_some(now);
+                let stale = match state.last_data_at {
+                    None => true,
+                    Some(at) => now < at || (now - at) > esp::MAX_TELEMETRY_STALE_SECONDS,
+                };
+                (driving, stale)
+            };
+            let pressure = if pressure_unavailable {
+                f64::NAN
+            } else {
+                shot.pressure.as_f64().unwrap_or(f64::NAN)
+            };
+            let (motor_power, motor_current, motor_speed) = if motor_telemetry_corrupt {
+                let pwr = if actively_driving {
+                    esp::EXTENDED_STALL_MIN_POWER_PCT
+                } else {
+                    raw_power
+                };
+                let cur = if actively_driving {
+                    esp::EXTENDED_STALL_MIN_CURRENT_A
+                } else {
+                    raw_current
+                };
+                (pwr, cur, f64::NAN)
+            } else {
+                (
+                    raw_power,
+                    raw_current,
+                    sensors.motor_speed.as_f64().unwrap_or(f64::NAN),
+                )
+            };
+            let status = self.safety_guard.lock().observe(
+                esp::MotorSafetySample {
+                    is_extracting: shot.is_extracting,
+                    motor_speed,
+                    motor_power,
+                    motor_current,
+                    motor_temp: sensors.motor_temp.as_f64().unwrap_or(f64::NAN),
+                    motor_thermistor: sensors.motor_thermistor.as_f64().unwrap_or(f64::NAN),
+                    pressure,
+                },
+                now,
+            );
+            (actively_driving, status)
+        };
+
+        let mut aborted_shot = false;
+
+        // 0. Retry any previously failed protective-stop UART write immediately
+        //    on incoming sensor traffic, independently of `MotorStressed`
+        //    notification suppression, until a write actually succeeds.
+        //    Copy out of `state` before entering the `if let` so the mutex guard
+        //    is dropped before `protective_stop` acquires `command_gate -> state`.
+        let pending_force = self.state.lock().pending_protective_stop_force;
+        if let Some(force) = pending_force {
+            self.protective_stop(app, force);
+            aborted_shot = self.state.lock().pending_protective_stop_force.is_none();
+        }
+
+        // 1. Over-pressure: persistent interlock (`is_over_pressure_active`) blocks
+        //    `start`/`purge`, one-shot notification informs the user, and bounded
+        //    2 s retries ensure protective stop executes if still active.
+        if guard.over_pressure_notify {
+            app.alarms.notify(
+                "Brewing stopped because pressure exceeded the safe 13 bar limit.",
+                WARNING_TRIANGLE_IMAGE,
+            );
+        }
+        if let Some(pressure_bar) = guard.over_pressure_abort {
+            tracing::error!("MotorSafetyGuard over-pressure abort at {pressure_bar:.2} bar");
+            let idle =
+                self.state.lock().data_sensors.status.as_deref() == Some(MachineStatus::IDLE);
+            if !idle || actively_driving {
+                self.protective_stop(app, actively_driving);
+                aborted_shot = true;
+            }
+        }
+
+        // 2. Active-drive telemetry loss: missing/stale pressure or motor speed
+        //    during active forward drive halts safely (never trusting stale `idle`).
+        if let Some(loss_s) = guard.telemetry_loss_seconds
             && app.alarms.end_time(AlarmType::MotorStressed).is_none()
         {
+            tracing::error!(
+                "MotorSafetyGuard active-drive telemetry loss for {loss_s:.1} s; stopping shot"
+            );
+            app.alarms.notify(
+                "Brewing stopped because pressure or motor telemetry was lost during active drive.",
+                WARNING_TRIANGLE_IMAGE,
+            );
             app.alarms.set(
                 AlarmType::MotorStressed,
                 Some(now_seconds() + 600.0),
                 true,
                 false,
             );
-            let idle =
-                self.state.lock().data_sensors.status.as_deref() == Some(MachineStatus::IDLE);
-            if !idle {
-                self.end_profile(app);
-                self.action(app, "home");
+            self.safety_guard.lock().reset_motor_timers();
+            if !aborted_shot {
+                self.protective_stop(app, true);
+                aborted_shot = true;
+            }
+        }
+
+        // 3. Motor thermal / stall / legacy energy protection.
+        let guard_motor_fault = guard.over_temperature.is_some() || guard.stalled_seconds.is_some();
+        let needs_motor_cooldown = energy_tripped || guard_motor_fault;
+        if needs_motor_cooldown && app.alarms.end_time(AlarmType::MotorStressed).is_none() {
+            if let Some(temp_c) = guard.over_temperature {
+                tracing::error!("MotorSafetyGuard over-temperature trip at {temp_c:.1} C");
+            }
+            if let Some(duration_s) = guard.stalled_seconds {
+                tracing::error!("MotorSafetyGuard stalled motor trip after {duration_s:.1} s");
+            }
+            app.alarms.set(
+                AlarmType::MotorStressed,
+                Some(now_seconds() + 600.0),
+                true,
+                false,
+            );
+            self.safety_guard.lock().reset_motor_timers();
+            if !aborted_shot {
+                let idle =
+                    self.state.lock().data_sensors.status.as_deref() == Some(MachineStatus::IDLE);
+                if guard_motor_fault {
+                    if !idle || actively_driving {
+                        self.protective_stop(app, actively_driving);
+                    }
+                } else if !idle {
+                    // PARITY: legacy EnergyCalculator trip runs end_profile + home.
+                    self.end_profile(app);
+                    self.action(app, "home");
+                }
             }
         }
     }
@@ -1002,6 +1455,10 @@ impl Machine {
 
     pub fn esp_info(&self) -> Option<EspInfo> {
         self.state.lock().esp_info.clone()
+    }
+
+    pub fn is_over_pressure_active(&self) -> bool {
+        self.safety_guard.lock().is_over_pressure_active()
     }
 
     pub fn info_ready(&self) -> bool {
@@ -1129,4 +1586,368 @@ fn python_dict_repr(pairs: &[(String, String)]) -> String {
         })
         .collect();
     format!("{{{}}}", entries.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use esp::{MachineState, PyNum};
+    use serde_json::json;
+
+    fn brewing_shot(is_extracting: bool, pressure: f64, flow: f64) -> ShotData {
+        ShotData {
+            pressure: PyNum::Float(pressure),
+            flow: PyNum::Float(flow),
+            status: Some("Spring Stroke".to_string()),
+            state: MachineState::BREWING.to_string(),
+            is_extracting,
+            ..ShotData::default()
+        }
+    }
+
+    fn motor_sensors(
+        power: f64,
+        current: f64,
+        speed: f64,
+        temp: f64,
+        thermistor: f64,
+    ) -> SensorData {
+        SensorData {
+            motor_power: PyNum::Float(power),
+            motor_current: PyNum::Float(current),
+            motor_speed: PyNum::Float(speed),
+            motor_temp: PyNum::Float(temp),
+            motor_thermistor: PyNum::Float(thermistor),
+            ..SensorData::default()
+        }
+    }
+
+    /// Regression prevented: over-pressure (> 13 bar) must trip even when
+    /// `is_extracting` is false and `MotorStressed` is already set, establish a
+    /// persistent interlock blocking `start` and `purge` until pressure <= 12 bar,
+    /// issue exactly one protective stop on initial trip, and retry on the 2 s
+    /// cadence if pressure remains > 13 bar.
+    #[test]
+    fn over_pressure_interlock_blocks_start_and_retries_bounded_protective_stop() {
+        let (_dir, app) = crate::testing::app();
+        app.machine.state.lock().data_sensors = brewing_shot(false, 13.6, 0.5);
+        app.alarms.set(
+            AlarmType::MotorStressed,
+            Some(now_seconds() + 600.0),
+            false,
+            false,
+        );
+
+        let shot = brewing_shot(false, 13.6, 0.5);
+        let sensors = motor_sensors(45.0, 3.0, 0.4, 40.0, 90.0);
+
+        // Start debounce at t=10.0 with fresh ShotData; trip at t=11.0 with single `action,home`.
+        app.machine.state.lock().last_data_at = Some(10.0);
+        app.machine
+            .evaluate_motor_safety_at(&app, &shot, &sensors, 10.0);
+        assert!(app.machine.uart_writes.lock().is_empty());
+
+        app.machine.state.lock().last_data_at = Some(11.0);
+        app.machine
+            .evaluate_motor_safety_at(&app, &shot, &sensors, 11.0);
+        assert_eq!(
+            *app.machine.uart_writes.lock(),
+            vec![encode::action("home")]
+        );
+        assert!(app.machine.is_over_pressure_active());
+
+        // Clear MotorStressed AND simulate ESP reset: the physical over-pressure
+        // interlock MUST survive ESP reset and still block `start` and `purge`!
+        app.alarms.clear(AlarmType::MotorStressed);
+        app.machine.reset();
+        assert!(app.machine.is_over_pressure_active());
+        assert!(!app.machine.action(&app, "start"));
+        assert!(!app.machine.action(&app, "purge"));
+        assert_eq!(app.machine.uart_writes.lock().len(), 1);
+
+        // Fresh high-pressure frame after reset immediately retries protective stop
+        // on the 2 s cadence (restore brewing state to confirm retry).
+        {
+            let mut s = app.machine.state.lock();
+            s.data_sensors = brewing_shot(false, 13.6, 0.5);
+            s.last_data_at = Some(13.0);
+        }
+        app.machine
+            .evaluate_motor_safety_at(&app, &shot, &sensors, 13.0);
+        assert_eq!(
+            *app.machine.uart_writes.lock(),
+            vec![encode::action("home"), encode::action("home")]
+        );
+
+        // Dropping pressure <= 12.0 bar on fresh telemetry clears the interlock.
+        let safe_shot = brewing_shot(false, esp::OVER_PRESSURE_RESET_BAR, 0.5);
+        app.machine.state.lock().last_data_at = Some(14.0);
+        app.machine
+            .evaluate_motor_safety_at(&app, &safe_shot, &sensors, 14.0);
+        assert!(!app.machine.is_over_pressure_active());
+    }
+
+    /// Regression prevented: sustained zero-pressure stiction stall, motor
+    /// thermistor overheat, missing/stale telemetry (even when cached status is
+    /// `idle`), and silent `Sensors` frames during active drive must each raise
+    /// `MotorStressed` and issue exactly ONE protective stop command.
+    #[test]
+    fn stall_over_temp_and_telemetry_loss_issue_single_protective_stop() {
+        let (_dir, app) = crate::testing::app();
+        app.machine.state.lock().data_sensors = brewing_shot(true, 0.0, 0.0);
+        let stalled_shot = brewing_shot(true, 0.0, 0.0);
+        let stalled_sensors = motor_sensors(14.9, 1.0, 0.0, 38.0, 0.0);
+
+        for s in 0..15 {
+            let now = 100.0 + s as f64;
+            app.machine.state.lock().last_data_at = Some(now);
+            app.machine
+                .evaluate_motor_safety_at(&app, &stalled_shot, &stalled_sensors, now);
+            assert!(app.alarms.end_time(AlarmType::MotorStressed).is_none());
+        }
+        let trip_t = 100.0 + esp::STALL_TRIP_SECONDS;
+        app.machine.state.lock().last_data_at = Some(trip_t);
+        app.machine
+            .evaluate_motor_safety_at(&app, &stalled_shot, &stalled_sensors, trip_t);
+        assert!(app.alarms.end_time(AlarmType::MotorStressed).is_some());
+        assert_eq!(
+            *app.machine.uart_writes.lock(),
+            vec![encode::action("home")]
+        );
+
+        // Over-temperature path raises `MotorStressed` after 2 s with single `home`.
+        let (_dir2, app2) = crate::testing::app();
+        app2.machine.state.lock().data_sensors = brewing_shot(true, 8.0, 1.5);
+        let normal_shot = brewing_shot(true, 8.0, 1.5);
+        let hot_sensors = motor_sensors(55.0, 4.0, 0.6, 40.0, esp::MAX_MOTOR_TEMP_C + 2.0);
+
+        for s in 0..2 {
+            let now = 50.0 + s as f64;
+            app2.machine.state.lock().last_data_at = Some(now);
+            app2.machine
+                .evaluate_motor_safety_at(&app2, &normal_shot, &hot_sensors, now);
+            assert!(app2.alarms.end_time(AlarmType::MotorStressed).is_none());
+        }
+        let hot_t = 50.0 + esp::OVER_TEMP_TRIP_SECONDS;
+        app2.machine.state.lock().last_data_at = Some(hot_t);
+        app2.machine
+            .evaluate_motor_safety_at(&app2, &normal_shot, &hot_sensors, hot_t);
+        assert!(app2.alarms.end_time(AlarmType::MotorStressed).is_some());
+        assert_eq!(
+            *app2.machine.uart_writes.lock(),
+            vec![encode::action("home")]
+        );
+
+        // Absent `last_data_at == None` during active drive (even when cached status
+        // is `idle`) must NEVER assume 0 bar safe and must issue `action,stop`.
+        let (_dir3, app3) = crate::testing::app();
+        let drive_sensors = motor_sensors(45.0, 2.5, 0.5, 38.0, 0.0);
+        for s in 0..2 {
+            app3.machine.evaluate_motor_safety_at(
+                &app3,
+                &normal_shot,
+                &drive_sensors,
+                20.0 + s as f64,
+            );
+            assert!(app3.alarms.end_time(AlarmType::MotorStressed).is_none());
+        }
+        app3.machine.evaluate_motor_safety_at(
+            &app3,
+            &normal_shot,
+            &drive_sensors,
+            20.0 + esp::TELEMETRY_LOSS_TRIP_SECONDS,
+        );
+        assert!(app3.alarms.end_time(AlarmType::MotorStressed).is_some());
+        assert_eq!(
+            *app3.machine.uart_writes.lock(),
+            vec![encode::action("stop")]
+        );
+
+        // Complete silence of `Sensors` frames during active drive triggers the
+        // independent reader-loop timeout; if the first write fails (`stop_comm`),
+        // `last_active_drive_at` stays armed so the next tick retries cleanly.
+        let (_dir4, app4) = crate::testing::app();
+        app4.machine.state.lock().last_data_at = Some(30.0);
+        app4.machine
+            .evaluate_motor_safety_at(&app4, &normal_shot, &drive_sensors, 30.0);
+        assert!(app4.machine.uart_writes.lock().is_empty());
+        app4.machine.stop_comm.store(true, Ordering::Relaxed);
+        app4.machine
+            .check_active_drive_telemetry_timeout(&app4, 30.0 + esp::TELEMETRY_LOSS_TRIP_SECONDS);
+        assert!(app4.machine.uart_writes.lock().is_empty());
+        assert!(app4.machine.state.lock().last_active_drive_at.is_some());
+        app4.machine.stop_comm.store(false, Ordering::Relaxed);
+        app4.machine
+            .check_active_drive_telemetry_timeout(&app4, 30.5 + esp::TELEMETRY_LOSS_TRIP_SECONDS);
+        assert!(app4.alarms.end_time(AlarmType::MotorStressed).is_some());
+        assert_eq!(
+            *app4.machine.uart_writes.lock(),
+            vec![encode::action("stop")]
+        );
+        assert!(app4.machine.state.lock().last_active_drive_at.is_none());
+
+        // Non-finite raw motor fields (clamped to `0.0` by `safe_float`) while
+        // brewing must still trigger telemetry-loss protective stop.
+        let (_dir5, app5) = crate::testing::app();
+        app5.machine.state.lock().data_sensors = brewing_shot(true, 8.0, 1.5);
+        let zeroed_corrupt_sensors = motor_sensors(0.0, 0.0, 0.0, 38.0, 0.0);
+        for s in 0..2 {
+            let now = 70.0 + s as f64;
+            app5.machine.state.lock().last_data_at = Some(now);
+            app5.machine.evaluate_motor_safety_at_with_integrity(
+                &app5,
+                &normal_shot,
+                &zeroed_corrupt_sensors,
+                now,
+                true,
+            );
+            assert!(app5.alarms.end_time(AlarmType::MotorStressed).is_none());
+        }
+        let corrupt_t = 70.0 + esp::TELEMETRY_LOSS_TRIP_SECONDS;
+        app5.machine.state.lock().last_data_at = Some(corrupt_t);
+        app5.machine.evaluate_motor_safety_at_with_integrity(
+            &app5,
+            &normal_shot,
+            &zeroed_corrupt_sensors,
+            corrupt_t,
+            true,
+        );
+        assert!(app5.alarms.end_time(AlarmType::MotorStressed).is_some());
+        assert_eq!(
+            *app5.machine.uart_writes.lock(),
+            vec![encode::action("home")]
+        );
+
+        // Failed initial protective-stop write (`stop_comm == true`) under
+        // continuous `Sensors` traffic (where `MotorStressed` is already set
+        // and `last_sensors_at` keeps refreshing) must still retry on the very
+        // next frame once UART is available and clear `pending_protective_stop_force`.
+        let (_dir6, app6) = crate::testing::app();
+        app6.machine.state.lock().data_sensors = brewing_shot(true, 8.0, 1.5);
+        for s in 0..2 {
+            let now = 80.0 + s as f64;
+            app6.machine.state.lock().last_data_at = Some(now);
+            app6.machine
+                .evaluate_motor_safety_at(&app6, &normal_shot, &hot_sensors, now);
+        }
+        // Fail the initial over-temperature protective stop write.
+        app6.machine.stop_comm.store(true, Ordering::Relaxed);
+        let trip6 = 80.0 + esp::OVER_TEMP_TRIP_SECONDS;
+        app6.machine.state.lock().last_data_at = Some(trip6);
+        app6.machine
+            .evaluate_motor_safety_at(&app6, &normal_shot, &hot_sensors, trip6);
+        assert!(app6.alarms.end_time(AlarmType::MotorStressed).is_some());
+        assert!(app6.machine.uart_writes.lock().is_empty());
+        assert!(
+            app6.machine
+                .state
+                .lock()
+                .pending_protective_stop_force
+                .is_some()
+        );
+        // Restore UART under continuous `Sensors` traffic: next frame retries immediately.
+        app6.machine.stop_comm.store(false, Ordering::Relaxed);
+        app6.machine.state.lock().last_data_at = Some(trip6 + 0.1);
+        app6.machine
+            .evaluate_motor_safety_at(&app6, &normal_shot, &hot_sensors, trip6 + 0.1);
+        assert_eq!(
+            *app6.machine.uart_writes.lock(),
+            vec![encode::action("home")]
+        );
+        assert!(
+            app6.machine
+                .state
+                .lock()
+                .pending_protective_stop_force
+                .is_none()
+        );
+    }
+
+    /// Regression prevented: `action("start")` must require a program loaded
+    /// for the current ESP generation, so a stale `profile_ready` after `home`
+    /// or a reset cannot start a shot on a program the ESP32 no longer holds,
+    /// and a cached profile that cannot be prepared refuses the start.
+    /// Expected values: `LoadedProgram` and `esp_generation` in this module,
+    /// the `hash,` upload prefix and the `action,start` frame of `esp::encode`.
+    /// Catches: a start sent without streaming the last profile again after
+    /// `home` or `reset()`, or sent although that profile could not be loaded.
+    #[test]
+    fn start_requires_a_program_loaded_for_the_current_esp_generation() {
+        let (_dir, app) = crate::testing::app();
+        std::fs::create_dir_all(&app.env.paths.profiles).expect("mkdir profiles");
+        std::fs::create_dir_all(&app.env.paths.images).expect("mkdir images");
+
+        let profile = json!({
+            "name": "Generation",
+            "id": "c8f20e10-91a4-4f88-a7b2-5019e7c30202",
+            "author": "Meticulous",
+            "author_id": "50e75a28-2b94-400a-bc6b-f4b9e6f3709a",
+            "temperature": 92,
+            "final_weight": 38,
+            "display": {},
+            "stages": [{
+                "name": "Pressure",
+                "key": "pressure_1",
+                "type": "pressure",
+                "dynamics": {
+                    "points": [[0, 9.0], [35, 3.6]],
+                    "over": "time",
+                    "interpolation": "linear"
+                },
+                "exit_triggers": [{"type": "time", "value": 60, "relative": true, "comparison": ">="}],
+                "limits": [{"type": "flow", "value": 6.5}]
+            }]
+        });
+        app.config.set(
+            keys::PROFILES,
+            keys::PROFILE_LAST,
+            json!({"load_time": 1.0, "profile": profile}),
+        );
+
+        // `home` leaves `profile_ready` set without a loaded program: `start`
+        // streams the cached profile first, then starts.
+        assert!(app.machine.action(&app, "home"));
+        app.machine.uart_writes.lock().clear();
+        assert!(app.machine.action(&app, "start"));
+        {
+            let writes = app.machine.uart_writes.lock();
+            assert!(writes.iter().any(|w| w.starts_with(b"hash,")));
+            assert_eq!(writes.last(), Some(&encode::action("start")));
+        }
+
+        // A program loaded for this generation starts without another upload.
+        app.machine.uart_writes.lock().clear();
+        assert!(app.machine.action(&app, "start"));
+        assert_eq!(
+            *app.machine.uart_writes.lock(),
+            vec![encode::action("start")]
+        );
+
+        // `reset()` bumps the generation: the next `start` streams it again.
+        app.machine.reset();
+        app.machine.uart_writes.lock().clear();
+        assert!(app.machine.action(&app, "start"));
+        {
+            let writes = app.machine.uart_writes.lock();
+            assert!(writes.iter().any(|w| w.starts_with(b"hash,")));
+            assert_eq!(writes.last(), Some(&encode::action("start")));
+        }
+
+        // A cached `last_profile` that cannot be prepared (missing `display`)
+        // refuses `start` and writes nothing.
+        let mut missing_display = profile;
+        missing_display
+            .as_object_mut()
+            .expect("obj")
+            .remove("display");
+        app.config.set(
+            keys::PROFILES,
+            keys::PROFILE_LAST,
+            json!({"load_time": 1.0, "profile": missing_display}),
+        );
+        app.machine.reset();
+        app.machine.uart_writes.lock().clear();
+        assert!(!app.machine.action(&app, "start"));
+        assert!(app.machine.uart_writes.lock().is_empty());
+    }
 }

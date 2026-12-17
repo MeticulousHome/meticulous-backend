@@ -41,6 +41,9 @@ pub(super) fn run(app: Arc<App>, port: Box<dyn Read + Send>) {
                 Some(text) => handle_line(&app, text),
                 None => {
                     tracing::info!("decoding fails, message: {}", python_bytes_repr(&bytes));
+                    // Keep active-drive telemetry supervision running even under
+                    // continuous undecodable UART traffic.
+                    machine.check_active_drive_telemetry_timeout(&app, machine.monotonic());
                     // The Python's `continue` skips the timeout check below.
                     continue;
                 }
@@ -67,6 +70,7 @@ pub(super) fn run(app: Arc<App>, port: Box<dyn Read + Send>) {
         }
         let diagnostics = machine.state.lock().observability.check_timeouts(now);
         machine.report_esp_diagnostics(&app, diagnostics);
+        machine.check_active_drive_telemetry_timeout(&app, now);
     }
 }
 
@@ -95,14 +99,25 @@ fn handle_line(app: &Arc<App>, data_str: &str) -> Option<(&'static str, Option<S
     let mut is_valid_message = true;
     if is_boot_banner {
         {
-            let mut state = machine.state.lock();
-            state.reset_count += 1;
-            state.start_time = now_seconds();
-            state.esp_info = None;
-            state.tare.clear();
-            state.info_requested_at = None;
-            state.info_ready = false;
-            state.profile_ready = false;
+            let _gate = machine.command_gate.lock();
+            {
+                let mut state = machine.state.lock();
+                state.reset_count += 1;
+                state.start_time = now_seconds();
+                state.esp_generation = state.esp_generation.wrapping_add(1);
+                state.esp_info = None;
+                state.firmware_running = None;
+                state.loaded_program = None;
+                state.last_data_at = None;
+                state.last_sensors_at = None;
+                state.last_active_drive_at = None;
+                state.pending_protective_stop_force = None;
+                state.tare.clear();
+                state.info_requested_at = None;
+                state.info_ready = false;
+                state.profile_ready = false;
+            }
+            machine.safety_guard.lock().reset_session();
         }
         machine.reset_device_uuid_enrollment();
         is_valid_message = false;
@@ -232,6 +247,7 @@ fn handle_line(app: &Arc<App>, data_str: &str) -> Option<(&'static str, Option<S
         machine.report_esp_diagnostics(app, diagnostics);
     }
     if let Some((reason, code)) = &boot_reason {
+        machine.invalidate_esp_session();
         let diagnostics = machine
             .state
             .lock()
@@ -256,12 +272,13 @@ fn handle_line(app: &Arc<App>, data_str: &str) -> Option<(&'static str, Option<S
         handle_shot_data(app, data);
     }
     if let Some(sensor) = sensor {
+        let motor_telemetry_corrupt = esp::raw_sensors_line_has_nonfinite_motor_fields(data_str);
         let (shot, time_flag) = {
             let mut state = machine.state.lock();
             state.sensor_sensors = Some(sensor.clone());
             (state.data_sensors.clone(), state.time_flag)
         };
-        machine.stop_motor_if_hot(app, &shot, &sensor);
+        machine.stop_motor_if_hot(app, &shot, &sensor, motor_telemetry_corrupt);
         app.debug_shots.handle_sensor_data(&sensor);
         app.debug_shots.handle_shot_data(app, &shot);
         if time_flag {
@@ -448,6 +465,7 @@ fn handle_shot_data(app: &Arc<App>, data: esp::ShotData) {
     let new_status = {
         let mut state = machine.state.lock();
         state.profile_time = profile_time;
+        state.last_data_at = Some(machine.monotonic());
         state.data_sensors = data.clone_with_time_and_state(time_passed, time_flag, profile_time);
         state.old_status = state.data_sensors.status.clone().unwrap_or_default();
         state.info_ready = true;
@@ -462,12 +480,22 @@ fn handle_esp_info(app: &Arc<App>, info: esp::EspInfo) {
     let machine = &app.machine;
     let running = esp::parse_version_string(Some(&info.firmware_v));
     {
+        let _gate = machine.command_gate.lock();
         let mut state = machine.state.lock();
+        let firmware_changed = state
+            .esp_info
+            .as_ref()
+            .is_some_and(|prev| prev.firmware_v != info.firmware_v);
+        if firmware_changed {
+            state.esp_generation = state.esp_generation.wrapping_add(1);
+            state.loaded_program = None;
+            state.profile_ready = false;
+        }
         state.esp_info = Some(info.clone());
+        state.firmware_running = running.clone();
         state.info_ready = true;
     }
     machine.request_mileage();
-    machine.state.lock().firmware_running = running.clone();
 
     let retraction = app
         .config
