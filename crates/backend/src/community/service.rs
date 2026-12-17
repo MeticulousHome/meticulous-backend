@@ -1410,6 +1410,10 @@ impl CommunityService {
                 .http
                 .get(&url)
                 .header("Authorization", format!("Bearer {token}"))
+                .header(
+                    crypto::HEADER_CAPABILITIES,
+                    crate::machine_info::machine_capabilities_header(app),
+                )
                 .send()
                 .await
             else {

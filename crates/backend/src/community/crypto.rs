@@ -30,6 +30,7 @@ pub const HEADER_NONCE: &str = "x-meticulous-nonce";
 pub const HEADER_REQUEST_ID: &str = "x-meticulous-request-id";
 pub const HEADER_SIGNATURE: &str = "x-meticulous-signature";
 pub const HEADER_IDEMPOTENCY_KEY: &str = "x-meticulous-idempotency-key";
+pub const HEADER_CAPABILITIES: &str = "x-meticulous-capabilities";
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
