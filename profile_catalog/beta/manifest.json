@@ -1,9 +1,9 @@
 {
   "schema": 1,
   "channel": "beta",
-  "version": 1797556814,
-  "generated_at": "2026-12-18T01:20:14Z",
-  "source_commit": "b0b649e8523bdc3cb64f3c86817a5710da43a130",
+  "version": 1797563669,
+  "generated_at": "2026-12-18T03:14:29Z",
+  "source_commit": "821c358be71e9341f903f0d981b1d95f37b8cb83",
   "default": [
     {
       "profile": {
@@ -94,7 +94,7 @@
         "display": {
           "accentColor": "#F06018",
           "description": "A fast filling profile that builds pressure and transitions to a constant flow until the target weight is reached. The benefit is that it retains puck resistance and once dialed in by grind to a peak pressure of 6-9 bar, will maintain the shot time even as the bean ages without adjusting grind size. Adjust the End Flow rate via the Dial to shorten or lengthen the shot time.",
-          "shortDescription": "A versatile, fast filling profile that builds pressure and transitions to a constant flow until the ",
+          "shortDescription": "Fast fill to build pressure, then constant flow to the target weight",
           "image": "/api/v1/profile/image/59894b10354b95395b434b49399966f2.png"
         },
         "author_id": "50e75a28-2b94-400a-bc6b-f4b9e6f3709a",
@@ -837,8 +837,8 @@
         "final_weight": 38,
         "display": {
           "accentColor": "#A45C32",
-          "shortDescription": "Spring lever · 9.5→4.5 bar high-torque · rich, bold body",
-          "description": "High-force twin-spring curve. Starts with a firm 9.5 bar release and holds stronger pressure deeper through the stroke for dense, chocolatey espresso.",
+          "shortDescription": "Spring lever · 9→3.6 bar high-torque · rich, bold body",
+          "description": "High-force twin-spring curve. Starts with a firm 9 bar release and holds stronger pressure deeper through the stroke for dense, chocolatey espresso.",
           "image": "/api/v1/profile/image/ac304ad2b36bb89f046fcdf7031dbd62.png"
         },
         "variables": [],
@@ -930,8 +930,8 @@
         "final_weight": 44,
         "display": {
           "accentColor": "#D49A4A",
-          "shortDescription": "Spring lever · 6.5→2.5 bar gentle taper · bright, sweet clarity",
-          "description": "Low-pressure spring lever curve designed for light roasts. Soft 6.5 bar peak tapers gently down to 2.5 bar to reduce channeling and highlight floral clarity.",
+          "shortDescription": "Spring lever · 6→2.5 bar gentle taper · bright, sweet clarity",
+          "description": "Low-pressure spring lever curve designed for light roasts. Soft 6 bar peak tapers gently down to 2.5 bar to reduce channeling and highlight floral clarity.",
           "image": "/api/v1/profile/image/51d39137ab14bf79b03afb7308fb8dd5.png"
         },
         "variables": [],
@@ -1023,8 +1023,8 @@
         "final_weight": 34,
         "display": {
           "accentColor": "#5C3018",
-          "shortDescription": "Spring lever · 8.5→4.8 bar sustained · thick, creamy crema",
-          "description": "Traditional Italian café spring curve. Long saturation into a steady, slower-decaying 8.5→4.8 bar stroke for velvety texture and classic dark-roast sweetness.",
+          "shortDescription": "Spring lever · 9.8→2.8 bar steep taper · thick, creamy crema",
+          "description": "Traditional Italian café spring curve. Brief 1.8 bar pre-infusion into a strong 9.8 bar peak that tapers steeply to 2.8 bar for velvety texture and classic dark-roast sweetness.",
           "image": "/api/v1/profile/image/7fba00a87c6260b0841fccc72cc64111.png"
         },
         "variables": [],
@@ -1116,8 +1116,8 @@
         "final_weight": 36,
         "display": {
           "accentColor": "#B89B74",
-          "shortDescription": "Direct lever · 5.5→7.8→2.5 bar rise & taper · silky, nuanced",
-          "description": "Emulates a manual direct-lever pull. Pressure builds smoothly from 5.5 to 7.8 bar over the first 4 mm of travel, then tapers gracefully to 2.5 bar.",
+          "shortDescription": "Direct lever · 5.5→7.8→2.2 bar rise & taper · silky, nuanced",
+          "description": "Emulates a manual direct-lever pull. Pressure builds smoothly from 5.5 to 7.8 bar over the first 4 mm of travel, then tapers gracefully to 2.2 bar.",
           "image": "/api/v1/profile/image/6da2249106e57c7393c41fce149bce22.png"
         },
         "variables": [],
@@ -1213,8 +1213,8 @@
         "final_weight": 42,
         "display": {
           "accentColor": "#F0380F",
-          "shortDescription": "Spring lever · 9→6→2.8 bar two-rate taper · sweet & clean",
-          "description": "Two-stage progressive spring curve. Holds higher pressure early for strong extraction, then relaxes into a softer low-pressure finish for a clean, sweet cup.",
+          "shortDescription": "Spring lever · 9.5→6.2→4.4 bar two-rate taper · sweet & clean",
+          "description": "Two-stage progressive spring curve. Starts at 9.5 bar for strong extraction, drops quickly to 6.2 bar, then eases slowly to 4.4 bar for a clean, sweet cup.",
           "image": "/api/v1/profile/image/c82afc65fad92394db5f99a70597a954.png"
         },
         "variables": [],
