@@ -1466,9 +1466,12 @@ async fn the_first_look_keeps_its_delay_and_the_list_never_waits_for_one() {
 /// stays on only learns of a new list a day later.
 /// Expected: [`REQUEST_COOLDOWN`] (30 minutes) from the last look, whether it
 /// worked or not, to the next one a request can start; a request past it
-/// starts exactly one, at once.
-/// Catches: no cooldown, a cooldown that only starts on success, or a
-/// request that claims the look and does not wake the refresher.
+/// starts exactly one, at once; before the first look a request starts
+/// none, however long ago the machine started (that look has its own delay).
+/// Catches: no cooldown, a cooldown that only starts on success, a request
+/// that claims the look and does not wake the refresher, or one made before
+/// the first look being kept and served right after it (two looks in a row
+/// on every start).
 #[tokio::test]
 async fn asking_for_the_list_looks_online_once_per_cooldown() {
     assert_eq!(REQUEST_COOLDOWN, Duration::from_secs(30 * 60));
@@ -1479,6 +1482,15 @@ async fn asking_for_the_list_looks_online_once_per_cooldown() {
     let app = boot(root.path(), Some(&published.base), |env| {
         built_for(env, "beta")
     });
+    // Before the first look: the Dial asks as it starts.
+    offered(&app).await;
+    assert!(!app.templates.request_refresh());
+    assert!(
+        !app.templates
+            .request_refresh_at(Instant::now() + 2 * REQUEST_COOLDOWN)
+    );
+    assert_eq!(app.templates.last_look(), None);
+
     let schedule = Schedule {
         first: exactly(Duration::ZERO),
         daily: exactly(HOUR),
