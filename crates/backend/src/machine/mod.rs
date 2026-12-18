@@ -954,6 +954,96 @@ impl Machine {
         }
     }
 
+    /// Sync `temperature_scale` (`classic` or `precise`) to ESP32 NVS when supported.
+    pub fn set_temperature_scale(&self, value: &str) {
+        let current = self
+            .state
+            .lock()
+            .esp_info
+            .as_ref()
+            .and_then(|i| i.temperature_scale.clone());
+        if current.is_none() {
+            tracing::info!(
+                "Deferring temperature_scale sync until supported firmware is connected"
+            );
+            return;
+        }
+        if esp::sync::temperature_scale_in_sync(current.as_deref(), value) {
+            return;
+        }
+        if !self.connected() {
+            tracing::warn!(
+                "Cannot sync temperature_scale to ESP32 because serial connection is not ready"
+            );
+            return;
+        }
+        self.write(&encode::temperature_scale_write(value));
+        tracing::info!("Synced temperature_scale to ESP32: requested={value}");
+        if let Some(info) = self.state.lock().esp_info.as_mut() {
+            info.temperature_scale = Some(value.to_string());
+        }
+    }
+
+    /// Sync `heating_aggression` (`gentle`, `fast`, or `turbo`) to ESP32 NVS when supported.
+    pub fn set_heating_aggression(&self, value: &str) {
+        let current = self
+            .state
+            .lock()
+            .esp_info
+            .as_ref()
+            .and_then(|i| i.heating_aggression.clone());
+        if current.is_none() {
+            tracing::info!(
+                "Deferring heating_aggression sync until supported firmware is connected"
+            );
+            return;
+        }
+        if esp::sync::heating_aggression_in_sync(current.as_deref(), value) {
+            return;
+        }
+        if !self.connected() {
+            tracing::warn!(
+                "Cannot sync heating_aggression to ESP32 because serial connection is not ready"
+            );
+            return;
+        }
+        self.write(&encode::heating_aggression_write(value));
+        tracing::info!("Synced heating_aggression to ESP32: requested={value}");
+        if let Some(info) = self.state.lock().esp_info.as_mut() {
+            info.heating_aggression = Some(value.to_string());
+        }
+    }
+
+    /// Sync `boiling_temperature` (degC) to ESP32 NVS when supported.
+    pub fn set_boiling_temperature(&self, value: f64) {
+        let current = self
+            .state
+            .lock()
+            .esp_info
+            .as_ref()
+            .and_then(|i| i.boiling_temperature);
+        if current.is_none() {
+            tracing::info!(
+                "Deferring boiling_temperature sync until supported firmware is connected"
+            );
+            return;
+        }
+        if esp::sync::boiling_temperature_in_sync(current, value) {
+            return;
+        }
+        if !self.connected() {
+            tracing::warn!(
+                "Cannot sync boiling_temperature to ESP32 because serial connection is not ready"
+            );
+            return;
+        }
+        self.write(&encode::boiling_temperature_write(value));
+        tracing::info!("Synced boiling_temperature to ESP32: requested={value:.2}");
+        if let Some(info) = self.state.lock().esp_info.as_mut() {
+            info.boiling_temperature = Some(value);
+        }
+    }
+
     /// `stopMotorIfHot`: too much energy through the motor in the last ten
     /// minutes stops the shot and blocks brewing for ten minutes.
     fn stop_motor_if_hot(&self, app: &App, shot: &ShotData, sensors: &SensorData) {

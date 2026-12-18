@@ -100,6 +100,15 @@ fn validate(user: &Map<String, Value>, target: &str, value: &Value) -> Result<()
     if target == keys::SCREEN_BRIGHTNESS {
         validate_screen_brightness(value.as_f64().unwrap_or(f64::NAN)).map_err(Refusal::Other)?;
     }
+    if target == keys::TEMPERATURE_SCALE {
+        validate_temperature_scale(value).map_err(Refusal::Other)?;
+    }
+    if target == keys::HEATING_AGGRESSION {
+        validate_heating_aggression(value).map_err(Refusal::Other)?;
+    }
+    if target == keys::BOILING_TEMPERATURE {
+        validate_boiling_temperature(value.as_f64().unwrap_or(f64::NAN)).map_err(Refusal::Other)?;
+    }
     Ok(())
 }
 
@@ -137,6 +146,39 @@ pub fn validate_screen_brightness(value: f64) -> Result<(), String> {
         "screen_brightness must be between {:.2} and {:.2}",
         config::SCREEN_BRIGHTNESS_MIN,
         config::SCREEN_BRIGHTNESS_MAX
+    ))
+}
+
+pub fn validate_temperature_scale(value: &Value) -> Result<(), String> {
+    match value.as_str() {
+        Some(v) if config::TEMPERATURE_SCALES.contains(&v) => Ok(()),
+        _ => Err(format!(
+            "unsupported temperature scale: {}",
+            python_str(value)
+        )),
+    }
+}
+
+pub fn validate_heating_aggression(value: &Value) -> Result<(), String> {
+    match value.as_str() {
+        Some(v) if config::HEATING_AGGRESSIONS.contains(&v) => Ok(()),
+        _ => Err(format!(
+            "unsupported heating aggression: {}",
+            python_str(value)
+        )),
+    }
+}
+
+pub fn validate_boiling_temperature(value: f64) -> Result<(), String> {
+    if value.is_finite()
+        && (config::BOILING_TEMPERATURE_MIN..=config::BOILING_TEMPERATURE_MAX).contains(&value)
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "boiling_temperature must be between {:.1} and {:.1} C",
+        config::BOILING_TEMPERATURE_MIN,
+        config::BOILING_TEMPERATURE_MAX
     ))
 }
 
@@ -221,7 +263,10 @@ async fn post(app: Arc<App>, req: Request) -> Reply {
     };
     let mut reply = Reply::base();
     for (target, mut value) in entries {
-        if target == keys::PROFILE_PARTIAL_RETRACTION || target == keys::SCREEN_BRIGHTNESS {
+        if target == keys::PROFILE_PARTIAL_RETRACTION
+            || target == keys::SCREEN_BRIGHTNESS
+            || target == keys::BOILING_TEMPERATURE
+        {
             // isinstance(True, int) holds in Python.
             if let Some(i) = value.as_i64() {
                 value = json!(i as f64);
@@ -337,6 +382,17 @@ async fn post(app: Arc<App>, req: Request) -> Reply {
             keys::PROFILE_TARE_BEHAVIOR => app
                 .machine
                 .set_tare_behavior(value.as_str().unwrap_or_default()),
+            keys::TEMPERATURE_SCALE => app
+                .machine
+                .set_temperature_scale(value.as_str().unwrap_or(config::TEMPERATURE_SCALE_CLASSIC)),
+            keys::HEATING_AGGRESSION => app
+                .machine
+                .set_heating_aggression(value.as_str().unwrap_or(config::HEATING_AGGRESSION_TURBO)),
+            keys::BOILING_TEMPERATURE => app.machine.set_boiling_temperature(
+                value
+                    .as_f64()
+                    .unwrap_or(config::BOILING_TEMPERATURE_DEFAULT),
+            ),
             keys::SHOT_DATA_SHARING => app.shot_sharing.on_setting_changed(&app, &value),
             keys::SCREEN_BRIGHTNESS => {
                 let brightness = value.as_f64().unwrap_or(config::SCREEN_BRIGHTNESS_DEFAULT);

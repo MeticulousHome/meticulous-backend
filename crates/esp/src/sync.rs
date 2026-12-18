@@ -61,6 +61,22 @@ pub fn auto_purge_in_sync(esp_value: Option<bool>, desired: bool) -> bool {
     esp_value == Some(desired)
 }
 
+/// Skip writing `temperature_scale` when the ESP32 already reports it.
+pub fn temperature_scale_in_sync(esp_value: Option<&str>, desired: &str) -> bool {
+    esp_value == Some(desired)
+}
+
+/// Skip writing `heating_aggression` when the ESP32 already reports it.
+pub fn heating_aggression_in_sync(esp_value: Option<&str>, desired: &str) -> bool {
+    esp_value == Some(desired)
+}
+
+/// Skip writing `boiling_temperature` when the ESP32 already holds the value
+/// within 1e-3 degC.
+pub fn boiling_temperature_in_sync(esp_value: Option<f64>, desired: f64) -> bool {
+    esp_value.is_some_and(|current| current.is_finite() && (current - desired).abs() <= 1e-3)
+}
+
 /// What `Machine._handleNvsResponse` makes of `nvs_response,<key>,<value>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NvsReply {

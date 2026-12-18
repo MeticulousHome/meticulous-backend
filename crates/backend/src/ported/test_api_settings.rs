@@ -637,6 +637,80 @@ async fn post_unknown_tare_behavior_returns_400() {
     bench.assert_rejected(&reply, 400, "unsupported tare behavior: sideways");
 }
 
+#[tokio::test]
+async fn post_temperature_controls_are_written_when_firmware_supports_them() {
+    let bench = Bench::new();
+    bench.set_esp_info(esp::EspInfo {
+        temperature_scale: Some("classic".into()),
+        heating_aggression: Some("turbo".into()),
+        boiling_temperature: Some(100.0),
+        ..esp::EspInfo::default()
+    });
+
+    let reply = bench
+        .post_settings(json!({
+            "temperature_scale": "precise",
+            "heating_aggression": "gentle",
+            "boiling_temperature": 93.5,
+        }))
+        .await;
+
+    assert_eq!(reply.status_code(), 200);
+    let writes = bench.writes();
+    assert!(writes.contains(&b"nvs_request,write,temperature_scale_key,precise\x03".to_vec()));
+    assert!(writes.contains(&b"nvs_request,write,heating_aggression_key,gentle\x03".to_vec()));
+    assert!(writes.contains(&b"nvs_request,write,boiling_temperature_key,93.5\x03".to_vec()));
+    bench.assert_saved(json!({
+        "temperature_scale": "precise",
+        "heating_aggression": "gentle",
+        "boiling_temperature": 93.5,
+    }));
+}
+
+#[tokio::test]
+async fn post_temperature_controls_reject_invalid_values() {
+    let bench = Bench::new();
+    let r1 = bench
+        .post_settings(json!({"temperature_scale": "kelvin"}))
+        .await;
+    bench.assert_rejected(&r1, 400, "unsupported temperature scale: kelvin");
+
+    let r2 = bench
+        .post_settings(json!({"heating_aggression": "ludicrous"}))
+        .await;
+    bench.assert_rejected(&r2, 400, "unsupported heating aggression: ludicrous");
+
+    let r3 = bench
+        .post_settings(json!({"boiling_temperature": 70.0}))
+        .await;
+    bench.assert_rejected(
+        &r3,
+        400,
+        "boiling_temperature must be between 85.0 and 102.0 C",
+    );
+}
+
+#[tokio::test]
+async fn post_temperature_controls_deferred_on_older_firmware_and_coerces_int() {
+    let bench = Bench::new();
+    let reply = bench
+        .post_settings(json!({
+            "temperature_scale": "precise",
+            "heating_aggression": "fast",
+            "boiling_temperature": 94,
+        }))
+        .await;
+
+    assert_eq!(reply.status_code(), 200);
+    assert_eq!(bench.writes(), no_writes());
+    bench.assert_saved(json!({
+        "temperature_scale": "precise",
+        "heating_aggression": "fast",
+        "boiling_temperature": 94.0,
+    }));
+    assert!(bench.user()["boiling_temperature"].is_f64());
+}
+
 /// tests/test_api_settings.py::TestSettingsAPI::test_post_shot_data_sharing_opt_in_generates_a_sharing_id
 #[tokio::test]
 async fn post_shot_data_sharing_opt_in_generates_a_sharing_id() {
