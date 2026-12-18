@@ -899,14 +899,16 @@ async fn asking_for_the_list_never_waits_and_looks_online_once_per_cooldown() {
     assert!(!failing.templates.request_refresh());
 }
 
-/// Regression: the test harnesses, the emulator or a build still carrying a
-/// placeholder address reach out to the internet; or a real machine never
-/// looks for updates.
-/// Expected: the rule in [`TemplateCatalog::new`]: online on a machine, and
-/// elsewhere only when `PROFILE_CATALOG_URL` names a base; never with a base
-/// holding `PLACEHOLDER`.
+/// Regression: the test harnesses or the emulator reach out to the internet;
+/// or a real machine never looks for updates, because the refresh is off
+/// everywhere or the build still carries a placeholder address.
+/// Expected: the rule in [`TemplateCatalog::new`]: online on a machine, at
+/// [`DEFAULT_BASE_URL`](super::DEFAULT_BASE_URL) unless `PROFILE_CATALOG_URL`
+/// names another base; elsewhere only when that variable is set; never with
+/// a base holding `PLACEHOLDER`.
 /// Catches: the boot harness fetching (it fakes the hardware and names no
-/// base), or the refresher running against a placeholder host.
+/// base), the refresher running against a placeholder host, or a release
+/// whose built-in address is a placeholder again (updates silently off).
 #[tokio::test]
 async fn only_a_machine_or_an_explicit_base_looks_online() {
     let root = tempfile::tempdir().expect("root");
@@ -931,10 +933,10 @@ async fn only_a_machine_or_an_explicit_base_looks_online() {
     assert!(!catalog(true, false, None).is_online());
     assert!(!catalog(false, true, None).is_online());
     assert!(!catalog(false, false, Some("https://PLACEHOLDER.example/v1")).is_online());
-    assert_eq!(
-        catalog(false, false, None).base_url(),
-        super::DEFAULT_BASE_URL
-    );
+    // A machine with nothing in its environment: the published catalog.
+    let machine = catalog(false, false, None);
+    assert_eq!(machine.base_url(), super::DEFAULT_BASE_URL);
+    assert!(machine.is_online());
 
     // The test app (emulated, hardware faked, no base): nothing to wake and
     // a refresher that ends at once.

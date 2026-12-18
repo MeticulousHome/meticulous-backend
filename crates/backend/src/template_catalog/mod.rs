@@ -44,10 +44,11 @@ use manifest::{Entry, Image, MAX_MANIFEST_BYTES, Manifest, backend_meets, firmwa
 pub use refresh::run_refresher;
 
 /// Where the catalog is published: `<base>/<channel>/manifest.json` and
-/// `<base>/images/<md5>.png`. The one place that names it;
-/// [`BASE_URL_VARIABLE`] points a development machine somewhere else.
+/// `<base>/images/<md5>.png`, in a public storage bucket that needs no key.
+/// The one place that names it; [`BASE_URL_VARIABLE`] points a development
+/// machine somewhere else.
 pub const DEFAULT_BASE_URL: &str =
-    "https://PLACEHOLDER-PROJECT-REF.supabase.co/storage/v1/object/public/profile-catalog/v1";
+    "https://kdzdcuhidmhnwcjedgez.supabase.co/storage/v1/object/public/profile-catalog/v1";
 /// The environment variable that replaces [`DEFAULT_BASE_URL`].
 pub const BASE_URL_VARIABLE: &str = "PROFILE_CATALOG_URL";
 /// A base URL holding this is not a real one: nothing is fetched from it.
