@@ -59,6 +59,7 @@ mod socketio_types;
 mod sounds;
 mod ssh_manager;
 mod system_services;
+mod template_catalog;
 #[cfg(test)]
 mod testing;
 mod timezone;
@@ -262,5 +263,8 @@ fn after_listen(app: &Arc<app::App>) {
     if !app.env.hooks.fake_hardware || app.community.has_explicit_api_base() {
         tokio::spawn(community::run_worker(app.clone()));
     }
+    // Returns at once where the catalog is not refreshed online (the boot
+    // harness, the emulator).
+    tokio::spawn(template_catalog::run_refresher(app.clone()));
     app.imager.flash_if_required();
 }

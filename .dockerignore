@@ -12,6 +12,7 @@ target
 # What run_emulated.sh, build-deb.sh and the boot harness write in the checkout
 history
 pour-over-profiles
+profile-catalog-cache
 reports
 alarms
 db-migrations

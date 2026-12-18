@@ -1,0 +1,73 @@
+{
+  "schema": 1,
+  "version": 1797556814,
+  "generated_at": "2026-12-18T01:20:14Z",
+  "source_commit": "b0b649e8523bdc3cb64f3c86817a5710da43a130",
+  "channels": [
+    "stable",
+    "beta",
+    "nightly"
+  ],
+  "images": [
+    {
+      "name": "005e0d4be75aa09efc1fdedc1e8558c7.png",
+      "md5": "005e0d4be75aa09efc1fdedc1e8558c7",
+      "bytes": 146412
+    },
+    {
+      "name": "263c941f35af71109fbb89b4d6d6f3f0.png",
+      "md5": "263c941f35af71109fbb89b4d6d6f3f0",
+      "bytes": 170339
+    },
+    {
+      "name": "51d39137ab14bf79b03afb7308fb8dd5.png",
+      "md5": "51d39137ab14bf79b03afb7308fb8dd5",
+      "bytes": 132310
+    },
+    {
+      "name": "59894b10354b95395b434b49399966f2.png",
+      "md5": "59894b10354b95395b434b49399966f2",
+      "bytes": 129926
+    },
+    {
+      "name": "6da2249106e57c7393c41fce149bce22.png",
+      "md5": "6da2249106e57c7393c41fce149bce22",
+      "bytes": 133307
+    },
+    {
+      "name": "7fba00a87c6260b0841fccc72cc64111.png",
+      "md5": "7fba00a87c6260b0841fccc72cc64111",
+      "bytes": 149460
+    },
+    {
+      "name": "8049ce595c736ada3258169561e5df5b.png",
+      "md5": "8049ce595c736ada3258169561e5df5b",
+      "bytes": 159534
+    },
+    {
+      "name": "9adc8a9bb90ae664e494f509af4ea1e3.png",
+      "md5": "9adc8a9bb90ae664e494f509af4ea1e3",
+      "bytes": 157980
+    },
+    {
+      "name": "ac304ad2b36bb89f046fcdf7031dbd62.png",
+      "md5": "ac304ad2b36bb89f046fcdf7031dbd62",
+      "bytes": 132632
+    },
+    {
+      "name": "c82afc65fad92394db5f99a70597a954.png",
+      "md5": "c82afc65fad92394db5f99a70597a954",
+      "bytes": 129580
+    },
+    {
+      "name": "ca649405efb43d77191128eb470c85e0.png",
+      "md5": "ca649405efb43d77191128eb470c85e0",
+      "bytes": 163479
+    },
+    {
+      "name": "e9b41e4dcbaea58dd5c28e0add895be5.png",
+      "md5": "e9b41e4dcbaea58dd5c28e0add895be5",
+      "bytes": 174094
+    }
+  ]
+}
