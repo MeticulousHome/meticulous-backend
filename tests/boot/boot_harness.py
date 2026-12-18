@@ -152,6 +152,7 @@ def _environment(data_dir: Path, code_root: Path, port: int) -> dict:
         "PROFILE_PATH": user / "profiles",
         "POUR_OVER_PROFILE_PATH": user / "pour-over-profiles",
         "IMAGES_PATH": user / "profile-images",
+        "PROFILE_CATALOG_CACHE": user / "profile-catalog",
         "USER_SOUNDS": user / "sounds",
         "REPORTS_DIR": user / "reports",
         "USER_DB_MIGRATION_DIR": user / ".dbmigrations",
@@ -170,6 +171,7 @@ def _environment(data_dir: Path, code_root: Path, port: int) -> dict:
         "DEFAULT_IMAGES": code_root / "images" / "default",
         "SYSTEM_SOUNDS": code_root / "sounds",
         "SIMPLE_PROFILE": code_root / "simple_profile.json",
+        "PROFILE_CATALOG": code_root / "profile_catalog",
     }
     env = dict(os.environ)
     for key, value in paths.items():
@@ -179,6 +181,9 @@ def _environment(data_dir: Path, code_root: Path, port: int) -> dict:
     env["BACKEND"] = "FIKA"
     env["PORT"] = str(port)
     env["METICULOUS_FAKE_HARDWARE"] = "1"
+    # With the hardware faked the template catalog is only refreshed online
+    # when this names where: a boot must not depend on the internet.
+    env.pop("PROFILE_CATALOG_URL", None)
     env.pop("SENTRY", None)
     env.pop("DEBUG", None)
     env.pop("LOGLEVEL", None)

@@ -99,8 +99,15 @@ async fn list(app: Arc<App>, req: Request) -> Reply {
     Reply::base().dumps(Value::Array(profiles))
 }
 
+/// The templates a new profile starts from. The Dial asks when the user
+/// opens its new-profile menu, which is when a newer list is worth looking
+/// for: in the background, the answer is the list the machine has.
 async fn defaults(app: Arc<App>, _req: Request) -> Reply {
-    Reply::base().dumps(app.simple_profile.defaults())
+    if crate::limited_access::is_limited_access(&app.config) {
+        return Reply::base().dumps(app.simple_profile.defaults());
+    }
+    app.templates.request_refresh();
+    Reply::base().dumps(app.templates.defaults(&app))
 }
 
 /// `json.loads(body, parse_constant=...)` that refuses NaN and Infinity.

@@ -1687,13 +1687,26 @@ async fn image_route_serves_a_stored_image_and_404s_a_missing_one() {
     );
 }
 
-/// tests/test_api_profiles.py::TestEspressoProfileRoutes::test_defaults_returns_the_bundled_simple_profile
+/// tests/test_api_profiles.py::TestEspressoProfileRoutes::test_defaults_returns_the_bundled_simple_profile,
+/// with the list now read from the template catalog: an image that names no
+/// channel serves the `stable` manifest the package ships
+/// (`profile_catalog/stable/manifest.json`), profile after profile. The
+/// catalog's own behaviour is in `template_catalog/tests.rs`.
 #[tokio::test]
-async fn defaults_returns_the_bundled_simple_profile() {
+async fn defaults_returns_the_templates_the_package_ships() {
     let fx = Fx::new();
+    let shipped = repo_json("profile_catalog/stable/manifest.json");
+    let profiles = |list: &str| -> Vec<Value> {
+        shipped[list]
+            .as_array()
+            .expect("list")
+            .iter()
+            .map(|entry| entry["profile"].clone())
+            .collect()
+    };
     assert_eq!(
         fx.get_json("/profile/defaults").await,
-        json!({"default": [simple_profile()], "community": []})
+        json!({"default": profiles("default"), "community": profiles("community")})
     );
 }
 

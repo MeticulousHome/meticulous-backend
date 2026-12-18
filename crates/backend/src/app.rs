@@ -39,6 +39,7 @@ use crate::smoke_validation::SmokeValidationManager;
 use crate::sounds::SoundPlayer;
 use crate::ssh_manager::SshManager;
 use crate::system_services::SystemServices;
+use crate::template_catalog::TemplateCatalog;
 use crate::timezone::TimezoneManager;
 use crate::usb::UsbManager;
 use crate::wifi::{AnnouncerFactory, SystemWifiHost, WifiManager};
@@ -59,6 +60,8 @@ pub struct App {
     pub debug_shots: ShotDebugManager,
     pub profiles: ProfileManager,
     pub simple_profile: SimpleProfile,
+    /// The templates a new profile starts from (`/profile/defaults`).
+    pub templates: TemplateCatalog,
     pub pour_over: PourOverProfileManager,
     pub pour_over_session: crate::pour_over_session::PourOverSessionManager,
     pub history: crate::shot_database::History,
@@ -187,6 +190,13 @@ impl App {
         let system = &env.paths.system;
         let os_update = Arc::new(OsUpdateStatus::new(sio.clone()));
         let ota = Arc::new(UpdateManager::new(config.clone(), system));
+        let templates = TemplateCatalog::new(
+            &env.paths,
+            ota.clone(),
+            env.emulated(),
+            env.hooks.fake_hardware,
+            &lookup,
+        );
         let dbus = Arc::new(DbusMonitor::new(
             config.clone(),
             notifications.clone(),
@@ -268,6 +278,7 @@ impl App {
             debug_shots,
             profiles,
             simple_profile,
+            templates,
             pour_over: PourOverProfileManager::new(env_paths_pour_over),
             pour_over_session,
             history,

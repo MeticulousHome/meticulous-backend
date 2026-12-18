@@ -47,6 +47,12 @@ pub struct Paths {
     pub firmware: PathBuf,
     /// Also built in (`bundled`): used when there is no file here.
     pub simple_profile: PathBuf,
+    /// The package's snapshot of the template catalog (`index.json`,
+    /// `<channel>/manifest.json`, `images/`); the manifests are also built
+    /// in (`bundled`).
+    pub template_catalog: PathBuf,
+    /// The last template catalog fetched online, with its artwork.
+    pub template_catalog_cache: PathBuf,
     /// Where the package's read-only data lives (`/opt/meticulous-backend`).
     pub package_root: PathBuf,
     /// The host OS files the system services read and write.
@@ -249,6 +255,13 @@ impl Env {
             simple_profile: var("SIMPLE_PROFILE")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| package_root.join("simple_profile.json")),
+            template_catalog: var("PROFILE_CATALOG")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| package_root.join("profile_catalog")),
+            template_catalog_cache: path(
+                "PROFILE_CATALOG_CACHE",
+                "/meticulous-user/profile-catalog",
+            ),
             package_root,
         };
         let hooks = TestHooks {
@@ -318,6 +331,8 @@ impl Env {
                 timezone_json: root.join("usr/share/zoneinfo/UI_timezones.json"),
                 firmware: root.join("opt/meticulous-firmware"),
                 simple_profile: repo.join("simple_profile.json"),
+                template_catalog: repo.join("profile_catalog"),
+                template_catalog_cache: user.join("profile-catalog"),
                 package_root: repo,
                 system: SystemPaths::under(root),
             },
