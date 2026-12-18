@@ -24,8 +24,9 @@ from pathlib import Path
 CONTRACTS = Path(__file__).resolve().parent
 
 # The client's device pairing and token methods (meticulous-typescript-api 0.19.0)
-# call routes no backend branch serves yet; the backend side is pull request 404.
-AUTH_GAP = "device pairing and tokens: no backend branch serves these routes yet (#404)"
+# call routes that `beta`, `nightly` and `stable` do not serve. The backend side
+# exists only on the unmerged branch `feat/device-auth`.
+AUTH_GAP = "device pairing and tokens: served only by the unmerged branch feat/device-auth"
 
 KNOWN_GAPS = {
     "GET /api/v1/test/{}": "requestTest() calls a route the backend has never served",
