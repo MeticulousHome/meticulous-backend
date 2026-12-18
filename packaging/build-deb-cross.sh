@@ -27,6 +27,7 @@ cp packaging/met-config.py "$pkg/opt/meticulous-backend/met-config.py"
 cp UI_timezones.json simple_profile.json "$pkg/opt/meticulous-backend/"
 cp -r sounds/. "$pkg/opt/meticulous-backend/sounds/"
 cp images/default/*.png images/default/accent_colors.json "$pkg/opt/meticulous-backend/images/default/"
+cp -r profile_catalog "$pkg/opt/meticulous-backend/profile_catalog"
 
 mkdir -p out
 dpkg-deb --build --root-owner-group "$pkg" "out/meticulous-backend_${version}_arm64.deb"

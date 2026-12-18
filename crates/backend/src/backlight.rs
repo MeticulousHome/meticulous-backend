@@ -1,5 +1,11 @@
 //! `backlight_controller.py`: fade the display's sysfs backlight to a
 //! fraction of its maximum on a background thread.
+//!
+//! The level a client asks for (1 awake, 0.33 on the idle screen, 0 off) is
+//! relative to the user's `screen_brightness` setting: the panel goes to
+//! `level * perceived_to_light(screen_brightness)` of its maximum. The setting
+//! stays linear in how bright the screen looks; only the light it asks of the
+//! panel follows the eye's curve.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,6 +16,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde_json::Value;
 
+use crate::config::{SCREEN_BRIGHTNESS_MAX, SCREEN_BRIGHTNESS_MIN};
 use crate::os_update::python_round;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +30,10 @@ pub struct BacklightController {
     max_brightness_file: PathBuf,
     max_brightness: Mutex<Option<i64>>,
     adjust: Mutex<Option<(Arc<AtomicBool>, JoinHandle<()>)>>,
+    /// The saved `screen_brightness` setting every level is scaled by.
+    screen_brightness: Mutex<f64>,
+    /// The last level a client asked for, re-applied when the setting changes.
+    level: Mutex<f64>,
 }
 
 /// A JSON number or bool as Python arithmetic sees it.
@@ -41,17 +52,43 @@ impl BacklightController {
             max_brightness_file: sysfs_dir.join("max_brightness"),
             max_brightness: Mutex::new(None),
             adjust: Mutex::new(None),
+            screen_brightness: Mutex::new(SCREEN_BRIGHTNESS_MAX),
+            level: Mutex::new(1.0),
         }
     }
 
+    /// Load the saved `screen_brightness` without touching the panel (at
+    /// startup, before any client asked for a level).
+    pub fn load_screen_brightness(&self, value: f64) {
+        *self.screen_brightness.lock() = clamp_screen_brightness(value);
+    }
+
+    /// A new `screen_brightness` was saved: the last level asked for goes to
+    /// it at once, no fade (the Dial's brightness screen already shows the
+    /// value it saves, from its previews).
+    pub fn set_screen_brightness(self: &Arc<Self>, value: f64, leave_hardware_alone: bool) {
+        self.load_screen_brightness(value);
+        let level = *self.level.lock();
+        self.dim(
+            &Value::from(level),
+            &Value::from("curve"),
+            &Value::from(0),
+            None,
+            leave_hardware_alone,
+        );
+    }
+
     /// `BacklightController.dim`: a fade of `target_time` seconds at 75
-    /// steps per second. `leave_hardware_alone` is `Machine.emulated` (and
-    /// the faked hardware).
+    /// steps per second to `target_percent` of the user's brightness.
+    /// `preview` stands in for the saved `screen_brightness` for this fade
+    /// only (the Dial's brightness screen while the knob turns).
+    /// `leave_hardware_alone` is `Machine.emulated` (and the faked hardware).
     pub fn dim(
         self: &Arc<Self>,
         target_percent: &Value,
         interpolation: &Value,
         target_time: &Value,
+        preview: Option<f64>,
         leave_hardware_alone: bool,
     ) {
         let Some(mut target) = as_number(target_percent) else {
@@ -62,7 +99,14 @@ impl BacklightController {
             return;
         };
         target = target.clamp(0.0, 1.0);
-        tracing::info!("Adjusting Brightness to {}", pyfmt::repr_f64(target));
+        *self.level.lock() = target;
+        let scale = preview.map_or_else(|| *self.screen_brightness.lock(), clamp_screen_brightness);
+        tracing::info!(
+            "Adjusting Brightness to {} (screen brightness {})",
+            pyfmt::repr_f64(target),
+            pyfmt::repr_f64(scale)
+        );
+        let target = target * perceived_to_light(scale);
         if leave_hardware_alone {
             return;
         }
@@ -112,6 +156,11 @@ impl BacklightController {
         self.adjust.lock().is_some()
     }
 
+    #[cfg(test)]
+    pub fn screen_brightness(&self) -> f64 {
+        *self.screen_brightness.lock()
+    }
+
     fn current_raw_brightness(&self) -> Result<i64, String> {
         read_int(&self.brightness_file)
     }
@@ -143,7 +192,12 @@ impl BacklightController {
         stop: &AtomicBool,
     ) -> Result<(), String> {
         let current = self.current_raw_brightness()? as f64;
-        let target = python_round(self.max_raw_brightness()? as f64 * target_percent);
+        let mut target = python_round(self.max_raw_brightness()? as f64 * target_percent);
+        // A lit level never rounds to off: a dim screen_brightness on the idle
+        // screen (0.33 of it) would otherwise turn the panel off.
+        if target_percent > 0.0 {
+            target = target.max(1);
+        }
         let interpolation =
             interpolation.ok_or("Interpolation must be 'linear' or 'curve'".to_string())?;
         let target_time = target_time.ok_or("unsupported operand type(s) for *".to_string())?;
@@ -185,6 +239,31 @@ impl BacklightController {
     }
 }
 
+/// The power that maps the linear setting to light (see `perceived_to_light`).
+/// Lower than the 2.2 display gamma on purpose: on the panel's 100 steps it
+/// leaves more distinct levels at the dim end (1 to 25 % of the setting spans
+/// 11 of them).
+const PERCEPTUAL_EXPONENT: f64 = 1.6;
+
+/// The share of the panel's light for a `screen_brightness`. The eye sees
+/// light roughly logarithmically, so the linear setting maps to light on a
+/// power curve, `screen_brightness ^ 1.6`: darker than linear in the middle
+/// (50 % gives a third of the light), all of it at the top. Without it the top
+/// half of the setting looks almost the same and the screen only gets visibly
+/// darker in the last few percent. The bottom of the setting asks for less
+/// than the panel's lowest step; `adjust` keeps a lit level at that step.
+fn perceived_to_light(screen_brightness: f64) -> f64 {
+    clamp_screen_brightness(screen_brightness).powf(PERCEPTUAL_EXPONENT)
+}
+
+fn clamp_screen_brightness(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(SCREEN_BRIGHTNESS_MIN, SCREEN_BRIGHTNESS_MAX)
+    } else {
+        SCREEN_BRIGHTNESS_MAX
+    }
+}
+
 fn read_int(path: &std::path::Path) -> Result<i64, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     pyfmt::py_int(text.trim()).ok_or_else(|| format!("invalid literal for int(): {text:?}"))
@@ -198,5 +277,44 @@ fn python_type(value: &Value) -> &'static str {
         Value::Object(_) => "dict",
         Value::Bool(_) => "bool",
         Value::Number(_) => "float",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The setting maps to light on the 1.6 power curve: all of it at the
+    /// top, less than linear below, and every step brighter than the last.
+    /// Without the curve 50% would be half the light, which looks nearly as
+    /// bright as 100%. Expected values: 0.5^1.6 = 0.3299, 0.25^1.6 = 0.1088,
+    /// 0.01^1.6 = 0.00063.
+    #[test]
+    fn perceived_to_light_is_a_power_curve() {
+        assert!((perceived_to_light(SCREEN_BRIGHTNESS_MAX) - 1.0).abs() < 1e-12);
+        assert!((perceived_to_light(0.5) - 0.3299).abs() < 1e-4);
+        assert!((perceived_to_light(0.25) - 0.1088).abs() < 1e-4);
+        assert!((perceived_to_light(SCREEN_BRIGHTNESS_MIN) - 0.00063).abs() < 1e-5);
+        let steps: Vec<f64> = (1..=100)
+            .map(|p| perceived_to_light(f64::from(p) / 100.0))
+            .collect();
+        for pair in steps.windows(2) {
+            assert!(pair[1] > pair[0]);
+            assert!(pair[1] <= 1.0);
+        }
+        for (p, light) in (1..=99).zip(&steps) {
+            assert!(*light < f64::from(p) / 100.0);
+        }
+    }
+
+    /// Out of range or not a number is clamped as the setting is.
+    #[test]
+    fn perceived_to_light_clamps_like_the_setting() {
+        assert_eq!(
+            perceived_to_light(0.0),
+            perceived_to_light(SCREEN_BRIGHTNESS_MIN)
+        );
+        assert_eq!(perceived_to_light(2.0), 1.0);
+        assert_eq!(perceived_to_light(f64::NAN), 1.0);
     }
 }

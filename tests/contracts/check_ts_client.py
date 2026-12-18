@@ -23,11 +23,22 @@ from pathlib import Path
 
 CONTRACTS = Path(__file__).resolve().parent
 
+# The client's device pairing and token methods (meticulous-typescript-api 0.19.0)
+# call routes that `beta`, `nightly` and `stable` do not serve. The backend side
+# exists only on the unmerged branch `feat/device-auth`.
+AUTH_GAP = "device pairing and tokens: served only by the unmerged branch feat/device-auth"
+
 KNOWN_GAPS = {
     "GET /api/v1/test/{}": "requestTest() calls a route the backend has never served",
     "event actuators": "the backend sends the motor and heater values inside 'sensors'",
     "event communication": "the backend sends the pressure and ADC values inside 'sensors'",
     "Temperatures.t_valv": "the backend's sensors payload has no valve temperature",
+    "GET /api/v1/auth/request/{}": AUTH_GAP,
+    "GET /api/v1/auth/validate": AUTH_GAP,
+    "POST /api/v1/auth/pairing": AUTH_GAP,
+    "POST /api/v1/auth/request": AUTH_GAP,
+    "POST /api/v1/auth/sign_out_all": AUTH_GAP,
+    "POST /api/v1/auth/token": AUTH_GAP,
 }
 
 CALL = re.compile(

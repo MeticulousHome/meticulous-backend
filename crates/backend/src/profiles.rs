@@ -201,6 +201,8 @@ struct State {
     known: HashMap<String, Value>,
     changes: Vec<Value>,
     default_images: Vec<String>,
+    /// The artwork of the template catalog served, by file name.
+    template_images: Vec<String>,
     accent_colors: Map<String, Value>,
     known_images: Vec<String>,
     hover: Hover,
@@ -213,6 +215,7 @@ pub struct ProfileManager {
     default_images_dir: PathBuf,
     config: Arc<ConfigStore>,
     sio: Arc<Sio>,
+    profile_events: tokio::sync::broadcast::Sender<crate::unified_profiles::ProfileMutationEvent>,
     state: Mutex<State>,
 }
 
@@ -223,6 +226,9 @@ impl ProfileManager {
         default_images_dir: PathBuf,
         config: Arc<ConfigStore>,
         sio: Arc<Sio>,
+        profile_events: tokio::sync::broadcast::Sender<
+            crate::unified_profiles::ProfileMutationEvent,
+        >,
     ) -> ProfileManager {
         ProfileManager {
             profiles_dir,
@@ -230,6 +236,7 @@ impl ProfileManager {
             default_images_dir,
             config,
             sio,
+            profile_events,
             state: Mutex::new(State::default()),
         }
     }
@@ -241,6 +248,7 @@ impl ProfileManager {
         }
         self.refresh_image_list();
         app.simple_profile.load();
+        app.templates.activate(app);
         self.refresh_profile_list(app);
         self.ensure_manual_mode_profile(app);
         self.delete_unused_images();
@@ -291,6 +299,17 @@ impl ProfileManager {
             "profile",
             &profile_event_payload(change, profile_id, change_id, brew_type),
         );
+        let parsed_brew_type = brew_type
+            .and_then(crate::unified_profiles::BrewType::parse)
+            .unwrap_or(crate::unified_profiles::BrewType::Espresso);
+        let _ = self
+            .profile_events
+            .send(crate::unified_profiles::ProfileMutationEvent {
+                change,
+                profile_id: profile_id.map(str::to_string),
+                change_id: change_id.map(str::to_string),
+                brew_type: parsed_brew_type,
+            });
     }
 
     fn set_last_profile(&self, profile: &Value) {
@@ -797,7 +816,7 @@ impl ProfileManager {
     /// `_delete_unused_images`.
     pub fn delete_unused_images(&self) {
         tracing::info!("Garbage collecting unused images");
-        let (referenced, known, defaults) = {
+        let (referenced, known, defaults, templates) = {
             let state = self.state.lock();
             let referenced: HashSet<String> = state
                 .known
@@ -809,10 +828,11 @@ impl ProfileManager {
                 referenced,
                 state.known_images.clone(),
                 state.default_images.clone(),
+                state.template_images.clone(),
             )
         };
         for name in known {
-            if defaults.contains(&name) || referenced.contains(&name) {
+            if defaults.contains(&name) || templates.contains(&name) || referenced.contains(&name) {
                 continue;
             }
             match std::fs::remove_file(self.images_dir.join(&name)) {
@@ -821,6 +841,12 @@ impl ProfileManager {
             }
         }
         self.refresh_image_list();
+    }
+
+    /// The images of the templates offered in `/profile/defaults`: kept by
+    /// `delete_unused_images` though no saved profile uses them.
+    pub fn protect_template_images(&self, names: Vec<String>) {
+        self.state.lock().template_images = names;
     }
 
     pub fn default_images(&self) -> Vec<String> {

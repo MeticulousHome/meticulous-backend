@@ -110,6 +110,42 @@ from a checkout of `f403168`.
   sends a request through the real route table, like the Python suite's
   `AsyncHTTPTestCase`.
 
+## Profile templates
+
+`GET /api/v1/profile/defaults` (the Dial's `+`) answers the templates of the
+template catalog (`crates/backend/src/template_catalog/`), not a list built
+into the backend. The catalog is authored in the ProfileDefaults repository
+and published per channel (`stable`, `beta`, `nightly`; an image of any other
+channel uses `stable`) as `<base>/<channel>/manifest.json`, with the artwork
+under `<base>/images/<md5>.png`. `<base>` is `DEFAULT_BASE_URL` in
+`template_catalog/mod.rs`; `PROFILE_CATALOG_URL` replaces it.
+
+- **Two copies, the newer valid one is served.** The package ships a
+  snapshot (`profile_catalog/`, refreshed with
+  `packaging/refresh_profile_catalog.py`), so a machine that never goes
+  online has the templates of its image. A machine that is online keeps the
+  last manifest it fetched under `/meticulous-user/profile-catalog`. The
+  manifest with the higher `version` wins. With neither, or with an empty
+  `default`, the list is the built-in Simple profile.
+- **Refresh in the background.** `template_catalog::run_refresher` looks for
+  a newer manifest 30 to 300 seconds after the server listens (a request
+  does not bring that first look forward: the Dial asks for the list as it
+  starts, and machines that restart together must not ask together), then
+  about daily, and when the list is requested and the last look is older
+  than 30 minutes. A look that fails is tried again about 2, 5 and 15
+  minutes later, then within every hour, until one gets a valid answer. No
+  request waits for any of it. A manifest is taken whole or not at all
+  (`refresh.rs` lists the conditions); any failure keeps the list the
+  machine has. The fetch follows no redirect and is https only unless
+  `PROFILE_CATALOG_URL` names the base. Off for the emulator and with the
+  hardware faked, unless that variable is set.
+- **Templates are not profiles.** Nothing in the catalog reads or writes a
+  saved profile. A template's id must be a canonical UUID: a client saves
+  the profile made from it under that id. The artwork is copied to the profile image folder and kept
+  out of the unused-image cleanup (`ProfileManager::protect_template_images`).
+- Limited access (a factory machine) answers Simple alone, from
+  `simple_profile.rs`.
+
 ## Wi-Fi config request tracing
 
 The Qt Dial sends a fresh UUIDv4 (32 lowercase hex digits) in `X-Meticulous-Wifi-Trace` on
@@ -168,11 +204,12 @@ client's `src/types.ts`.
 - **Data files**: the .deb installs the read-only data under
   `/opt/meticulous-backend` (`tests/package/verify_package.py` checks every
   tracked one ships). The small files the backend parses
-  (`simple_profile.json`, the default sound theme's `config.json`, the default
-  images' `accent_colors.json`) are also built into the binary
+  (`simple_profile.json`, the template catalog's manifests, the default sound
+  theme's `config.json`, the default images' `accent_colors.json`) are also
+  built into the binary
   (`crates/backend/src/bundled.rs`): a file on disk wins, a missing one falls
-  back to the built-in copy with a WARNING. The sounds and the default
-  profile images stay files only.
+  back to the built-in copy with a WARNING. The sounds, the default profile
+  images and the template artwork stay files only.
 - **Debug info**: the release profile keeps debug info without types
   (`debug = "limited"`); `Dockerfile.deb` and
   `packaging/build-deb-cross.sh` split them into

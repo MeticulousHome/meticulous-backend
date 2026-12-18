@@ -74,6 +74,8 @@ COPY packaging/met-config.py /pkg/opt/meticulous-backend/met-config.py
 COPY UI_timezones.json simple_profile.json /pkg/opt/meticulous-backend/
 COPY sounds/ /pkg/opt/meticulous-backend/sounds/
 COPY images/default/*.png images/default/accent_colors.json /pkg/opt/meticulous-backend/images/default/
+# The template catalog's snapshot: index.json, <channel>/manifest.json, images/.
+COPY profile_catalog/ /pkg/opt/meticulous-backend/profile_catalog/
 
 RUN mkdir -p /out && dpkg-deb --build --root-owner-group /pkg /out/meticulous-backend_${VERSION}_${ARCH}.deb
 # Not installed: the debug file that symbolicates this package's binary.
