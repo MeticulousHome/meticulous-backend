@@ -216,10 +216,16 @@ async fn init_seeds_the_manual_mode_profile_after_refreshing() {
         .expect("seeded profile");
     assert_eq!(seeded["name"], "Manual mode");
     assert_eq!(seeded["manual"], true);
-    assert_eq!(
-        stored_files(&fresh),
-        vec![format!("{MANUAL_MODE_PROFILE_ID}.json")]
+    let mut expected_files = vec![format!("{MANUAL_MODE_PROFILE_ID}.json")];
+    expected_files.extend(
+        fresh
+            .recommended_profiles
+            .get()
+            .into_iter()
+            .filter_map(|p| p["id"].as_str().map(|id| format!("{id}.json"))),
     );
+    expected_files.sort();
+    assert_eq!(stored_files(&fresh), expected_files);
 }
 
 // --- locating the manual shot ------------------------------------------------

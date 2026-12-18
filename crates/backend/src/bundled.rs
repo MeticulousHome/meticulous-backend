@@ -20,6 +20,10 @@
 /// `simple_profile.json`, read by [`crate::simple_profile::SimpleProfile`].
 pub const SIMPLE_PROFILE: &str = include_str!("../../../simple_profile.json");
 
+/// `recommended_profiles.json`, read by
+/// [`crate::recommended_profiles::RecommendedProfiles`].
+pub const RECOMMENDED_PROFILES: &str = include_str!("../../../recommended_profiles.json");
+
 /// `sounds/default/config.json`: the default sound theme's event to file
 /// map, read by [`crate::sounds::SoundPlayer`].
 pub const DEFAULT_SOUND_THEME: &str = include_str!("../../../sounds/default/config.json");
@@ -69,6 +73,7 @@ mod tests {
             env.paths.default_images = images;
             env.paths.system_sounds = root.join("sounds");
             env.paths.simple_profile = root.join("simple_profile.json");
+            env.paths.recommended_profiles = root.join("recommended_profiles.json");
             env.paths.package_root = root.clone();
         });
         app.profiles.init(&app);
@@ -106,6 +111,7 @@ mod tests {
         let stripped = booted(true);
         let (full, stripped) = (&full.app, &stripped.app);
         assert!(!stripped.env.paths.simple_profile.exists());
+        assert!(!stripped.env.paths.recommended_profiles.exists());
         assert!(!stripped.env.paths.system_sounds.exists());
         assert!(
             !stripped
@@ -210,5 +216,11 @@ mod tests {
         }
         let profile: Value = serde_json::from_str(super::SIMPLE_PROFILE).expect("JSON");
         assert!(profile["id"].is_string());
+        let recommended: Value = serde_json::from_str(super::RECOMMENDED_PROFILES).expect("JSON");
+        let list = recommended.as_array().expect("recommended profiles array");
+        assert!(!list.is_empty());
+        for entry in list {
+            assert!(entry["id"].is_string());
+        }
     }
 }

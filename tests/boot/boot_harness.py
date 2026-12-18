@@ -168,8 +168,10 @@ def _environment(data_dir: Path, code_root: Path, port: int) -> dict:
         "ISSUE_PATH": data_dir / "etc-issue",
         "METICULOUS_PACKAGE_ROOT": code_root,
         "DEFAULT_IMAGES": code_root / "images" / "default",
+        "RECOMMENDED_IMAGES": code_root / "images" / "recommended",
         "SYSTEM_SOUNDS": code_root / "sounds",
         "SIMPLE_PROFILE": code_root / "simple_profile.json",
+        "RECOMMENDED_PROFILES": code_root / "recommended_profiles.json",
     }
     env = dict(os.environ)
     for key, value in paths.items():

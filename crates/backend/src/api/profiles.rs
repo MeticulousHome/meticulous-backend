@@ -100,7 +100,22 @@ async fn list(app: Arc<App>, req: Request) -> Reply {
 }
 
 async fn defaults(app: Arc<App>, _req: Request) -> Reply {
-    Reply::base().dumps(app.simple_profile.defaults())
+    if crate::limited_access::is_limited_access(&app.config) {
+        return Reply::base().dumps(app.simple_profile.defaults());
+    }
+    let mut default = app.recommended_profiles.get();
+    if let Some(simple) = app.simple_profile.get() {
+        let simple_id = simple.get("id").and_then(Value::as_str);
+        let duplicate = simple_id.is_some_and(|id| {
+            default
+                .iter()
+                .any(|p| p.get("id").and_then(Value::as_str) == Some(id))
+        });
+        if !duplicate {
+            default.push(simple);
+        }
+    }
+    Reply::base().dumps(json!({"default": default, "community": []}))
 }
 
 /// `json.loads(body, parse_constant=...)` that refuses NaN and Infinity.
