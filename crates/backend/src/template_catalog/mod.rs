@@ -16,6 +16,10 @@
 //! With neither, or with nothing to offer in `default`, the list is the
 //! built-in Simple profile alone, so the `+` screen always has a way forward.
 //!
+//! A manifest whose `default` does not start with the template every Dial
+//! without a picker builds new profiles from (`default[0]`, Simple today) is
+//! the authoring side's to avoid; the shipped snapshot is tested for it.
+//!
 //! Templates only feed that list. A profile the user made from one is theirs:
 //! nothing here reads, changes or deletes a saved profile. `seed` (which
 //! templates a new machine's carousel starts with) is carried and not acted
@@ -27,6 +31,7 @@ mod refresh;
 mod tests;
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -86,11 +91,14 @@ struct State {
     /// `None` until the sources were read.
     channel: Option<&'static str>,
     active: Option<Arc<Active>>,
-    last_check: Option<Instant>,
+    /// When a newer list was last looked for; `None` before the first look.
+    last_look: Option<Instant>,
 }
 
 pub struct TemplateCatalog {
     base_url: String,
+    /// The base came from [`BASE_URL_VARIABLE`], not from the build.
+    explicit_base: bool,
     online: bool,
     snapshot_dir: PathBuf,
     cache_dir: PathBuf,
@@ -121,6 +129,7 @@ impl TemplateCatalog {
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
         TemplateCatalog {
             online: (explicit.is_some() || on_a_machine) && !base_url.contains(PLACEHOLDER_MARKER),
+            explicit_base: explicit.is_some(),
             base_url,
             snapshot_dir: paths.template_catalog.clone(),
             cache_dir: paths.template_catalog_cache.clone(),
@@ -138,6 +147,17 @@ impl TemplateCatalog {
     /// Whether this backend looks for newer lists online.
     pub fn is_online(&self) -> bool {
         self.online
+    }
+
+    /// Whether the catalog may only be fetched over https: always, except
+    /// from a base the environment names (a developer's or a test's server).
+    pub(crate) fn https_only(&self) -> bool {
+        !self.explicit_base
+    }
+
+    /// When a newer list was last looked for.
+    pub(crate) fn last_look(&self) -> Option<Instant> {
+        self.state.lock().last_look
     }
 
     /// Read the snapshot and the cached manifest of this image's channel and
@@ -235,6 +255,31 @@ impl TemplateCatalog {
     /// are still intact. Anything else is left for the next update to
     /// replace.
     fn read_cache(&self, channel: &'static str) -> Option<Manifest> {
+        self.read_cache_with(channel, Manifest::parse)
+    }
+
+    /// [`read_cache`](Self::read_cache) with the parser to use. The cached
+    /// file is whatever was last left on the disk, read while the backend
+    /// starts: if reading it panics (a parser or validator bug on that very
+    /// input) the cache is not usable, and the machine still starts on its
+    /// package's list.
+    fn read_cache_with(
+        &self,
+        channel: &'static str,
+        parse: impl Fn(&str, &str) -> Result<Manifest, String>,
+    ) -> Option<Manifest> {
+        let read = std::panic::AssertUnwindSafe(|| self.read_cache_unguarded(channel, parse));
+        std::panic::catch_unwind(read).unwrap_or_else(|_| {
+            tracing::error!("Ignoring the cached template catalog: reading it panicked");
+            None
+        })
+    }
+
+    fn read_cache_unguarded(
+        &self,
+        channel: &'static str,
+        parse: impl Fn(&str, &str) -> Result<Manifest, String>,
+    ) -> Option<Manifest> {
         let path = self.cached_manifest(channel);
         let size = std::fs::metadata(&path).ok()?.len();
         let text = if size > MAX_MANIFEST_BYTES as u64 {
@@ -242,7 +287,7 @@ impl TemplateCatalog {
         } else {
             std::fs::read_to_string(&path).map_err(|e| e.to_string())
         };
-        let manifest = match text.and_then(|text| Manifest::parse(&text, channel)) {
+        let manifest = match text.and_then(|text| parse(&text, channel)) {
             Ok(manifest) => manifest,
             Err(error) => {
                 tracing::warn!("Ignoring the cached template catalog: {error}");
@@ -268,8 +313,29 @@ impl TemplateCatalog {
         self.cache_dir.join(channel).join("manifest.json")
     }
 
+    /// The artwork of every cached manifest: one folder for all channels,
+    /// the files being named by their content.
     fn cached_artwork(&self) -> PathBuf {
         self.cache_dir.join("images")
+    }
+
+    /// Where the artwork of a manifest being fetched waits until all of it
+    /// is there.
+    fn staged_artwork(&self) -> PathBuf {
+        self.cache_dir.join("incoming")
+    }
+
+    /// The artwork files the cached manifests list, whatever their channel:
+    /// an image built for another channel may have left one that is still
+    /// good when the machine returns to it.
+    fn cached_artwork_in_use(&self) -> HashSet<String> {
+        CHANNELS
+            .iter()
+            .filter_map(|channel| std::fs::read_to_string(self.cached_manifest(channel)).ok())
+            .filter_map(|text| serde_json::from_str::<Value>(&text).ok())
+            .flat_map(|manifest| manifest["images"].as_array().cloned().unwrap_or_default())
+            .filter_map(|image| image["name"].as_str().map(str::to_string))
+            .collect()
     }
 
     /// `ProfileManager::init`: read the sources and make the artwork of the
@@ -358,7 +424,13 @@ impl TemplateCatalog {
 
     /// The list was asked for: have [`run_refresher`] look for a newer one,
     /// unless one was looked for within [`REQUEST_COOLDOWN`]. Returns at
-    /// once, whether a check was asked for; the answer never waits for it.
+    /// once, whether a look was asked for; the answer never waits for it.
+    ///
+    /// Before the first look nothing is asked for. The Dial requests the
+    /// list as it starts and on every reconnect, so a request arrives
+    /// seconds after every start; the first look keeps the random delay the
+    /// refresher gave it, or machines that start together would all ask in
+    /// the same seconds.
     pub fn request_refresh(&self) -> bool {
         self.request_refresh_at(Instant::now())
     }
@@ -369,13 +441,13 @@ impl TemplateCatalog {
         }
         {
             let mut state = self.state.lock();
-            let recent = state
-                .last_check
-                .is_some_and(|at| now.saturating_duration_since(at) < REQUEST_COOLDOWN);
-            if recent {
+            let due = state
+                .last_look
+                .is_some_and(|at| now.saturating_duration_since(at) >= REQUEST_COOLDOWN);
+            if !due {
                 return false;
             }
-            state.last_check = Some(now);
+            state.last_look = Some(now);
         }
         self.wake.notify_one();
         true

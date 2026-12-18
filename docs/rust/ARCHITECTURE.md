@@ -128,13 +128,20 @@ under `<base>/images/<md5>.png`. `<base>` is `DEFAULT_BASE_URL` in
   manifest with the higher `version` wins. With neither, or with an empty
   `default`, the list is the built-in Simple profile.
 - **Refresh in the background.** `template_catalog::run_refresher` looks for
-  a newer manifest a few minutes after boot, about daily, and when the list
-  is requested and the last look is older than 30 minutes. No request waits
-  for it. A manifest is taken whole or not at all (`refresh.rs` lists the
-  conditions); any failure keeps the list the machine has. Off for the
-  emulator and with the hardware faked, unless `PROFILE_CATALOG_URL` is set.
+  a newer manifest 30 to 300 seconds after the server listens (a request
+  does not bring that first look forward: the Dial asks for the list as it
+  starts, and machines that restart together must not ask together), then
+  about daily, and when the list is requested and the last look is older
+  than 30 minutes. A look that fails is tried again about 2, 5 and 15
+  minutes later, then within every hour, until one gets a valid answer. No
+  request waits for any of it. A manifest is taken whole or not at all
+  (`refresh.rs` lists the conditions); any failure keeps the list the
+  machine has. The fetch follows no redirect and is https only unless
+  `PROFILE_CATALOG_URL` names the base. Off for the emulator and with the
+  hardware faked, unless that variable is set.
 - **Templates are not profiles.** Nothing in the catalog reads or writes a
-  saved profile. The artwork is copied to the profile image folder and kept
+  saved profile. A template's id must be a canonical UUID: a client saves
+  the profile made from it under that id. The artwork is copied to the profile image folder and kept
   out of the unused-image cleanup (`ProfileManager::protect_template_images`).
 - Limited access (a factory machine) answers Simple alone, from
   `simple_profile.rs`.

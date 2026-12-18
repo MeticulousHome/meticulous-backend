@@ -170,12 +170,14 @@ fn parse_entry(item: &Value, images: &HashSet<&str>) -> Result<Entry, String> {
     let Some(profile @ Value::Object(_)) = item.get("profile") else {
         return Err("no profile object".into());
     };
-    let Some(id) = profile
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-    else {
-        return Err("the profile has no id".into());
+    let id = match profile.get("id") {
+        Some(Value::String(id)) if is_canonical_uuid(id) => id,
+        Some(id) => {
+            return Err(format!(
+                "the profile id {id} is not a UUID in canonical form"
+            ));
+        }
+        None => return Err("the profile has no id".into()),
     };
     let seed = match item.get("seed") {
         None => false,
@@ -220,6 +222,14 @@ fn parse_entry(item: &Value, images: &HashSet<&str>) -> Result<Entry, String> {
     })
 }
 
+/// `8-4-4-4-12` lowercase hexadecimal digits: what a template's id must be.
+/// The schema's `format: uuid` is not asserted by the validator, and a client
+/// saves the profile made from a template as `<profiles>/<id>.json`, so an id
+/// must never be something that names another path.
+pub fn is_canonical_uuid(id: &str) -> bool {
+    uuid::Uuid::try_parse(id).is_ok_and(|uuid| uuid.hyphenated().to_string() == id)
+}
+
 /// `1.4` as `[1, 4]`; `None` for anything but dotted numbers.
 fn dotted(version: &str) -> Option<Vec<u64>> {
     version
@@ -230,7 +240,8 @@ fn dotted(version: &str) -> Option<Vec<u64>> {
 }
 
 /// Whether `current` is at least `required`, number by number (`0.2` is
-/// `0.2.0`). A requirement that cannot be read is not met.
+/// `0.2.0`). A requirement that cannot be read, an empty string included, is
+/// not met.
 pub fn version_at_least(current: &str, required: &str) -> bool {
     let (Some(mut current), Some(mut required)) = (dotted(current), dotted(required)) else {
         return false;
@@ -241,13 +252,19 @@ pub fn version_at_least(current: &str, required: &str) -> bool {
     current >= required
 }
 
-/// `min_backend` against this backend's version; no requirement is met.
+/// `min_backend` against this backend's version; no requirement (null) is
+/// met.
+///
+/// A known limit: the version is the workspace package's, which every build
+/// so far carries unchanged, so this cannot yet tell two releases apart. It
+/// starts to once the package version moves with the releases.
 pub fn backend_meets(required: Option<&str>) -> bool {
     required.is_none_or(|required| version_at_least(BACKEND_VERSION, required))
 }
 
 /// `min_firmware` against the release of the firmware the ESP32 reports
-/// (`1.4.2` of `1.4.2-beta-...`). Unknown firmware meets no requirement.
+/// (`1.4.2` of `1.4.2-beta-...`). Unknown firmware meets no requirement, and
+/// a requirement that cannot be read, an empty string included, is not met.
 pub fn firmware_meets(running: Option<&str>, required: Option<&str>) -> bool {
     let Some(required) = required else {
         return true;

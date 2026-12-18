@@ -50,6 +50,17 @@ class CatalogError(Exception):
     pass
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """The backend follows no redirect when it fetches the catalog; a tree it
+    could not read must not become its snapshot."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
 def default_base() -> str:
     """The base URL built into the backend, the one place that names it."""
     found = re.search(r'DEFAULT_BASE_URL: &str =\s*"([^"]+)"', BACKEND_SOURCE.read_text())
@@ -62,7 +73,7 @@ def fetch(url: str, max_bytes: int) -> bytes:
     if not url.startswith(("https://", "http://")):
         raise CatalogError(f"{url} is not an http(s) URL")
     try:
-        with urllib.request.urlopen(url, timeout=TIMEOUT_SECONDS) as response:
+        with OPENER.open(url, timeout=TIMEOUT_SECONDS) as response:
             if response.status != 200:
                 raise CatalogError(f"{url} answered HTTP {response.status}")
             body = response.read(max_bytes + 1)
