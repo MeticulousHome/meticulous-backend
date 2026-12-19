@@ -20,6 +20,7 @@ export DEBUG=y
 export USER_SOUNDS=./sounds
 export DEFAULT_IMAGES=./images/default
 export IMAGES_PATH=./images/profile-images
+export PROFILE_CATALOG_CACHE=./profile-catalog-cache
 export TIMEZONE_JSON_FILE_PATH=./UI_timezones.json
 export USER_DB_MIGRATION_DIR=./db-migrations
 export ALARMS_PATH=./alarms
@@ -29,7 +30,8 @@ export REPORTS_DIR=./reports
 export REDACTION_KEY_PATH=./config/.redaction_key
 export DEVICE_UUID_CACHE_PATH=./config/.device-identity/device-uuid
 # The read-only data the package installs in /opt/meticulous-backend (system
-# sounds, default images, simple_profile.json) comes from the checkout.
+# sounds, default images, simple_profile.json, profile_catalog) comes from the
+# checkout.
 export METICULOUS_PACKAGE_ROOT=$PWD
 
 if [ -z "${METICULOUS_BACKEND_BIN:-}" ]; then

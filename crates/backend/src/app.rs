@@ -39,6 +39,7 @@ use crate::smoke_validation::SmokeValidationManager;
 use crate::sounds::SoundPlayer;
 use crate::ssh_manager::SshManager;
 use crate::system_services::SystemServices;
+use crate::template_catalog::TemplateCatalog;
 use crate::timezone::TimezoneManager;
 use crate::usb::UsbManager;
 use crate::wifi::{AnnouncerFactory, SystemWifiHost, WifiManager};
@@ -59,7 +60,10 @@ pub struct App {
     pub debug_shots: ShotDebugManager,
     pub profiles: ProfileManager,
     pub simple_profile: SimpleProfile,
+    /// The templates a new profile starts from (`/profile/defaults`).
+    pub templates: TemplateCatalog,
     pub pour_over: PourOverProfileManager,
+    pub pour_over_session: crate::pour_over_session::PourOverSessionManager,
     pub history: crate::shot_database::History,
     pub shot_sharing: ShotDataSharing,
     pub reports: BugReports,
@@ -90,12 +94,33 @@ pub struct App {
     pub timezone: Arc<TimezoneManager>,
     pub wifi: Arc<WifiManager>,
     pub gatt: Arc<GattServer>,
+    pub profile_events:
+        tokio::sync::broadcast::Sender<crate::unified_profiles::ProfileMutationEvent>,
+    pub brew_events: tokio::sync::broadcast::Sender<crate::unified_profiles::BrewCompletedEvent>,
+    pub community: Arc<crate::community::CommunityService>,
 }
 
 impl App {
     /// Build the services in the order the Python imports and initializes
     /// them. Nothing here touches hardware or starts tasks; `start` does.
     pub fn new(env: Env, log: Arc<LogHooks>, reporting: Arc<Reporting>) -> Arc<App> {
+        // Tests never read the developer's environment.
+        let lookup = |name: &str| {
+            if cfg!(test) {
+                None
+            } else {
+                std::env::var(name).ok()
+            }
+        };
+        Self::new_with_lookup(env, log, reporting, lookup)
+    }
+
+    pub(crate) fn new_with_lookup(
+        env: Env,
+        log: Arc<LogHooks>,
+        reporting: Arc<Reporting>,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Arc<App> {
         let redaction = Redaction::new(env.paths.redaction_key.clone());
         let config = Arc::new(ConfigStore::open(
             env.paths.config_file(),
@@ -150,18 +175,28 @@ impl App {
             env.paths.history.clone(),
             env.paths.user_db_migrations.clone(),
         ));
+        let (profile_events, _) = tokio::sync::broadcast::channel(128);
+        let (brew_events, _) = tokio::sync::broadcast::channel(128);
         let profiles = ProfileManager::new(
             env.paths.profiles.clone(),
             env.paths.images.clone(),
             env.paths.default_images.clone(),
             config.clone(),
             sio.clone(),
+            profile_events.clone(),
         );
         let simple_profile = SimpleProfile::new(env.paths.simple_profile.clone());
         let env_paths_pour_over = env.paths.pour_over_profiles.clone();
         let system = &env.paths.system;
         let os_update = Arc::new(OsUpdateStatus::new(sio.clone()));
         let ota = Arc::new(UpdateManager::new(config.clone(), system));
+        let templates = TemplateCatalog::new(
+            &env.paths,
+            ota.clone(),
+            env.emulated(),
+            env.hooks.fake_hardware,
+            &lookup,
+        );
         let dbus = Arc::new(DbusMonitor::new(
             config.clone(),
             notifications.clone(),
@@ -183,6 +218,11 @@ impl App {
             env.hooks.fake_hardware,
         ));
         let backlight = Arc::new(BacklightController::new(system.backlight.clone()));
+        backlight.load_screen_brightness(
+            config
+                .get_f64(config::keys::USER, config::keys::SCREEN_BRIGHTNESS)
+                .unwrap_or(config::SCREEN_BRIGHTNESS_DEFAULT),
+        );
         let imager = Arc::new(DiscImager::new(
             notifications.clone(),
             host.clone(),
@@ -213,16 +253,16 @@ impl App {
             mdns_announcer(),
         );
         let gatt = GattServer::new(wifi.clone(), hostname.clone(), config.clone(), env.port);
-        // Tests never read the developer's environment.
-        let lookup = |name: &str| {
-            if cfg!(test) {
-                None
-            } else {
-                std::env::var(name).ok()
-            }
-        };
-        let reports = BugReports::new(ReportsConfig::from_lookup(&env.paths, lookup));
-        let shot_sharing = ShotDataSharing::new(SharingTarget::from_lookup(lookup));
+        let reports = BugReports::new(ReportsConfig::from_lookup(&env.paths, &lookup));
+        let shot_sharing = ShotDataSharing::new(SharingTarget::from_lookup(&lookup));
+        let pour_over_session =
+            crate::pour_over_session::PourOverSessionManager::new(env.paths.config_dir.clone());
+        let community = crate::community::CommunityService::new(
+            env.paths.config_dir.clone(),
+            env.emulated(),
+            env.hooks.fake_hardware,
+            &lookup,
+        );
         Arc::new(App {
             env,
             log,
@@ -238,7 +278,9 @@ impl App {
             debug_shots,
             profiles,
             simple_profile,
+            templates,
             pour_over: PourOverProfileManager::new(env_paths_pour_over),
+            pour_over_session,
             history,
             shot_sharing,
             reports,
@@ -258,6 +300,9 @@ impl App {
             timezone,
             wifi,
             gatt,
+            profile_events,
+            brew_events,
+            community,
         })
     }
 

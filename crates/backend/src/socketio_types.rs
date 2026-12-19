@@ -31,8 +31,10 @@ pub fn payload_type(event: &str) -> Option<Ts> {
     Some(match event {
         "OSUpdate" => OsUpdateStatus::sio_type(),
         "button" => esp::ButtonEventData::sio_type(),
+        "community_status" => crate::community::state::CommunityStatus::sio_type(),
         "heater_status" => esp::HeaterTimeoutInfo::sio_heater_status_type(),
         "notification" => Notification::sio_type(),
+        "pour_over" => crate::pour_over_session::PourOverLiveState::sio_type(),
         "profile" => profiles::profile_event_type(),
         "profileHover" => profiles::Hover::sio_type(),
         "report_progress" => ReportProgress::payload_type(),
@@ -345,6 +347,143 @@ mod tests {
         machine_payloads(&app, &mut samples);
         service_payloads(&app, &mut samples);
         report_payloads(&mut samples).await;
+        samples.push((
+            "pour_over".into(),
+            json!(crate::pour_over_session::PourOverLiveState::idle()),
+        ));
+        samples.push((
+            "pour_over".into(),
+            json!(crate::pour_over_session::PourOverLiveState {
+                active: true,
+                run_id: Some("run-1".into()),
+                mode: "profile".into(),
+                profile_id: Some(PROFILE_ID.into()),
+                profile_name: "Lance 2 Pour".into(),
+                stage: "pouring".into(),
+                dose_g: 15.0,
+                base_dose_g: 15.0,
+                temperature_c: 92.0,
+                target_water_g: Some(225.0),
+                target_duration_ms: Some(150_000.0),
+                brewer_id: Some("b-1".into()),
+                brewer_label: Some("V60 02".into()),
+                brewer_weight_g: 98.0,
+                brewer_is_estimate: false,
+                vessel_id: Some("v-1".into()),
+                vessel_name: Some("Range Server".into()),
+                server_weight_g: Some(215.0),
+                elapsed_ms: 68_000.0,
+                weight_g: 124.2,
+                flow_gps: 3.6,
+                stable: false,
+                active_pour_number: Some(2),
+                active_target: Some(crate::pour_over_session::PourTarget {
+                    number: 2,
+                    start_time_ms: 60_000.0,
+                    water_g: 105.0,
+                    stop_weight_g: 150.0,
+                    flow_gps: Some(3.5),
+                    flow_range_gps: Some([3.0, 4.0]),
+                    pattern: Some("spiral_out".into()),
+                }),
+                pour_targets: vec![
+                    crate::pour_over_session::PourTarget {
+                        number: 1,
+                        start_time_ms: 0.0,
+                        water_g: 45.0,
+                        stop_weight_g: 45.0,
+                        flow_gps: None,
+                        flow_range_gps: None,
+                        pattern: None,
+                    },
+                    crate::pour_over_session::PourTarget {
+                        number: 2,
+                        start_time_ms: 60_000.0,
+                        water_g: 105.0,
+                        stop_weight_g: 150.0,
+                        flow_gps: Some(3.5),
+                        flow_range_gps: Some([3.0, 4.0]),
+                        pattern: Some("spiral_out".into()),
+                    },
+                ],
+                pours: vec![crate::pour_over_session::CompletedPour {
+                    number: 1,
+                    start_time_ms: 0.0,
+                    end_time_ms: 12_000.0,
+                    start_weight_g: 0.0,
+                    end_weight_g: 45.0,
+                    water_g: 45.0,
+                    average_flow_gps: 3.8,
+                    peak_flow_gps: 4.5,
+                }],
+                beverage_g: Some(192.0),
+                retained_g: Some(33.0),
+                water_poured_g: 225.0,
+                saved_file: Some("2026-12-08/08-00-00.pour-over.json.zst".into()),
+                prep_rig_settled: true,
+                prep_coffee_g: Some(15.0),
+                prep_suspicious_hardware: false,
+                prep_auto_arm_progress: 0.0,
+                pause_auto_save_sec: Some(12),
+            }),
+        ));
+        samples.push((
+            "pour_over".into(),
+            json!(crate::pour_over_session::PourOverLiveState {
+                active_target: Some(crate::pour_over_session::PourTarget {
+                    number: 1,
+                    start_time_ms: 0.0,
+                    water_g: 45.0,
+                    stop_weight_g: 45.0,
+                    flow_gps: None,
+                    flow_range_gps: None,
+                    pattern: None,
+                }),
+                ..crate::pour_over_session::PourOverLiveState::idle()
+            }),
+        ));
+        samples.push((
+            "community_status".into(),
+            json!({
+                "state": "not_connected",
+                "connected": false,
+                "paused": false,
+                "pendingCount": 0,
+                "profileSyncEnabled": false,
+                "lastSuccessAt": null,
+                "lastError": null,
+                "lastRetryAt": null,
+                "enrollmentExpiresAt": 1786700600,
+            }),
+        ));
+        samples.push((
+            "community_status".into(),
+            json!({
+                "state": "connected",
+                "connected": true,
+                "paused": false,
+                "pendingCount": 1,
+                "profileSyncEnabled": true,
+                "lastSuccessAt": 1786700000,
+                "lastError": null,
+                "lastRetryAt": null,
+                "enrollmentExpiresAt": null,
+            }),
+        ));
+        samples.push((
+            "community_status".into(),
+            json!({
+                "state": "upload_paused",
+                "connected": true,
+                "paused": true,
+                "pendingCount": 2,
+                "profileSyncEnabled": false,
+                "lastSuccessAt": 1786700000,
+                "lastError": "upload_network",
+                "lastRetryAt": 1786700010,
+                "enrollmentExpiresAt": null,
+            }),
+        ));
 
         let mut problems = BTreeSet::new();
         for (event, _) in &samples {

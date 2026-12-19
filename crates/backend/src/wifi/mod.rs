@@ -517,7 +517,7 @@ impl WifiManager {
         let current = self.get_current_config()?;
         if current.connected {
             self.maybe_recover_current_connection(Some(current))?;
-            self.timezone.tz_background_update();
+            self.timezone.tz_background_update(manufacturing);
             return Ok(());
         }
 
