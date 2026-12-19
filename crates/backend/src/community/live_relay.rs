@@ -34,8 +34,10 @@ use crate::pour_over_session::PourOverLiveState;
 pub const TAP_CAPACITY: usize = 32;
 const WS_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 const HTTP_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
-const PRE_EXTRACT_WS_INTERVAL: Duration = Duration::from_secs(2);
-const PRE_EXTRACT_HTTP_INTERVAL: Duration = Duration::from_secs(5);
+const PRE_EXTRACT_WS_INTERVAL: Duration = Duration::from_millis(500);
+const PRE_EXTRACT_HTTP_INTERVAL: Duration = Duration::from_secs(2);
+const PRE_EXTRACT_TEMP_HTTP_MIN_INTERVAL: Duration = Duration::from_secs(1);
+const PRE_EXTRACT_TEMP_HTTP_DELTA_C: f64 = 1.0;
 const BREAKER_BACKOFF_SECS: &[u64] = &[2, 4, 8];
 const PRIORITY_RETRY_DELAYS: &[Duration] = &[
     Duration::from_secs(1),
@@ -546,6 +548,9 @@ struct ActiveEspressoRelay {
     target_weight_g: Option<f64>,
     target_temp_c: Option<f64>,
     current_temp_c: Option<f64>,
+    temperature_scale: Option<&'static str>,
+    heating_eta_s: Option<f64>,
+    last_keyframe_temp_c: Option<f64>,
     stage_names: Vec<String>,
     last_state: String,
     last_stage_name: Option<String>,
@@ -609,7 +614,66 @@ fn read_loaded_profile_hints(app: &App) -> (Option<f64>, Option<f64>, Vec<String
     (target_weight, target_temp, stage_names)
 }
 
-fn build_espresso_sample(status: &Value) -> Value {
+fn valid_temp_c(v: f64) -> Option<f64> {
+    (v.is_finite() && v > 0.0 && v < 150.0).then_some(v)
+}
+
+fn active_temperature_scale(app: &App) -> Option<&'static str> {
+    let esp_scale = app
+        .machine
+        .esp_info()
+        .and_then(|info| info.temperature_scale);
+    let raw = esp_scale.or_else(|| {
+        app.config.get_str(
+            crate::config::keys::USER,
+            crate::config::keys::TEMPERATURE_SCALE,
+        )
+    });
+    match raw.as_deref() {
+        Some(crate::config::TEMPERATURE_SCALE_PRECISE) => {
+            Some(crate::config::TEMPERATURE_SCALE_PRECISE)
+        }
+        Some(crate::config::TEMPERATURE_SCALE_CLASSIC) => {
+            Some(crate::config::TEMPERATURE_SCALE_CLASSIC)
+        }
+        _ => None,
+    }
+}
+
+/// Resolve the brew temperature that matches what the Dial displays for the
+/// machine's active `temperature_scale` (`"precise"` or `"classic"`), falling
+/// back to the legacy `ShotData.temperature` (`sensors.t`) on older ESP
+/// firmware where `t_precise`/`t_classic` are `"NaN"`.
+fn resolve_display_temperature_c(
+    legacy_temp_c: Option<f64>,
+    sensors: Option<&esp::SensorData>,
+    temperature_scale: Option<&str>,
+) -> Option<f64> {
+    if let Some(sensor) = sensors {
+        match temperature_scale {
+            Some(crate::config::TEMPERATURE_SCALE_PRECISE) => {
+                if let Some(precise) = sensor.precise_temp.as_f64().and_then(valid_temp_c) {
+                    return Some(precise);
+                }
+            }
+            Some(crate::config::TEMPERATURE_SCALE_CLASSIC) => {
+                if let Some(classic) = sensor.classic_temp.as_f64().and_then(valid_temp_c) {
+                    return Some(classic);
+                }
+            }
+            _ => {}
+        }
+    }
+    legacy_temp_c.and_then(valid_temp_c)
+}
+
+fn resolve_heating_eta_s(sensors: Option<&esp::SensorData>) -> Option<f64> {
+    sensors
+        .and_then(|s| s.heating_eta_s.as_f64())
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 3600.0)
+}
+
+fn build_espresso_sample(status: &Value, display_temp_c: Option<f64>) -> Value {
     let sensors = status.get("sensors").unwrap_or(&Value::Null);
     let setpoints = status.get("setpoints").unwrap_or(&Value::Null);
     let time_ms = status
@@ -618,12 +682,13 @@ fn build_espresso_sample(status: &Value) -> Value {
         .filter(|v| v.is_finite() && *v >= 0.0)
         .map(|v| v.round() as u64)
         .unwrap_or(0);
+    let sample_temp = display_temp_c.unwrap_or_else(|| json_f64(sensors, "t"));
     let mut sample = json!({
         "time": time_ms,
         "p": json_f64(sensors, "p"),
         "f": json_f64(sensors, "f"),
         "w": json_f64(sensors, "w"),
-        "t": json_f64(sensors, "t"),
+        "t": sample_temp,
         "g": json_f64(sensors, "g"),
     });
     if let Some(obj) = sample.as_object_mut() {
@@ -806,7 +871,24 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                         let active = is_active_espresso_status(&status);
                         if active {
                             idle_reconcile_done = true;
-                            let sample = build_espresso_sample(&status);
+                            let temperature_scale = active_temperature_scale(&app);
+                            let latest_sensors = app.machine.sensor_sensors();
+                            let legacy_temp_c = status
+                                .get("sensors")
+                                .and_then(|s| opt_json_f64(s, "t"))
+                                .and_then(valid_temp_c);
+                            let live_temp_c = resolve_display_temperature_c(
+                                legacy_temp_c,
+                                latest_sensors.as_ref(),
+                                temperature_scale,
+                            );
+                            let extracting = status.get("extracting").and_then(Value::as_bool).unwrap_or(false);
+                            let heating_eta_s = if extracting {
+                                None
+                            } else {
+                                resolve_heating_eta_s(latest_sensors.as_ref())
+                            };
+                            let sample = build_espresso_sample(&status, live_temp_c);
                             let elapsed_ms = sample.get("time").and_then(Value::as_u64).unwrap_or(0);
                             let profile_id = status.get("id").and_then(Value::as_str).map(String::from);
                             let profile_name = status
@@ -818,15 +900,10 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                 .unwrap_or_else(|| "Espresso".into());
                             let state_str = status.get("state").and_then(Value::as_str).unwrap_or("brewing").to_string();
                             let stage_name = status.get("name").and_then(Value::as_str).map(|s| s.trim().to_string());
-                            let extracting = status.get("extracting").and_then(Value::as_bool).unwrap_or(false);
-                            let live_temp_c = status
-                                .get("sensors")
-                                .and_then(|s| opt_json_f64(s, "t"))
-                                .filter(|v| *v > 0.0 && *v < 150.0);
                             let live_target_temp_c = status
                                 .get("setpoints")
                                 .and_then(|s| opt_json_f64(s, "temperature"))
-                                .filter(|v| *v > 0.0 && *v < 150.0);
+                                .and_then(valid_temp_c);
 
                             let relay = espresso.get_or_insert_with(|| {
                                 let (target_weight_g, hint_target_temp_c, stage_names) = read_loaded_profile_hints(&app);
@@ -852,6 +929,9 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                     target_weight_g,
                                     target_temp_c: resolved_target_temp,
                                     current_temp_c: live_temp_c,
+                                    temperature_scale,
+                                    heating_eta_s,
+                                    last_keyframe_temp_c: None,
                                     stage_names,
                                     last_state: state_str.clone(),
                                     last_stage_name: stage_name.clone(),
@@ -972,6 +1052,8 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                             if live_temp_c.is_some() {
                                 relay.current_temp_c = live_temp_c;
                             }
+                            relay.temperature_scale = temperature_scale;
+                            relay.heating_eta_s = heating_eta_s;
                             if live_target_temp_c.is_some() {
                                 relay.target_temp_c = live_target_temp_c;
                             }
@@ -1301,10 +1383,24 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                         } else {
                             KEYFRAME_INTERVAL
                         };
-                        if relay.dirty_stage || now.duration_since(relay.last_flush) >= interval {
+                        let pre_extract_temp_crossed = !relay.last_extracting
+                            && now.duration_since(relay.last_keyframe)
+                                >= PRE_EXTRACT_TEMP_HTTP_MIN_INTERVAL
+                            && match (relay.current_temp_c, relay.last_keyframe_temp_c) {
+                                (Some(cur), Some(prev)) => {
+                                    (cur - prev).abs() >= PRE_EXTRACT_TEMP_HTTP_DELTA_C
+                                }
+                                (Some(_), None) => true,
+                                _ => false,
+                            };
+                        if relay.dirty_stage
+                            || pre_extract_temp_crossed
+                            || now.duration_since(relay.last_flush) >= interval
+                        {
                             relay.seq += 1;
                             let include_keyframe = relay.seq == 1
                                 || relay.dirty_stage
+                                || pre_extract_temp_crossed
                                 || now.duration_since(relay.last_keyframe) >= keyframe_interval;
                             let payload = build_espresso_payload(
                                 relay,
@@ -1321,6 +1417,7 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                             relay.last_flush = now;
                             if include_keyframe {
                                 relay.last_keyframe = now;
+                                relay.last_keyframe_temp_c = relay.current_temp_c;
                             }
 
                             let sent_over_ws = relay
@@ -1477,18 +1574,27 @@ fn build_espresso_payload(
     lifecycle_state: &str,
     terminal_reason: Option<&str>,
 ) -> Value {
+    let mut meta = json!({
+        "profileId": relay.profile_id,
+        "profileName": relay.profile_name,
+        "targetWeightG": relay.target_weight_g,
+        "targetTempC": relay.target_temp_c,
+        "currentTempC": relay.current_temp_c,
+        "stageNames": relay.stage_names,
+        "state": relay.last_state,
+        "stageName": relay.last_stage_name,
+        "extracting": relay.last_extracting,
+    });
+    if let Some(meta_obj) = meta.as_object_mut() {
+        if let Some(scale) = relay.temperature_scale {
+            meta_obj.insert("temperatureScale".into(), json!(scale));
+        }
+        if let Some(eta_s) = relay.heating_eta_s {
+            meta_obj.insert("heatingEtaS".into(), json!(eta_s));
+        }
+    }
     let mut esp = json!({
-        "meta": {
-            "profileId": relay.profile_id,
-            "profileName": relay.profile_name,
-            "targetWeightG": relay.target_weight_g,
-            "targetTempC": relay.target_temp_c,
-            "currentTempC": relay.current_temp_c,
-            "stageNames": relay.stage_names,
-            "state": relay.last_state,
-            "stageName": relay.last_stage_name,
-            "extracting": relay.last_extracting,
-        },
+        "meta": meta,
         "samples": relay.pending_batch,
     });
     if include_keyframe
@@ -1733,6 +1839,9 @@ mod tests {
             target_weight_g: Some(40.0),
             target_temp_c: Some(92.0),
             current_temp_c: Some(91.5),
+            temperature_scale: Some("precise"),
+            heating_eta_s: Some(18.5),
+            last_keyframe_temp_c: Some(91.0),
             stage_names: vec!["Fill".into(), "Bloom".into()],
             last_state: "brewing".into(),
             last_stage_name: Some("click to start".into()),
@@ -1770,6 +1879,58 @@ mod tests {
         assert_eq!(payload["lifecycleState"], json!("active"));
         assert!(payload["producerGeneration"].as_u64().unwrap_or(0) > 0);
         assert!(payload.get("terminalReason").is_none());
+        assert_eq!(
+            payload["espresso"]["meta"]["temperatureScale"],
+            json!("precise")
+        );
+        assert_eq!(payload["espresso"]["meta"]["heatingEtaS"], json!(18.5));
+    }
+
+    #[test]
+    fn display_temperature_honors_active_scale_and_falls_back_on_legacy_firmware() {
+        let sensors = esp::SensorData {
+            precise_temp: esp::PyNum::Float(87.6),
+            classic_temp: esp::PyNum::Float(92.1),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            resolve_display_temperature_c(Some(92.4), Some(&sensors), Some("precise")),
+            Some(87.6)
+        );
+        assert_eq!(
+            resolve_display_temperature_c(Some(92.4), Some(&sensors), Some("classic")),
+            Some(92.1)
+        );
+        assert_eq!(
+            resolve_display_temperature_c(Some(92.4), Some(&sensors), None),
+            Some(92.4)
+        );
+
+        let legacy_sensors = esp::SensorData::default(); // precise/classic default to NanString
+        assert_eq!(
+            resolve_display_temperature_c(Some(92.4), Some(&legacy_sensors), Some("precise")),
+            Some(92.4)
+        );
+        assert_eq!(
+            resolve_display_temperature_c(Some(92.4), None, Some("precise")),
+            Some(92.4)
+        );
+    }
+
+    #[test]
+    fn espresso_sample_uses_resolved_display_temperature() {
+        let status = json!({
+            "time": 1200,
+            "name": "Infusion",
+            "sensors": { "p": 8.5, "f": 1.2, "w": 5.4, "t": 93.2, "g": 1.1 },
+        });
+        let sample = build_espresso_sample(&status, Some(88.4));
+        assert_eq!(sample["t"], json!(88.4));
+        assert_eq!(sample["p"], json!(8.5));
+
+        let fallback = build_espresso_sample(&status, None);
+        assert_eq!(fallback["t"], json!(93.2));
     }
 
     /// 1. **Customer/Dial regression prevented:** late-joining live viewers
