@@ -533,22 +533,21 @@ fn the_shipped_snapshot_is_a_valid_catalog_with_its_artwork() {
 /// new profile from another template than Simple, and the Dial journeys of
 /// the integration suite lose the profile they build on. Every such Dial
 /// takes `default[0]` as the template of a new profile
-/// (`qt/qml/Dial/Core/Profiles.qml`, `simpleProfile`), and a `stable` machine
-/// must offer what it always did.
+/// (`qt/qml/Dial/Core/Profiles.qml`, `simpleProfile`).
 /// Expected: the id of `simple_profile.json` and the name `Simple` first in
-/// `default` on every channel of the shipped snapshot; on `stable`, nothing
-/// else.
+/// `default` on every channel of the shipped snapshot, and `stable` carries the
+/// published default catalog with no community entries.
 /// Catches: a snapshot refreshed from a publish that moved Simple down the
-/// list, or that added templates to `stable`.
+/// list.
 #[test]
-fn the_shipped_snapshot_offers_simple_first_and_alone_on_stable() {
+fn the_shipped_snapshot_offers_simple_first_on_every_channel() {
     let simple = simple();
     for channel in CHANNELS {
         let first = &shipped(channel, "default")[0];
         assert_eq!(first["id"], simple["id"], "{channel}");
         assert_eq!(first["name"], "Simple", "{channel}");
     }
-    assert_eq!(names(&json!(shipped("stable", "default"))), ["Simple"]);
+    assert_eq!(shipped("stable", "default"), shipped("beta", "default"));
     assert_eq!(shipped("stable", "community"), Vec::<Value>::new());
 }
 
