@@ -448,6 +448,7 @@ impl ProfileManager {
         self.handle_accent_color(&mut data);
         if !skip_validation {
             validate_profile(app, &data)?;
+            validate_piston_position_curves(&data)?;
         }
         let now = now_seconds();
         if set_last_changed && let Some(map) = data.as_object_mut() {
@@ -693,6 +694,11 @@ impl ProfileManager {
                     .skipped_images
                     .extend(image_name(&profile));
                 continue;
+            }
+            if let Err(error) = profile::validate_piston_position_curves(&profile) {
+                tracing::warn!(
+                    "Existing profile {id} on disk has a non-monotonic piston_position curve (upgrade recommended): {error}"
+                );
             }
             let image = image_name(&profile);
             if changed {
@@ -1060,6 +1066,18 @@ fn normalize_on_load(profile: &mut Value) -> bool {
 fn validate_profile(app: &App, data: &Value) -> Result<(), ProfileError> {
     let _ = app;
     validate_schema_only(data)
+}
+
+/// Reject new/edited `over: "piston_position"` curves that start at <= 0 or
+/// increase with displacement. Kept separate from [`validate_schema_only`] so
+/// profiles already on disk before an OTA remain visible on boot.
+pub(crate) fn validate_piston_position_curves(data: &Value) -> Result<(), ProfileError> {
+    profile::validate_piston_position_curves(data).map_err(|error| {
+        if let Some(message) = error.validation_message() {
+            tracing::error!("{message}");
+        }
+        ProfileError::from(error)
+    })
 }
 
 /// `validate_profile`: the variables resolve and the schema holds.

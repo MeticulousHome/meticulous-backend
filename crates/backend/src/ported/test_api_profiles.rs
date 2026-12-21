@@ -818,6 +818,78 @@ async fn save_rejects_a_rising_piston_position_curve() {
         "unexpected error body: {body}"
     );
     fx.assert_nothing_persisted();
+
+    // Ad-hoc POST /profile/load rejects rising curves too.
+    let load_reply = fx.post_json("/profile/load", &profile).await;
+    assert_eq!(load_reply.status_code(), 400);
+    assert!(
+        body_json(&load_reply)["error"].as_str().is_some_and(|m| m
+            .starts_with("JSON validation error:")
+            && m.contains("cannot increase"))
+    );
+}
+
+/// Regression prevented: a beta machine that already has a v1 Spring Lever
+/// profile saved on disk before an OTA must NOT lose that profile from the
+/// Dial on boot, and must allow upgrading it in place to v2 via `/profile/save`.
+/// Expected values: `refresh_profile_list` keeps the v1 file visible in
+/// `/profile/list` and `/profile/get/<id>` and loadable via `/profile/load/<id>`;
+/// saving v2 over the same UUID succeeds with HTTP 200.
+/// Bug caught: enforcing `validate_piston_position_curves` inside
+/// `validate_profile` causes `refresh_profile_list` to skip existing v1 files
+/// on disk so they vanish from the Dial after an update.
+#[tokio::test]
+async fn existing_rising_piston_profile_on_disk_survives_boot_and_upgrades_to_v2() {
+    let fx = Fx::new();
+    let v1_id = "a1e04b10-6c21-4d8a-9101-000000000001";
+    let mut v1 = simple_profile();
+    v1["id"] = json!(v1_id);
+    v1["name"] = json!("Classic 9-Bar Spring");
+    v1["last_changed"] = json!(1700000000.0);
+    v1["stages"] = json!([
+        {
+            "name": "Spring Stroke",
+            "key": "spring_1",
+            "type": "pressure",
+            "dynamics": {
+                "points": [[0, 2.5], [1.5, 8.8], [34, 3.0]],
+                "over": "piston_position",
+                "interpolation": "linear"
+            },
+            "exit_triggers": [
+                {"type": "time", "value": 65, "relative": true, "comparison": ">="}
+            ],
+            "limits": [{"type": "flow", "value": 9.0}]
+        }
+    ]);
+    std::fs::write(
+        fx.profiles_dir().join(format!("{v1_id}.json")),
+        v1.to_string(),
+    )
+    .expect("write legacy v1 profile");
+
+    // Boot refresh keeps the existing v1 profile visible and loadable.
+    fx.app.profiles.refresh_profile_list(&fx.app);
+    assert_eq!(
+        fx.get_json(&format!("/profile/get/{v1_id}")).await["id"],
+        json!(v1_id)
+    );
+    assert_eq!(
+        fx.get(&format!("/profile/load/{v1_id}"))
+            .await
+            .status_code(),
+        200
+    );
+
+    // Upgrading in place with v2 (same UUID, monotonic curve) succeeds.
+    let mut v2 = v1.clone();
+    v2["stages"][0]["dynamics"]["points"] = json!([[0, 8.8], [10, 6.8], [22, 4.6], [34, 3.0]]);
+    let save_reply = fx.post_json("/profile/save", &v2).await;
+    assert_eq!(save_reply.status_code(), 200);
+    assert_eq!(
+        fx.get_json(&format!("/profile/get/{v1_id}")).await["stages"][0]["dynamics"]["points"][0],
+        json!([0, 8.8])
+    );
 }
 
 /// tests/test_api_profiles.py::TestEspressoProfileRoutes::test_rejected_save_does_not_leave_its_uploaded_image_on_disk

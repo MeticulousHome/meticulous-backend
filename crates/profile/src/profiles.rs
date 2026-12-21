@@ -134,18 +134,19 @@ impl From<ProgramError> for ProfileError {
 }
 
 /// `ProfileManager.validate_profile(data)`: the variables must resolve, then
-/// the document (with its `$references` unresolved) must match the schema, and
-/// any `over: "piston_position"` stage must start above 0 and never increase
-/// with piston travel.
+/// the document (with its `$references` unresolved) must match the schema.
+///
+/// Kept free of the newer monotonic `piston_position` check so profiles
+/// already saved on disk before an OTA keep loading on boot; new saves,
+/// posted loads, and catalog manifests call [`validate_piston_position_curves`].
 pub fn validate_profile(data: &Value) -> Result<(), ProfileError> {
-    let preprocessed = process_variables(data)?;
+    process_variables(data)?;
     if data.get("id").is_none() {
         return Err(ProfileError::MissingId);
     }
     espresso_validator()
         .validate(data)
-        .map_err(ProfileError::Schema)?;
-    validate_piston_position_curves(&preprocessed)
+        .map_err(ProfileError::Schema)
 }
 
 /// Deliberate fix: reject `over: "piston_position"` curves that start at or
@@ -153,7 +154,8 @@ pub fn validate_profile(data: &Value) -> Result<(), ProfileError> {
 /// deadlocks the piston whenever chamber pressure already exceeds the `0 mm`
 /// setpoint (no motion -> displacement stays `0 mm` -> target never rises).
 /// Any ramp-up must live in a preceding `over: "time"` stage.
-fn validate_piston_position_curves(profile: &Value) -> Result<(), ProfileError> {
+pub fn validate_piston_position_curves(data: &Value) -> Result<(), ProfileError> {
+    let profile = process_variables(data)?;
     let Some(stages) = profile.get("stages").and_then(Value::as_array) else {
         return Ok(());
     };

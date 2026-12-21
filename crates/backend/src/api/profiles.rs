@@ -371,7 +371,10 @@ async fn load_posted(app: Arc<App>, req: Request) -> Reply {
     tracing::warn!("Parsed data: {}", crate::metconfig::py_repr(&data));
     let outcome = blocking({
         let app = app.clone();
-        move || app.profiles.send_profile_to_esp32(&app, data)
+        move || {
+            crate::profiles::validate_piston_position_curves(&data)?;
+            app.profiles.send_profile_to_esp32(&app, data)
+        }
     })
     .await;
     match outcome {

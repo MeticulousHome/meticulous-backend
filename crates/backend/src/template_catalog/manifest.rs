@@ -209,10 +209,13 @@ fn parse_entry(item: &Value, images: &HashSet<&str>) -> Result<Entry, String> {
     // A template that asks for a newer backend is never served by this one,
     // and may use a schema this one does not know: it must not cost the
     // machine the rest of the list.
-    if backend_meets(min_backend.as_deref())
-        && let Err(error) = profile::validate_profile(profile)
-    {
-        return Err(format!("profile {id} is not valid: {error}"));
+    if backend_meets(min_backend.as_deref()) {
+        if let Err(error) = profile::validate_profile(profile) {
+            return Err(format!("profile {id} is not valid: {error}"));
+        }
+        if let Err(error) = profile::validate_piston_position_curves(profile) {
+            return Err(format!("profile {id} is not valid: {error}"));
+        }
     }
     Ok(Entry {
         profile: profile.clone(),

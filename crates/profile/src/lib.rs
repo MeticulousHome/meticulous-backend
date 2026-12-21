@@ -37,6 +37,7 @@ pub use preprocessor::{PreprocessError, process_variables};
 pub use profiles::{
     ESP32_PROFILE_FIELDS, ManualModeSeed, ProfileError, build_manual_mode_profile,
     manual_mode_stages, manual_profile_has_seeded_stages, normalize_loaded_profile,
-    plan_manual_mode_profile, prepare_for_esp32, profile_for_esp32, validate_profile,
+    plan_manual_mode_profile, prepare_for_esp32, profile_for_esp32,
+    validate_piston_position_curves, validate_profile,
 };
 pub use schema::{ValidationError, Validator};

@@ -9,7 +9,7 @@ use common::{TestEnv, dumps, md5_hex, repo_json};
 use profile::manual_mode::build_profile_from_manual_shot;
 use profile::{
     ESP32_PROFILE_FIELDS, ProfileError, ProgramSettings, ReferenceIds, build_manual_mode_profile,
-    prepare_for_esp32, validate_profile,
+    prepare_for_esp32, validate_piston_position_curves, validate_profile,
 };
 use serde_json::{Map, Value, json};
 
@@ -144,11 +144,15 @@ fn piston_position_curves_must_start_positive_and_never_increase() {
     // Valid: rising time-based ramp stage followed by flat plateau + monotonic taper.
     let valid = make_spring_profile(json!([[0, 7.8], [5, 7.8], [18, 5.2], [32, 2.2]]), json!([]));
     assert_eq!(validate_profile(&valid), Ok(()));
+    assert_eq!(validate_piston_position_curves(&valid), Ok(()));
     assert!(sent(&valid).is_ok());
 
     // Invalid: rising at the start of the stroke (deadlock trap).
+    // Schema validation still passes (so existing v1 files on disk survive an OTA
+    // boot), while `validate_piston_position_curves` rejects new saves/loads.
     let rising_start = make_spring_profile(json!([[0, 2.5], [1.5, 8.8], [34, 3.0]]), json!([]));
-    let err = validate_profile(&rising_start).expect_err("rising start must fail");
+    assert_eq!(validate_profile(&rising_start), Ok(()));
+    let err = validate_piston_position_curves(&rising_start).expect_err("rising start must fail");
     assert!(matches!(err, ProfileError::PistonPositionCurve(_)));
     assert!(
         err.validation_message().as_deref().is_some_and(|m| m
@@ -156,7 +160,6 @@ fn piston_position_curves_must_start_positive_and_never_increase() {
             && m.contains("cannot increase")),
         "unexpected validation message: {err:?}"
     );
-    assert!(sent(&rising_start).is_err());
 
     // Invalid: mid-stroke bump.
     let mid_bump = make_spring_profile(
@@ -164,13 +167,13 @@ fn piston_position_curves_must_start_positive_and_never_increase() {
         json!([]),
     );
     assert!(matches!(
-        validate_profile(&mid_bump),
+        validate_piston_position_curves(&mid_bump),
         Err(ProfileError::PistonPositionCurve(_))
     ));
 
     // Invalid: zero starting setpoint.
     let zero_start = make_spring_profile(json!([[0, 0.0], [10, 0.0]]), json!([]));
-    let err = validate_profile(&zero_start).expect_err("zero start must fail");
+    let err = validate_piston_position_curves(&zero_start).expect_err("zero start must fail");
     assert!(
         err.to_string().contains("must start above 0"),
         "unexpected error: {err}"
@@ -185,7 +188,7 @@ fn piston_position_curves_must_start_positive_and_never_increase() {
         ]),
     );
     assert!(matches!(
-        validate_profile(&var_rising),
+        validate_piston_position_curves(&var_rising),
         Err(ProfileError::PistonPositionCurve(_))
     ));
 }
