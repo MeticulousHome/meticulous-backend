@@ -954,36 +954,6 @@ impl Machine {
         }
     }
 
-    /// Sync `temperature_scale` (`classic` or `precise`) to ESP32 NVS when supported.
-    pub fn set_temperature_scale(&self, value: &str) {
-        let current = self
-            .state
-            .lock()
-            .esp_info
-            .as_ref()
-            .and_then(|i| i.temperature_scale.clone());
-        if current.is_none() {
-            tracing::info!(
-                "Deferring temperature_scale sync until supported firmware is connected"
-            );
-            return;
-        }
-        if esp::sync::temperature_scale_in_sync(current.as_deref(), value) {
-            return;
-        }
-        if !self.connected() {
-            tracing::warn!(
-                "Cannot sync temperature_scale to ESP32 because serial connection is not ready"
-            );
-            return;
-        }
-        self.write(&encode::temperature_scale_write(value));
-        tracing::info!("Synced temperature_scale to ESP32: requested={value}");
-        if let Some(info) = self.state.lock().esp_info.as_mut() {
-            info.temperature_scale = Some(value.to_string());
-        }
-    }
-
     /// Sync `heating_aggression` (`gentle`, `fast`, or `turbo`) to ESP32 NVS when supported.
     pub fn set_heating_aggression(&self, value: &str) {
         let current = self

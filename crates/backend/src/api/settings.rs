@@ -100,9 +100,6 @@ fn validate(user: &Map<String, Value>, target: &str, value: &Value) -> Result<()
     if target == keys::SCREEN_BRIGHTNESS {
         validate_screen_brightness(value.as_f64().unwrap_or(f64::NAN)).map_err(Refusal::Other)?;
     }
-    if target == keys::TEMPERATURE_SCALE {
-        validate_temperature_scale(value).map_err(Refusal::Other)?;
-    }
     if target == keys::HEATING_AGGRESSION {
         validate_heating_aggression(value).map_err(Refusal::Other)?;
     }
@@ -147,16 +144,6 @@ pub fn validate_screen_brightness(value: f64) -> Result<(), String> {
         config::SCREEN_BRIGHTNESS_MIN,
         config::SCREEN_BRIGHTNESS_MAX
     ))
-}
-
-pub fn validate_temperature_scale(value: &Value) -> Result<(), String> {
-    match value.as_str() {
-        Some(v) if config::TEMPERATURE_SCALES.contains(&v) => Ok(()),
-        _ => Err(format!(
-            "unsupported temperature scale: {}",
-            python_str(value)
-        )),
-    }
 }
 
 pub fn validate_heating_aggression(value: &Value) -> Result<(), String> {
@@ -382,9 +369,6 @@ async fn post(app: Arc<App>, req: Request) -> Reply {
             keys::PROFILE_TARE_BEHAVIOR => app
                 .machine
                 .set_tare_behavior(value.as_str().unwrap_or_default()),
-            keys::TEMPERATURE_SCALE => app
-                .machine
-                .set_temperature_scale(value.as_str().unwrap_or(config::TEMPERATURE_SCALE_CLASSIC)),
             keys::HEATING_AGGRESSION => app
                 .machine
                 .set_heating_aggression(value.as_str().unwrap_or(config::HEATING_AGGRESSION_TURBO)),

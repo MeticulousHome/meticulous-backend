@@ -641,7 +641,6 @@ async fn post_unknown_tare_behavior_returns_400() {
 async fn post_temperature_controls_are_written_when_firmware_supports_them() {
     let bench = Bench::new();
     bench.set_esp_info(esp::EspInfo {
-        temperature_scale: Some("classic".into()),
         heating_aggression: Some("turbo".into()),
         boiling_temperature: Some(100.0),
         ..esp::EspInfo::default()
@@ -649,7 +648,6 @@ async fn post_temperature_controls_are_written_when_firmware_supports_them() {
 
     let reply = bench
         .post_settings(json!({
-            "temperature_scale": "precise",
             "heating_aggression": "gentle",
             "boiling_temperature": 93.5,
         }))
@@ -657,11 +655,9 @@ async fn post_temperature_controls_are_written_when_firmware_supports_them() {
 
     assert_eq!(reply.status_code(), 200);
     let writes = bench.writes();
-    assert!(writes.contains(&b"nvs_request,write,temperature_scale_key,precise\x03".to_vec()));
     assert!(writes.contains(&b"nvs_request,write,heating_aggression_key,gentle\x03".to_vec()));
     assert!(writes.contains(&b"nvs_request,write,boiling_temperature_key,93.5\x03".to_vec()));
     bench.assert_saved(json!({
-        "temperature_scale": "precise",
         "heating_aggression": "gentle",
         "boiling_temperature": 93.5,
     }));
@@ -670,11 +666,6 @@ async fn post_temperature_controls_are_written_when_firmware_supports_them() {
 #[tokio::test]
 async fn post_temperature_controls_reject_invalid_values() {
     let bench = Bench::new();
-    let r1 = bench
-        .post_settings(json!({"temperature_scale": "kelvin"}))
-        .await;
-    bench.assert_rejected(&r1, 400, "unsupported temperature scale: kelvin");
-
     let r2 = bench
         .post_settings(json!({"heating_aggression": "ludicrous"}))
         .await;
@@ -695,7 +686,6 @@ async fn post_temperature_controls_deferred_on_older_firmware_and_coerces_int() 
     let bench = Bench::new();
     let reply = bench
         .post_settings(json!({
-            "temperature_scale": "precise",
             "heating_aggression": "fast",
             "boiling_temperature": 94,
         }))
@@ -704,7 +694,6 @@ async fn post_temperature_controls_deferred_on_older_firmware_and_coerces_int() 
     assert_eq!(reply.status_code(), 200);
     assert_eq!(bench.writes(), no_writes());
     bench.assert_saved(json!({
-        "temperature_scale": "precise",
         "heating_aggression": "fast",
         "boiling_temperature": 94.0,
     }));

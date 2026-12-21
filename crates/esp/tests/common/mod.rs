@@ -202,8 +202,6 @@ pub fn without_kalman_readings(s: &SensorData) -> (Vec<String>, Value) {
     if let Some(payload) = to_sio.as_object_mut() {
         payload.shift_remove("weight_kalman");
         payload.shift_remove("weight_pred_kalman");
-        payload.shift_remove("t_precise");
-        payload.shift_remove("t_classic");
         payload.shift_remove("heating_eta_s");
         payload.shift_remove("heating_eta_conf");
     }

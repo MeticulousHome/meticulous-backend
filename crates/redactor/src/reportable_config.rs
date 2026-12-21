@@ -50,7 +50,6 @@ const APPROVED_PATHS: &[(&[&str], Validator)] = &[
     (&["user", "partial_retraction"], is_number),
     (&["user", "heat_on_boot"], is_bool),
     (&["user", "heating_timeout"], is_number),
-    (&["user", "temperature_scale"], is_string),
     (&["user", "heating_aggression"], is_string),
     (&["user", "boiling_temperature"], is_number),
     (&["user", "update_channel"], is_string),

@@ -61,11 +61,6 @@ pub fn auto_purge_in_sync(esp_value: Option<bool>, desired: bool) -> bool {
     esp_value == Some(desired)
 }
 
-/// Skip writing `temperature_scale` when the ESP32 already reports it.
-pub fn temperature_scale_in_sync(esp_value: Option<&str>, desired: &str) -> bool {
-    esp_value == Some(desired)
-}
-
 /// Skip writing `heating_aggression` when the ESP32 already reports it.
 pub fn heating_aggression_in_sync(esp_value: Option<&str>, desired: &str) -> bool {
     esp_value == Some(desired)

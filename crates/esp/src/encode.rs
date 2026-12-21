@@ -56,13 +56,12 @@ pub enum NvsKey {
     AutoPurgeAfterShot,
     TareBehavior,
     Mileage,
-    TemperatureScale,
     HeatingAggression,
     BoilingTemperature,
 }
 
 impl NvsKey {
-    pub const ALL: [NvsKey; 11] = [
+    pub const ALL: [NvsKey; 10] = [
         NvsKey::Color,
         NvsKey::SerialNumber,
         NvsKey::BatchNumber,
@@ -71,7 +70,6 @@ impl NvsKey {
         NvsKey::AutoPurgeAfterShot,
         NvsKey::TareBehavior,
         NvsKey::Mileage,
-        NvsKey::TemperatureScale,
         NvsKey::HeatingAggression,
         NvsKey::BoilingTemperature,
     ];
@@ -87,7 +85,6 @@ impl NvsKey {
             NvsKey::AutoPurgeAfterShot => "auto_purge_after_shot_key",
             NvsKey::TareBehavior => "tare_behavior_key",
             NvsKey::Mileage => "mileage_key",
-            NvsKey::TemperatureScale => "temperature_scale_key",
             NvsKey::HeatingAggression => "heating_aggression_key",
             NvsKey::BoilingTemperature => "boiling_temperature_key",
         }
@@ -124,11 +121,6 @@ pub fn auto_purge_write(value: bool) -> Vec<u8> {
 /// `Machine.setTareBehavior`.
 pub fn tare_behavior_write(value: &str) -> Vec<u8> {
     nvs_write(NvsKey::TareBehavior, value)
-}
-
-/// Sync `temperature_scale` (`classic` or `precise`) to ESP32 NVS.
-pub fn temperature_scale_write(value: &str) -> Vec<u8> {
-    nvs_write(NvsKey::TemperatureScale, value)
 }
 
 /// Sync `heating_aggression` (`gentle`, `fast`, or `turbo`) to ESP32 NVS.

@@ -217,7 +217,6 @@ async fn firmware_with_temperature_controls_reports_supported() {
             esp_pinout: 0,
             main_voltage: 120.0,
             tare_behavior: Some("after_retraction".into()),
-            temperature_scale: Some("classic".into()),
             heating_aggression: Some("turbo".into()),
             boiling_temperature: Some(100.0),
             ..esp::EspInfo::default()

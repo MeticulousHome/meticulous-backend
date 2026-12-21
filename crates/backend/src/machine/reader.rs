@@ -480,9 +480,6 @@ fn handle_esp_info(app: &Arc<App>, info: esp::EspInfo) {
         other => crate::metconfig::py_repr(&other),
     };
     machine.set_tare_behavior(&tare);
-    if let Value::String(scale) = app.config.get(keys::USER, keys::TEMPERATURE_SCALE) {
-        machine.set_temperature_scale(&scale);
-    }
     if let Value::String(aggr) = app.config.get(keys::USER, keys::HEATING_AGGRESSION) {
         machine.set_heating_aggression(&aggr);
     }

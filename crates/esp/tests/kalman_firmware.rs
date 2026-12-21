@@ -39,13 +39,11 @@ fn sensors_with_kalman_fields_reach_the_sensors_event() {
         .map(String::as_str)
         .collect();
     assert_eq!(
-        keys[keys.len() - 7..],
+        keys[keys.len() - 5..],
         [
             "weight_pred",
             "weight_kalman",
             "weight_pred_kalman",
-            "t_precise",
-            "t_classic",
             "heating_eta_s",
             "heating_eta_conf"
         ]
@@ -150,33 +148,27 @@ fn esp_info_ignores_the_retired_field_of_older_firmware() {
     }
 }
 
-/// Brew Temperature v4 appends temperature_scale, heating_aggression, and
-/// boiling_temperature to ESPInfo (indices 12..=14) and precise/classic/ETA
-/// readings to Sensors (indices 28..=31).
+/// Brew Temperature v4 appends heating_aggression and boiling_temperature to
+/// ESPInfo (indices 12..=13) and ETA readings to Sensors (indices 28..=29).
 #[test]
 fn neon_v4_esp_info_and_sensors_round_trip() {
-    let v4 = info(Some("classic,gentle,93.50"));
+    let v4 = info(Some("gentle,93.50"));
     assert!(v4.temperature_controls_supported());
-    assert_eq!(v4.temperature_scale.as_deref(), Some("classic"));
     assert_eq!(v4.heating_aggression.as_deref(), Some("gentle"));
     assert_eq!(v4.boiling_temperature, Some(93.5));
     let args = v4.to_args();
-    assert_eq!(args.len(), 15);
+    assert_eq!(args.len(), 14);
     assert_eq!(EspInfo::from_args(&args), Some(v4));
 
     let parsed = sensors(&format!(
-        "Sensors,{SENSORS_23},17.25,18.75,nan,0,nan,87.67,92.00,45.5,0.85,\n"
+        "Sensors,{SENSORS_23},17.25,18.75,nan,0,nan,45.5,0.85,\n"
     ));
-    assert_eq!(parsed.precise_temp, PyNum::Float(87.67));
-    assert_eq!(parsed.classic_temp, PyNum::Float(92.0));
     assert_eq!(parsed.heating_eta_s, PyNum::Float(45.5));
     assert_eq!(parsed.heating_eta_conf, PyNum::Float(0.85));
     let payload = parsed.to_sio_sensors();
-    assert_eq!(payload["t_precise"], json!(87.67));
-    assert_eq!(payload["t_classic"], json!(92.0));
     assert_eq!(payload["heating_eta_s"], json!(45.5));
     assert_eq!(payload["heating_eta_conf"], json!(0.85));
     let s_args = parsed.to_args();
-    assert_eq!(s_args.len(), 32);
+    assert_eq!(s_args.len(), 30);
     assert_eq!(SensorData::from_args(&s_args), Some(parsed));
 }
