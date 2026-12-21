@@ -95,6 +95,7 @@ export interface PourOverLiveState {
   prepSuspiciousHardware: boolean;
   prepDoseCaptured: boolean;
   prepCapturedDoseG: number | null;
+  prepGroundsAutoTaredG: number | null;
   prepAutoArmProgress: number;
   pauseAutoSaveSec: number | null;
 }

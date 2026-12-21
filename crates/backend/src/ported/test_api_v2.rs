@@ -1036,6 +1036,30 @@ async fn pour_over_captures_bean_first_dose_and_auto_arms_on_rig_placement() {
     assert_eq!(ready.weight_g, 0.0);
     assert_eq!(ready.dose_g, 15.2);
     assert_eq!(ready.server_weight_g, Some(96.9));
+
+    // 4. Dumping 15.2g grounds after empty Server+Brewer auto-armed Ready must auto-tare
+    //    back to Ready instead of counting grounds as Pour 1!
+    let grounds_frames = [
+        (20_000.0, 191.0, 4.0),
+        (20_250.0, 194.0, 8.0),
+        (20_500.0, 198.0, 10.0),
+        (20_750.0, 201.5, 8.5),
+        (21_000.0, 203.5, 4.0),
+        (21_250.0, 204.1, 1.0),
+        (21_500.0, 204.1, 0.0),
+        (21_800.0, 204.1, 0.0),
+        (22_100.0, 204.1, 0.0),
+        (22_500.0, 204.1, 0.0),
+    ];
+    for (t, w, f) in grounds_frames {
+        app.pour_over_session.tick_scale_frame(&app, Some(t), w, f);
+    }
+    let after_grounds = app.pour_over_session.snapshot();
+    assert_eq!(after_grounds.stage, "ready");
+    assert_eq!(after_grounds.weight_g, 0.0);
+    assert_eq!(after_grounds.elapsed_ms, 0.0);
+    assert!(after_grounds.pours.is_empty());
+    assert_eq!(after_grounds.prep_grounds_auto_tared_g, Some(15.2));
 }
 
 /// Scenario tests for unified Setup + Add Coffee auto-arm:
@@ -1258,17 +1282,17 @@ async fn pour_over_handles_shake_to_level_ready_lift_mug_autosave_and_idle_timeo
         app.pour_over_session
             .tick_scale_frame(&app, Some(t), w, 3.75);
     }
-    // Lift entire mug off scale (0g) -> enters paused with countdown, auto-saves after 15s!
+    // Lift entire mug off scale (0g) -> enters paused with countdown, auto-saves after 3s!
     app.pour_over_session
         .tick_scale_frame(&app, Some(60_000.0), 0.0, 0.0);
     app.pour_over_session
-        .tick_scale_frame(&app, Some(63_000.0), 0.0, 0.0);
+        .tick_scale_frame(&app, Some(61_500.0), 0.0, 0.0);
     let paused = app.pour_over_session.snapshot();
     assert_eq!(paused.stage, "paused");
     assert!(paused.pause_auto_save_sec.is_some());
 
     app.pour_over_session
-        .tick_scale_frame(&app, Some(78_500.0), 0.0, 0.0);
+        .tick_scale_frame(&app, Some(63_200.0), 0.0, 0.0);
     let auto_saved = app.pour_over_session.snapshot();
     assert_eq!(auto_saved.stage, "result");
     assert!(auto_saved.saved_file.is_some());

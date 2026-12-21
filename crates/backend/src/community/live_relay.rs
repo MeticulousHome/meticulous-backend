@@ -1118,6 +1118,8 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                             != snap.prep_suspicious_hardware
                                         || relay.last_state.prep_dose_captured
                                             != snap.prep_dose_captured
+                                        || relay.last_state.prep_grounds_auto_tared_g
+                                            != snap.prep_grounds_auto_tared_g
                                         || (relay.last_state.dose_g - snap.dose_g).abs() >= 0.05
                                         || relay.last_state.brewer_id != snap.brewer_id
                                         || (relay.last_state.temperature_c - snap.temperature_c)

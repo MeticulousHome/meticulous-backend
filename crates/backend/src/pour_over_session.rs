@@ -72,12 +72,14 @@ const LIFT_RETURN_STABLE_RANGE_G: f64 = 1.0;
 const LIFT_RETURN_MATCH_TOLERANCE_G: f64 = 6.0;
 const LIFT_RETURN_MAX_EXTRA_G: f64 = 100.0;
 const AUTO_FINISH_YIELD_STABLE_MS: f64 = 2000.0;
-const AUTO_FINISH_YIELD_STABLE_RANGE_G: f64 = 0.8;
+const AUTO_FINISH_YIELD_STABLE_RANGE_G: f64 = 1.5;
+const AUTO_FINISH_YIELD_MAX_WAIT_MS: f64 = 3000.0;
 const AUTO_FINISH_MIN_WATER_G: f64 = 20.0;
 const AUTO_FINISH_MIN_ELAPSED_MS: f64 = 15_000.0;
-const AUTO_FINISH_EMPTY_SCALE_MS: f64 = 15_000.0;
+const AUTO_FINISH_EMPTY_SCALE_MS: f64 = 3_000.0;
 const AUTO_FINISH_EMPTY_MIN_ELAPSED_MS: f64 = 45_000.0;
 const AUTO_FINISH_EMPTY_MIN_WATER_G: f64 = 40.0;
+const PREP_GROUNDS_ADD_MAX_DURATION_MS: f64 = 8_000.0;
 const EMPTY_SCALE_MAX_WEIGHT_G: f64 = 15.0;
 const IDLE_ACTIVITY_DELTA_G: f64 = 1.5;
 const MAX_IGNORED_NON_FINITE_WEIGHT_FRAMES: u32 = 5;
@@ -919,6 +921,7 @@ pub struct PourOverLiveState {
     pub prep_suspicious_hardware: bool,
     pub prep_dose_captured: bool,
     pub prep_captured_dose_g: Option<f64>,
+    pub prep_grounds_auto_tared_g: Option<f64>,
     pub prep_auto_arm_progress: f64,
     pub pause_auto_save_sec: Option<u32>,
 }
@@ -961,6 +964,7 @@ impl PourOverLiveState {
             prep_suspicious_hardware: false,
             prep_dose_captured: false,
             prep_captured_dose_g: None,
+            prep_grounds_auto_tared_g: None,
             prep_auto_arm_progress: 0.0,
             pause_auto_save_sec: None,
         }
@@ -1033,6 +1037,7 @@ impl PourOverLiveState {
                 field("prepSuspiciousHardware", Ts::Boolean),
                 field("prepDoseCaptured", Ts::Boolean),
                 field("prepCapturedDoseG", Ts::nullable(Ts::Number)),
+                field("prepGroundsAutoTaredG", Ts::nullable(Ts::Number)),
                 field("prepAutoArmProgress", Ts::Number),
                 field("pauseAutoSaveSec", Ts::nullable(Ts::Number)),
             ]),
@@ -1070,11 +1075,14 @@ struct LiveSession {
     prep_suspicious_hardware: bool,
     prep_dose_captured: bool,
     prep_captured_dose_g: Option<f64>,
+    prep_grounds_added_after_arm: bool,
+    prep_grounds_auto_tared_g: Option<f64>,
     prep_pending_dose_g: Option<f64>,
     prep_auto_arm_progress: f64,
     prep_auto_arm_suppressed: bool,
     prep_suppressed_raw_g: Option<f64>,
     ready_lift_since_ms: Option<f64>,
+    yield_lift_since_ms: Option<f64>,
     last_activity_ms: Option<f64>,
     last_activity_weight_g: f64,
     pause_auto_save_sec: Option<u32>,
@@ -1155,10 +1163,83 @@ impl LiveSession {
         }
     }
 
+    fn is_grounds_addition_match(&self, added_g: f64) -> bool {
+        if !self.prep_dose_captured || self.prep_grounds_added_after_arm || !self.pours.is_empty() {
+            return false;
+        }
+        let Some(expected) = self.prep_captured_dose_g else {
+            return false;
+        };
+        let tol = (expected * 0.15).max(2.0);
+        let min_g = (expected - tol).max(4.0);
+        let max_g = expected + tol;
+        if added_g < min_g || added_g > max_g {
+            return false;
+        }
+        if let Some(first_target) = self.pour_targets.first()
+            && added_g >= first_target.stop_weight_g * 0.70
+        {
+            return false;
+        }
+        true
+    }
+
+    fn auto_tare_grounds_addition(
+        &mut self,
+        equipment_snapshot: &PourOverEquipmentContext,
+        raw_weight_g: f64,
+        added_g: f64,
+        now: f64,
+    ) {
+        let delivered_g = round_tenth(added_g.clamp(5.0, PREP_HARDWARE_MAX_DOSE_G));
+        self.prep_grounds_added_after_arm = true;
+        self.prep_grounds_auto_tared_g = Some(delivered_g);
+        if let Some(captured) = self.prep_captured_dose_g
+            && (delivered_g - captured).abs() <= 1.5
+        {
+            self.prep_captured_dose_g = Some(delivered_g);
+            self.prep_target_dose_g = delivered_g;
+            self.apply_scaled_dose(delivered_g);
+        }
+        if self.brewer_weight_g > 0.0 && raw_weight_g > self.brewer_weight_g {
+            let est_server_g =
+                round_tenth((raw_weight_g - self.brewer_weight_g - self.dose_g).max(0.0));
+            if est_server_g > 10.0 {
+                self.server_weight_g = Some(est_server_g);
+                if let Some(vessel) = equipment_snapshot.match_vessel(est_server_g) {
+                    self.vessel_id = Some(vessel.id.clone());
+                    self.vessel_name = Some(vessel.name.clone());
+                }
+            }
+        }
+        self.water_baseline_raw_g = Some(raw_weight_g);
+        self.last_valid_load_raw_g = Some(raw_weight_g);
+        self.brew_start_ms = None;
+        self.started_at_iso.clear();
+        self.elapsed_ms = 0.0;
+        self.stage = "ready".into();
+        self.active_pour = None;
+        self.pours.clear();
+        self.samples.clear();
+        self.last_sample_ms = 0.0;
+        self.completed_target_count = 0;
+        self.committed_water_g = 0.0;
+        self.peak_water_g = 0.0;
+        self.last_peak_filter_ms = None;
+        self.weight_g = 0.0;
+        self.flow_gps = 0.0;
+        self.reset_disturbance_state(0.0, Some(now));
+        self.flow_estimator.reanchor(now, 0.0);
+        self.detector.reset();
+        self.stability.reset();
+    }
+
     fn lock_captured_dose(&mut self, dose_g: f64) {
         let rounded = round_tenth(dose_g.clamp(5.0, PREP_HARDWARE_MAX_DOSE_G));
         self.prep_dose_captured = true;
         self.prep_captured_dose_g = Some(rounded);
+        self.prep_grounds_added_after_arm = false;
+        self.prep_grounds_auto_tared_g = None;
         self.prep_pending_dose_g = None;
         self.prep_target_dose_g = rounded;
         self.prep_bean_capture_stability.reset();
@@ -1175,6 +1256,7 @@ impl LiveSession {
         }
         self.prep_pending_dose_g = None;
         self.prep_suspicious_hardware = false;
+        self.prep_grounds_auto_tared_g = None;
         self.prep_auto_arm_progress = 0.0;
         self.prep_hardware_stability.reset();
         self.prep_coffee_stability.reset();
@@ -1266,6 +1348,7 @@ impl LiveSession {
         self.flow_estimator.reset();
         self.stage = "ready".into();
         self.prep_suspicious_hardware = false;
+        self.prep_grounds_auto_tared_g = None;
         self.prep_auto_arm_progress = 0.0;
         self.prep_auto_arm_suppressed = false;
         self.prep_suppressed_raw_g = None;
@@ -1327,6 +1410,7 @@ impl LiveSession {
             prep_suspicious_hardware: self.prep_suspicious_hardware,
             prep_dose_captured: self.prep_dose_captured,
             prep_captured_dose_g: self.prep_captured_dose_g,
+            prep_grounds_auto_tared_g: self.prep_grounds_auto_tared_g,
             prep_auto_arm_progress: round_tenth(self.prep_auto_arm_progress * 10.0) / 10.0,
             pause_auto_save_sec: self.pause_auto_save_sec,
         }
@@ -1602,11 +1686,14 @@ impl PourOverSessionManager {
                 prep_suspicious_hardware: false,
                 prep_dose_captured: false,
                 prep_captured_dose_g: None,
+                prep_grounds_added_after_arm: false,
+                prep_grounds_auto_tared_g: None,
                 prep_pending_dose_g: None,
                 prep_auto_arm_progress: 0.0,
                 prep_auto_arm_suppressed: false,
                 prep_suppressed_raw_g: None,
                 ready_lift_since_ms: None,
+                yield_lift_since_ms: None,
                 last_activity_ms: None,
                 last_activity_weight_g: initial_raw_weight_g,
                 pause_auto_save_sec: None,
@@ -1704,6 +1791,8 @@ impl PourOverSessionManager {
             if req.clear_captured_dose == Some(true) && session.brew_start_ms.is_none() {
                 session.prep_dose_captured = false;
                 session.prep_captured_dose_g = None;
+                session.prep_grounds_added_after_arm = false;
+                session.prep_grounds_auto_tared_g = None;
                 session.prep_pending_dose_g = None;
                 session.prep_auto_arm_progress = 0.0;
                 session.prep_bean_capture_stability.reset();
@@ -2300,12 +2389,15 @@ impl PourOverSessionManager {
                 ) {
                     session.beverage_g = Some(bev);
                     session.retained_g = Some(round_tenth((session.peak_water_g - bev).max(0.0)));
-                    if session.yield_stability.update(
+                    let yield_since = *session.yield_lift_since_ms.get_or_insert(now);
+                    let yield_stable = session.yield_stability.update(
                         now,
                         bev,
                         AUTO_FINISH_YIELD_STABLE_RANGE_G,
                         AUTO_FINISH_YIELD_STABLE_MS,
-                    ) {
+                    );
+                    let yield_hold_reached = now - yield_since >= AUTO_FINISH_YIELD_MAX_WAIT_MS;
+                    if yield_stable || yield_hold_reached {
                         if let Some(lift_ms) = session.lift_candidate_ms
                             && let Some(start_ms) = session.brew_start_ms
                         {
@@ -2313,6 +2405,7 @@ impl PourOverSessionManager {
                                 (lift_ms - start_ms).clamp(0.0, MAX_BREW_DURATION_MS);
                         }
                         session.active_pour = None;
+                        session.yield_lift_since_ms = None;
                         session.stage = "result".into();
                         if !session.saved && !session.saving {
                             session.saving = true;
@@ -2322,11 +2415,13 @@ impl PourOverSessionManager {
                     }
                 } else {
                     session.yield_stability.reset();
+                    session.yield_lift_since_ms = None;
                     session.beverage_g = None;
                     session.retained_g = None;
                 }
             } else {
                 session.yield_stability.reset();
+                session.yield_lift_since_ms = None;
                 session.beverage_g = None;
                 session.retained_g = None;
             }
@@ -2393,6 +2488,7 @@ impl PourOverSessionManager {
                         .max(session.committed_water_g)
                         .max(0.0);
                     session.lift_candidate_ms = None;
+                    session.yield_lift_since_ms = None;
                     session.beverage_g = None;
                     session.retained_g = None;
                     session.pause_auto_save_sec = None;
@@ -2505,6 +2601,7 @@ impl PourOverSessionManager {
                 {
                     session.beverage_g = Some(bev);
                     session.retained_g = Some(round_tenth((session.peak_water_g - bev).max(0.0)));
+                    session.yield_lift_since_ms = Some(now);
                     let _ = session.yield_stability.update(
                         now,
                         bev,
@@ -2512,8 +2609,27 @@ impl PourOverSessionManager {
                         AUTO_FINISH_YIELD_STABLE_MS,
                     );
                 } else {
+                    session.yield_lift_since_ms = None;
                     session.beverage_g = None;
                     session.retained_g = None;
+                }
+                if session.beverage_g.is_none()
+                    && raw_weight_g < EMPTY_SCALE_MAX_WEIGHT_G
+                    && session.peak_water_g >= AUTO_FINISH_EMPTY_MIN_WATER_G
+                    && lift_brew_elapsed_ms >= AUTO_FINISH_EMPTY_MIN_ELAPSED_MS
+                {
+                    session.empty_pause_stability.reset();
+                    let _ = session.empty_pause_stability.update(
+                        now,
+                        raw_weight_g,
+                        LIFT_RETURN_STABLE_RANGE_G,
+                        AUTO_FINISH_EMPTY_SCALE_MS,
+                    );
+                    session.pause_auto_save_sec =
+                        Some((AUTO_FINISH_EMPTY_SCALE_MS / 1000.0).ceil() as u32);
+                } else {
+                    session.empty_pause_stability.reset();
+                    session.pause_auto_save_sec = None;
                 }
                 session.stage = "paused".into();
                 Some(session.snapshot())
@@ -2614,6 +2730,22 @@ impl PourOverSessionManager {
                     });
 
                     if settled || resumed_pouring {
+                        // Pre-pour grounds addition while `ready` after bean-first dose lock:
+                        // auto-tare cleanly instead of counting grounds as Pour 1.
+                        if settled
+                            && session.stage == "ready"
+                            && session.brew_start_ms.is_none()
+                            && session.is_grounds_addition_match(weight_g)
+                        {
+                            session.auto_tare_grounds_addition(
+                                &equipment_snapshot,
+                                raw_weight_g,
+                                weight_g,
+                                now,
+                            );
+                            return (Some(session.snapshot()), auto_record);
+                        }
+
                         // Pre-pour hardware addition while `ready` (e.g. placing the Brewer on top
                         // of a Server that already auto-armed): re-anchor water zero cleanly.
                         if settled
@@ -2796,6 +2928,9 @@ impl PourOverSessionManager {
                 {
                     Some(DetectorEvent::PourStart(start_sample)) => {
                         let water_before = session.committed_water_g.max(session.peak_water_g);
+                        if session.prep_grounds_added_after_arm {
+                            session.prep_grounds_auto_tared_g = None;
+                        }
                         if session.brew_start_ms.is_none() {
                             session.brew_start_ms = Some(start_sample.time_ms);
                             session.started_at_iso = iso_now();
@@ -2821,6 +2956,19 @@ impl PourOverSessionManager {
                             let brew_start = session.brew_start_ms.unwrap_or(now);
                             let end_time_ms =
                                 (end_sample.time_ms - brew_start).max(ap.start_time_ms);
+                            let added_g = ap.peak_weight_g.max(end_sample.weight_g);
+                            if session.pours.is_empty()
+                                && end_time_ms <= PREP_GROUNDS_ADD_MAX_DURATION_MS
+                                && session.is_grounds_addition_match(added_g)
+                            {
+                                session.auto_tare_grounds_addition(
+                                    &equipment_snapshot,
+                                    raw_weight_g,
+                                    added_g,
+                                    now,
+                                );
+                                return (Some(session.snapshot()), auto_record);
+                            }
                             let baseline_water_g = ap.baseline_water_g;
                             if session.commit_pour_record(
                                 ap,

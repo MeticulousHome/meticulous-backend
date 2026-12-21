@@ -425,6 +425,7 @@ mod tests {
                 prep_suspicious_hardware: false,
                 prep_dose_captured: true,
                 prep_captured_dose_g: Some(15.0),
+                prep_grounds_auto_tared_g: Some(15.0),
                 prep_auto_arm_progress: 0.0,
                 pause_auto_save_sec: Some(12),
             }),
