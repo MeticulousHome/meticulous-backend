@@ -43,7 +43,7 @@ const MAX_REPORTED_POUR_FLOW_GPS: f64 = 15.0;
 // ---- Mechanical disturbance (dripper shake / swirl / pre-lift grab) guards -
 const SHAKE_DROP_THRESHOLD_G: f64 = 1.5;
 const SHAKE_RATE_MIN_STEP_G: f64 = 4.5;
-const SHAKE_MAX_STEP_GPS: f64 = 35.0;
+const SHAKE_MAX_STEP_GPS: f64 = 40.0;
 const SHAKE_SETTLE_MS: f64 = 450.0;
 const SHAKE_SETTLE_RANGE_G: f64 = 0.9;
 const SHAKE_MAX_NET_POUR_GPS: f64 = 18.0;
