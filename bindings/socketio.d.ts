@@ -209,8 +209,6 @@ export interface SensorsPayload {
   weight_pred: SensorReading;
   weight_kalman: SensorReading;
   weight_pred_kalman: SensorReading;
-  t_precise: SensorReading;
-  t_classic: SensorReading;
   heating_eta_s: SensorReading;
   heating_eta_conf: SensorReading;
 }

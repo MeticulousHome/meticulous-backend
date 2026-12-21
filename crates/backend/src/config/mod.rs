@@ -66,7 +66,6 @@ pub mod keys {
     pub const HOSTNAME_OVERRIDE: &str = "hostname_override";
     pub const CLOCK_FORMAT_24_HOUR: &str = "clock_format_24_hour";
     pub const SCREEN_BRIGHTNESS: &str = "screen_brightness";
-    pub const TEMPERATURE_SCALE: &str = "temperature_scale";
     pub const HEATING_AGGRESSION: &str = "heating_aggression";
     pub const BOILING_TEMPERATURE: &str = "boiling_temperature";
 
@@ -110,10 +109,6 @@ pub const MAX_PISTON_POSITION: f64 = 75.0;
 pub const SCREEN_BRIGHTNESS_DEFAULT: f64 = 1.0;
 pub const SCREEN_BRIGHTNESS_MIN: f64 = 0.01;
 pub const SCREEN_BRIGHTNESS_MAX: f64 = 1.0;
-
-pub const TEMPERATURE_SCALE_CLASSIC: &str = "classic";
-pub const TEMPERATURE_SCALE_PRECISE: &str = "precise";
-pub const TEMPERATURE_SCALES: [&str; 2] = [TEMPERATURE_SCALE_CLASSIC, TEMPERATURE_SCALE_PRECISE];
 
 pub const HEATING_AGGRESSION_GENTLE: &str = "gentle";
 pub const HEATING_AGGRESSION_FAST: &str = "fast";
@@ -197,7 +192,6 @@ pub fn defaults() -> Value {
             HOSTNAME_OVERRIDE: null,
             CLOCK_FORMAT_24_HOUR: true,
             SCREEN_BRIGHTNESS: SCREEN_BRIGHTNESS_DEFAULT,
-            TEMPERATURE_SCALE: TEMPERATURE_SCALE_CLASSIC,
             HEATING_AGGRESSION: HEATING_AGGRESSION_TURBO,
             BOILING_TEMPERATURE: BOILING_TEMPERATURE_DEFAULT,
         },
