@@ -92,6 +92,11 @@ const PREP_HARDWARE_MAX_DOSE_G: f64 = 60.0;
 const PREP_KNOWN_BREWER_TOLERANCE_G: f64 = 12.0;
 const PREP_COFFEE_AUTO_ARM_STABLE_MS: f64 = 2000.0;
 const PREP_COFFEE_AUTO_ARM_STABLE_RANGE_G: f64 = 0.35;
+const PREP_BEAN_CAPTURE_STABLE_MS: f64 = 800.0;
+const PREP_BEAN_CAPTURE_STABLE_RANGE_G: f64 = 0.4;
+const PREP_CAPTURED_RIG_ARM_MS: f64 = 1200.0;
+const PREP_AUTO_ARM_MIN_RIG_WEIGHT_G: f64 = 95.0;
+const PREP_READY_HARDWARE_ADD_MIN_G: f64 = 30.0;
 const PREP_COFFEE_MIN_RATIO: f64 = 0.75;
 const PREP_COFFEE_MAX_RATIO: f64 = 1.40;
 const PREP_SUSPICIOUS_MIN_G: f64 = 32.0;
@@ -869,6 +874,8 @@ pub struct UpdateSessionRequest {
     #[serde(default)]
     pub back_to_prep: Option<bool>,
     #[serde(default)]
+    pub clear_captured_dose: Option<bool>,
+    #[serde(default)]
     pub save_brewer_weight: Option<bool>,
 }
 
@@ -910,6 +917,8 @@ pub struct PourOverLiveState {
     pub prep_rig_settled: bool,
     pub prep_coffee_g: Option<f64>,
     pub prep_suspicious_hardware: bool,
+    pub prep_dose_captured: bool,
+    pub prep_captured_dose_g: Option<f64>,
     pub prep_auto_arm_progress: f64,
     pub pause_auto_save_sec: Option<u32>,
 }
@@ -950,6 +959,8 @@ impl PourOverLiveState {
             prep_rig_settled: false,
             prep_coffee_g: None,
             prep_suspicious_hardware: false,
+            prep_dose_captured: false,
+            prep_captured_dose_g: None,
             prep_auto_arm_progress: 0.0,
             pause_auto_save_sec: None,
         }
@@ -1020,6 +1031,8 @@ impl PourOverLiveState {
                 field("prepRigSettled", Ts::Boolean),
                 field("prepCoffeeG", Ts::nullable(Ts::Number)),
                 field("prepSuspiciousHardware", Ts::Boolean),
+                field("prepDoseCaptured", Ts::Boolean),
+                field("prepCapturedDoseG", Ts::nullable(Ts::Number)),
                 field("prepAutoArmProgress", Ts::Number),
                 field("pauseAutoSaveSec", Ts::nullable(Ts::Number)),
             ]),
@@ -1055,6 +1068,9 @@ struct LiveSession {
     prep_baseline_raw_g: Option<f64>,
     prep_coffee_g: Option<f64>,
     prep_suspicious_hardware: bool,
+    prep_dose_captured: bool,
+    prep_captured_dose_g: Option<f64>,
+    prep_pending_dose_g: Option<f64>,
     prep_auto_arm_progress: f64,
     prep_auto_arm_suppressed: bool,
     prep_suppressed_raw_g: Option<f64>,
@@ -1088,6 +1104,8 @@ struct LiveSession {
     stability: StabilityWindow,
     prep_hardware_stability: StabilityWindow,
     prep_coffee_stability: StabilityWindow,
+    prep_bean_capture_stability: StabilityWindow,
+    prep_captured_rig_stability: StabilityWindow,
     empty_pause_stability: StabilityWindow,
     yield_stability: StabilityWindow,
     active_pour: Option<ActivePour>,
@@ -1127,6 +1145,27 @@ impl LiveSession {
         self.target_duration_ms = self.base_target_duration_ms.map(|base| base + delay_ms);
     }
 
+    fn min_auto_arm_rig_weight_g(&self) -> f64 {
+        if self.brewer_weight_g >= 30.0 {
+            PREP_AUTO_ARM_MIN_RIG_WEIGHT_G.max(self.brewer_weight_g + 20.0)
+        } else if self.brewer_weight_g > 0.0 {
+            80.0_f64.max(self.brewer_weight_g + 40.0)
+        } else {
+            PREP_AUTO_ARM_MIN_RIG_WEIGHT_G
+        }
+    }
+
+    fn lock_captured_dose(&mut self, dose_g: f64) {
+        let rounded = round_tenth(dose_g.clamp(5.0, PREP_HARDWARE_MAX_DOSE_G));
+        self.prep_dose_captured = true;
+        self.prep_captured_dose_g = Some(rounded);
+        self.prep_pending_dose_g = None;
+        self.prep_target_dose_g = rounded;
+        self.prep_bean_capture_stability.reset();
+        self.prep_captured_rig_stability.reset();
+        self.apply_scaled_dose(rounded);
+    }
+
     fn reset_prep_state(&mut self, clear_baseline: bool) {
         if clear_baseline {
             self.prep_baseline_raw_g = None;
@@ -1134,10 +1173,13 @@ impl LiveSession {
         } else if self.prep_baseline_raw_g.is_some() {
             self.prep_coffee_g = Some(0.0);
         }
+        self.prep_pending_dose_g = None;
         self.prep_suspicious_hardware = false;
         self.prep_auto_arm_progress = 0.0;
         self.prep_hardware_stability.reset();
         self.prep_coffee_stability.reset();
+        self.prep_bean_capture_stability.reset();
+        self.prep_captured_rig_stability.reset();
     }
 
     fn reset_disturbance_state(&mut self, clean_weight_g: f64, now_ms: Option<f64>) {
@@ -1193,7 +1235,8 @@ impl LiveSession {
     }
 
     fn arm_ready(&mut self, equipment: &PourOverEquipmentContext) {
-        if (self.stage == "waiting_for_rig" || self.stage == "weigh_coffee")
+        if !self.prep_dose_captured
+            && (self.stage == "waiting_for_rig" || self.stage == "weigh_coffee")
             && let Some(prep_base) = self.prep_baseline_raw_g
         {
             let weighed_coffee_g = round_tenth((self.raw_weight_g - prep_base).max(0.0));
@@ -1232,6 +1275,8 @@ impl LiveSession {
         self.stability.reset();
         self.prep_hardware_stability.reset();
         self.prep_coffee_stability.reset();
+        self.prep_bean_capture_stability.reset();
+        self.prep_captured_rig_stability.reset();
         self.empty_pause_stability.reset();
     }
 
@@ -1280,6 +1325,8 @@ impl LiveSession {
             prep_rig_settled: self.prep_baseline_raw_g.is_some(),
             prep_coffee_g: self.prep_coffee_g,
             prep_suspicious_hardware: self.prep_suspicious_hardware,
+            prep_dose_captured: self.prep_dose_captured,
+            prep_captured_dose_g: self.prep_captured_dose_g,
             prep_auto_arm_progress: round_tenth(self.prep_auto_arm_progress * 10.0) / 10.0,
             pause_auto_save_sec: self.pause_auto_save_sec,
         }
@@ -1553,6 +1600,9 @@ impl PourOverSessionManager {
                 prep_baseline_raw_g: None,
                 prep_coffee_g: None,
                 prep_suspicious_hardware: false,
+                prep_dose_captured: false,
+                prep_captured_dose_g: None,
+                prep_pending_dose_g: None,
                 prep_auto_arm_progress: 0.0,
                 prep_auto_arm_suppressed: false,
                 prep_suppressed_raw_g: None,
@@ -1586,6 +1636,8 @@ impl PourOverSessionManager {
                 stability: StabilityWindow::default(),
                 prep_hardware_stability: StabilityWindow::default(),
                 prep_coffee_stability: StabilityWindow::default(),
+                prep_bean_capture_stability: StabilityWindow::default(),
+                prep_captured_rig_stability: StabilityWindow::default(),
                 empty_pause_stability: StabilityWindow::default(),
                 yield_stability: StabilityWindow::default(),
                 active_pour: None,
@@ -1645,6 +1697,25 @@ impl PourOverSessionManager {
             if let Some(new_dose) = req.dose_g {
                 session.apply_scaled_dose(new_dose);
                 session.prep_target_dose_g = session.dose_g;
+                if session.prep_dose_captured {
+                    session.prep_captured_dose_g = Some(session.dose_g);
+                }
+            }
+            if req.clear_captured_dose == Some(true) && session.brew_start_ms.is_none() {
+                session.prep_dose_captured = false;
+                session.prep_captured_dose_g = None;
+                session.prep_pending_dose_g = None;
+                session.prep_auto_arm_progress = 0.0;
+                session.prep_bean_capture_stability.reset();
+                session.prep_captured_rig_stability.reset();
+                if session.stage == "ready" {
+                    session.stage = "waiting_for_rig".into();
+                    session.water_baseline_raw_g = None;
+                    session.prep_auto_arm_suppressed = true;
+                    session.prep_suppressed_raw_g = Some(session.raw_weight_g);
+                    session.reset_prep_state(true);
+                    session.weight_g = session.raw_weight_g;
+                }
             }
             // Any explicit user interaction refreshes the pre-brew idle timer.
             session.last_activity_ms = None;
@@ -1973,16 +2044,81 @@ impl PourOverSessionManager {
                 session.prep_suppressed_raw_g = None;
             }
 
-            // 1. Detect lift/removal (e.g. lifting brewer + server to dump rinse water).
+            let min_auto = (session.prep_target_dose_g * PREP_COFFEE_MIN_RATIO).max(5.0);
+            let max_auto =
+                (session.prep_target_dose_g * PREP_COFFEE_MAX_RATIO).min(PREP_HARDWARE_MAX_DOSE_G);
+            let min_rig_for_auto_arm = session.min_auto_arm_rig_weight_g();
+
+            // Bean-first mode: user already weighed whole beans on the scale and lifted
+            // the dosing cup to grind. As soon as Brewer + Server settles on the scale,
+            // auto-arm `ready` directly instead of asking for coffee again.
+            if session.prep_dose_captured && session.stage == "waiting_for_rig" {
+                session.weight_g = raw_weight_g;
+                session.prep_coffee_g = None;
+                session.prep_suspicious_hardware = false;
+                session.prep_hardware_stability.reset();
+                session.prep_coffee_stability.reset();
+                session.prep_bean_capture_stability.reset();
+                if !session.prep_auto_arm_suppressed && raw_weight_g >= min_rig_for_auto_arm {
+                    let rig_ready = session.prep_captured_rig_stability.update(
+                        now,
+                        raw_weight_g,
+                        PREP_RIG_STABLE_RANGE_G,
+                        PREP_CAPTURED_RIG_ARM_MS,
+                    );
+                    session.stable =
+                        session
+                            .stability
+                            .update(now, raw_weight_g, PREP_RIG_STABLE_RANGE_G, 400.0);
+                    session.prep_auto_arm_progress = session
+                        .prep_captured_rig_stability
+                        .progress(now, PREP_CAPTURED_RIG_ARM_MS);
+                    if rig_ready {
+                        session.arm_ready(&equipment_snapshot);
+                    }
+                } else {
+                    session.prep_captured_rig_stability.reset();
+                    session.prep_auto_arm_progress = 0.0;
+                    if raw_weight_g >= PREP_RIG_MIN_WEIGHT_G {
+                        session.stable = session.stability.update(
+                            now,
+                            raw_weight_g,
+                            PREP_RIG_STABLE_RANGE_G,
+                            400.0,
+                        );
+                    } else {
+                        session.stable = false;
+                        session.stability.reset();
+                    }
+                }
+                return (Some(session.snapshot()), auto_record);
+            }
+
+            // 1. Detect lift/removal (e.g. lifting dosing cup to grind, or dumping rinse water).
             if let Some(base) = session.prep_baseline_raw_g
                 && raw_weight_g < base - 5.0
             {
+                let captured_from_cup = if let Some(pending) = session.prep_pending_dose_g {
+                    Some(pending)
+                } else if session.stage == "waiting_for_rig"
+                    && (min_auto..=max_auto).contains(&base)
+                    && session.prep_coffee_g.unwrap_or(0.0) <= 0.5
+                    && raw_weight_g <= 1.5
+                {
+                    Some(round_tenth(base))
+                } else {
+                    None
+                };
                 session.stage = "waiting_for_rig".into();
                 session.reset_prep_state(true);
                 session.prep_auto_arm_suppressed = false;
                 session.prep_suppressed_raw_g = None;
                 session.stability.reset();
-                session.apply_scaled_dose(session.prep_target_dose_g);
+                if let Some(captured) = captured_from_cup {
+                    session.lock_captured_dose(captured);
+                } else {
+                    session.apply_scaled_dose(session.prep_target_dose_g);
+                }
             }
 
             if let Some(base) = session.prep_baseline_raw_g {
@@ -2006,6 +2142,8 @@ impl PourOverSessionManager {
                     // wait 0.6s steady, then auto-re-zero baseline right back to ADD COFFEE.
                     session.prep_suspicious_hardware = false;
                     session.prep_auto_arm_progress = 0.0;
+                    session.prep_pending_dose_g = None;
+                    session.prep_bean_capture_stability.reset();
                     session.prep_coffee_stability.reset();
                     if session.prep_hardware_stability.update(
                         now,
@@ -2026,6 +2164,8 @@ impl PourOverSessionManager {
                     // never auto-arm and flag clearly with amber "BREWER? PRESS TARE".
                     session.prep_suspicious_hardware = true;
                     session.prep_auto_arm_progress = 0.0;
+                    session.prep_pending_dose_g = None;
+                    session.prep_bean_capture_stability.reset();
                     session.prep_hardware_stability.reset();
                     session.prep_coffee_stability.reset();
                 } else {
@@ -2034,15 +2174,32 @@ impl PourOverSessionManager {
                     if coffee_g >= 5.0 {
                         session.apply_scaled_dose(coffee_g);
                     } else if coffee_g < 0.5 {
+                        session.prep_pending_dose_g = None;
+                        session.prep_bean_capture_stability.reset();
                         session.apply_scaled_dose(session.prep_target_dose_g);
                     }
 
-                    let min_auto = (session.prep_target_dose_g * PREP_COFFEE_MIN_RATIO).max(5.0);
-                    let max_auto = (session.prep_target_dose_g * PREP_COFFEE_MAX_RATIO)
-                        .min(PREP_HARDWARE_MAX_DOSE_G);
+                    if (min_auto..=max_auto).contains(&coffee_g) {
+                        if session.prep_bean_capture_stability.update(
+                            now,
+                            coffee_g,
+                            PREP_BEAN_CAPTURE_STABLE_RANGE_G,
+                            PREP_BEAN_CAPTURE_STABLE_MS,
+                        ) {
+                            session.prep_pending_dose_g = Some(coffee_g);
+                        }
+                    } else {
+                        session.prep_bean_capture_stability.reset();
+                        if coffee_g < min_auto - 1.0 {
+                            session.prep_pending_dose_g = None;
+                        }
+                    }
+
+                    let can_auto_arm_on_this_load =
+                        session.stage == "weigh_coffee" || raw_weight_g >= min_rig_for_auto_arm;
                     if !session.prep_auto_arm_suppressed
-                        && coffee_g >= min_auto
-                        && coffee_g <= max_auto
+                        && can_auto_arm_on_this_load
+                        && (min_auto..=max_auto).contains(&coffee_g)
                     {
                         let ready_now = session.prep_coffee_stability.update(
                             now,
@@ -2062,14 +2219,40 @@ impl PourOverSessionManager {
                     }
                 }
             } else {
-                // Scale empty or waiting for Brewer + Server to settle.
+                // Scale empty or waiting for Brewer + Server (or tared-cup beans) to settle.
                 session.weight_g = raw_weight_g;
                 session.prep_coffee_g = None;
                 session.prep_suspicious_hardware = false;
                 session.prep_auto_arm_progress = 0.0;
                 session.prep_hardware_stability.reset();
                 session.prep_coffee_stability.reset();
-                if raw_weight_g >= PREP_RIG_MIN_WEIGHT_G {
+
+                if let Some(pending) = session.prep_pending_dose_g
+                    && raw_weight_g < pending - 3.0
+                {
+                    session.lock_captured_dose(pending);
+                    session.stability.reset();
+                    return (Some(session.snapshot()), auto_record);
+                }
+
+                if (min_auto..=max_auto).contains(&raw_weight_g)
+                    && raw_weight_g < PREP_RIG_MIN_WEIGHT_G
+                {
+                    let rounded = round_tenth(raw_weight_g);
+                    session.apply_scaled_dose(rounded);
+                    let beans_steady = session.prep_bean_capture_stability.update(
+                        now,
+                        raw_weight_g,
+                        PREP_BEAN_CAPTURE_STABLE_RANGE_G,
+                        PREP_BEAN_CAPTURE_STABLE_MS,
+                    );
+                    session.stable = beans_steady;
+                    if beans_steady {
+                        session.prep_pending_dose_g = Some(rounded);
+                    }
+                    session.stability.reset();
+                } else if raw_weight_g >= PREP_RIG_MIN_WEIGHT_G {
+                    session.prep_bean_capture_stability.reset();
                     let settled = session.stability.update(
                         now,
                         raw_weight_g,
@@ -2083,6 +2266,7 @@ impl PourOverSessionManager {
                         session.stability.reset();
                     }
                 } else {
+                    session.prep_bean_capture_stability.reset();
                     session.stable = false;
                     session.stability.reset();
                 }
@@ -2252,11 +2436,20 @@ impl PourOverSessionManager {
                 session.flow_gps = 0.0;
                 let since = *session.ready_lift_since_ms.get_or_insert(now);
                 if now - since >= READY_LIFT_RESET_MS {
+                    let captured_before_lift = if !session.prep_dose_captured {
+                        session.prep_pending_dose_g
+                    } else {
+                        None
+                    };
                     session.stage = "waiting_for_rig".into();
                     session.water_baseline_raw_g = None;
                     session.ready_lift_since_ms = None;
                     session.reset_prep_state(true);
-                    session.apply_scaled_dose(session.prep_target_dose_g);
+                    if let Some(captured) = captured_before_lift {
+                        session.lock_captured_dose(captured);
+                    } else {
+                        session.apply_scaled_dose(session.prep_target_dose_g);
+                    }
                     session.weight_g = raw_weight_g;
                 }
                 Some(session.snapshot())
@@ -2327,7 +2520,12 @@ impl PourOverSessionManager {
             } else {
                 // Mechanical disturbance (dripper shake / swirl / bump / pre-lift grab) guard.
                 if session.clean_weight_time_ms.is_none() {
-                    session.clean_weight_g = weight_g;
+                    session.clean_weight_g =
+                        if session.stage == "ready" && session.brew_start_ms.is_none() {
+                            0.0
+                        } else {
+                            weight_g
+                        };
                     session.clean_weight_time_ms = Some(now);
                 }
                 let clean_dt_s =
@@ -2416,6 +2614,40 @@ impl PourOverSessionManager {
                     });
 
                     if settled || resumed_pouring {
+                        // Pre-pour hardware addition while `ready` (e.g. placing the Brewer on top
+                        // of a Server that already auto-armed): re-anchor water zero cleanly.
+                        if settled
+                            && session.stage == "ready"
+                            && session.brew_start_ms.is_none()
+                            && weight_g >= PREP_READY_HARDWARE_ADD_MIN_G
+                        {
+                            session.water_baseline_raw_g = Some(raw_weight_g);
+                            session.last_valid_load_raw_g = Some(raw_weight_g);
+                            if session.brewer_weight_g > 0.0
+                                && raw_weight_g > session.brewer_weight_g
+                            {
+                                let est_server_g = round_tenth(
+                                    (raw_weight_g - session.brewer_weight_g - session.dose_g)
+                                        .max(0.0),
+                                );
+                                if est_server_g > 10.0 {
+                                    session.server_weight_g = Some(est_server_g);
+                                    if let Some(vessel) =
+                                        equipment_snapshot.match_vessel(est_server_g)
+                                    {
+                                        session.vessel_id = Some(vessel.id.clone());
+                                        session.vessel_name = Some(vessel.name.clone());
+                                    }
+                                }
+                            }
+                            session.reset_disturbance_state(0.0, Some(now));
+                            session.flow_estimator.reanchor(now, 0.0);
+                            session.weight_g = 0.0;
+                            session.flow_gps = 0.0;
+                            session.detector.reset();
+                            return (Some(session.snapshot()), auto_record);
+                        }
+
                         let disturbance_dur_s =
                             ((now - session.disturbance_start_ms.unwrap_or(now)) / 1000.0).max(0.5);
                         let net_gain_g = weight_g - session.disturbance_pre_weight_g;

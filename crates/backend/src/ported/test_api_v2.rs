@@ -962,6 +962,82 @@ async fn pour_over_ignores_mid_brew_shake_swirl_and_pre_lift_grab() {
     assert_eq!(done.retained_g, Some(30.0));
 }
 
+#[tokio::test]
+async fn pour_over_captures_bean_first_dose_and_auto_arms_on_rig_placement() {
+    use crate::pour_over_session::{PourOverEquipmentContext, SyncedBrewer, SyncedVessel};
+
+    let (_dir, app) = app();
+    app.pour_over_session
+        .update_equipment(PourOverEquipmentContext {
+            brewers: vec![SyncedBrewer {
+                id: "brewer-v60".into(),
+                variant_id: Some("variant-v60-01".into()),
+                label: "Hario V60 01".into(),
+                weight_g: 76.8,
+                wet_filter_offset_g: 0.0,
+                effective_weight_g: 76.8,
+                is_default: true,
+                weight_source: "measured".into(),
+                is_estimate: false,
+            }],
+            vessels: vec![SyncedVessel {
+                id: "vessel-1".into(),
+                name: "Server".into(),
+                weight_g: 96.9,
+                sample_count: 3,
+                auto_learned: true,
+            }],
+            default_brewer_id: Some("brewer-v60".into()),
+            updated_at: None,
+        });
+
+    let started = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 15.0, "brewerId": "variant-v60-01" }).to_string(),
+    )
+    .await;
+    assert_eq!(started.status_code(), 200);
+
+    // 1. Place a 45g dosing cup on the scale -> settles, then add 15.2g whole beans.
+    //    Must NOT falsely auto-arm `ready` on a light dosing cup (60.2g < 96.8g).
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1000.0), 45.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1700.0), 45.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(2000.0), 60.2, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(3000.0), 60.2, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(5000.0), 60.2, 0.0);
+    let on_cup = app.pour_over_session.snapshot();
+    assert_eq!(on_cup.stage, "waiting_for_rig");
+    assert_eq!(on_cup.dose_g, 15.2);
+    assert_eq!(on_cup.prep_auto_arm_progress, 0.0);
+
+    // 2. Lift dosing cup to grind -> locks 15.2g instead of wiping it!
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(5300.0), 0.0, 0.0);
+    let lifted = app.pour_over_session.snapshot();
+    assert_eq!(lifted.stage, "waiting_for_rig");
+    assert!(lifted.prep_dose_captured);
+    assert_eq!(lifted.prep_captured_dose_g, Some(15.2));
+    assert_eq!(lifted.dose_g, 15.2);
+
+    // 3. Place Server + Brewer + 15.2g grounds (188.9g) -> auto-arms Ready directly!
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(15_000.0), 188.9, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(16_300.0), 188.9, 0.0);
+    let ready = app.pour_over_session.snapshot();
+    assert_eq!(ready.stage, "ready");
+    assert_eq!(ready.weight_g, 0.0);
+    assert_eq!(ready.dose_g, 15.2);
+    assert_eq!(ready.server_weight_g, Some(96.9));
+}
+
 /// Scenario tests for unified Setup + Add Coffee auto-arm:
 /// 1. Non-rinser: place Brewer + Server -> settles -> add 15.2g coffee -> 2s steady -> auto-arms `ready`.
 /// 2. Rinser: place rig -> pour 100g rinse water -> lift & dump -> set wet rig down -> add 15g -> auto-arms `ready`.
