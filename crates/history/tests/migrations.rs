@@ -3,10 +3,15 @@
 //! Every scenario of `tests/data/migrations.json` (made by
 //! `generate_migrations.py` with the Python updater and alembic) is replayed
 //! with the Rust engine; the resulting `sqlite_master`, rows, alembic revision
-//! and failure must match. Also the cases of `tests/test_db_migrations.py`.
+//! and failure must match. Also the cases of `tests/test_db_migrations.py`,
+//! a power cut in the middle of a migration, and `migrate_stopped`, which an
+//! app update runs before it installs a backend with an older schema.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 use common::{Env, HEAD, REVISIONS, assert_same_database, dump, insert_sample, load_json};
 use history::migrate::{self, DB_VERSION_REQUIRED};
@@ -28,7 +33,31 @@ fn check(name: &str, env: &Env, error: Option<String>) {
         "[{name}] Rust error {error:?}, Python error {}",
         expected["error"]
     );
+    let expected = if error.is_some() {
+        without_leftovers(expected)
+    } else {
+        expected
+    };
     assert_same_database(name, &expected, &dump(&env.db_file()));
+}
+
+/// The reference without the table that a step alembic failed halfway leaves
+/// behind. Rust rolls the whole step back (the "Deliberate fix" in
+/// `migrate/mod.rs`).
+fn without_leftovers(mut reference: Value) -> Value {
+    let leftover = |name: &Value| {
+        name.as_str()
+            .is_some_and(|name| name.contains("_alembic_tmp_"))
+    };
+    reference["master"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|entry| !leftover(&entry["name"]));
+    reference["rows"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|table, _| !table.starts_with("_alembic_tmp_"));
+    reference
 }
 
 /// The pre-alembic tables as `metadata.create_all()` rendered them (c7162db^).
@@ -255,13 +284,16 @@ fn upgrades_with_data_match_alembic() {
 }
 
 /// test_shot_ratings_from_before_history_uuid_survive_the_upgrade (a strict
-/// xfail in Python): the upgrade from 0bdd1c635e7a fails on a rated shot, the
-/// database stays at 0bdd1c635e7a and keeps alembic's leftover temp table.
+/// xfail in Python): the upgrade from 0bdd1c635e7a fails on a rated shot and
+/// the database stays at 0bdd1c635e7a. Alembic also leaves an empty
+/// `_alembic_tmp_shot_annotation` there, on which every later attempt fails;
+/// Rust leaves the database as it was.
 #[test]
 fn rated_shots_before_history_uuid_fail_the_upgrade_like_python() {
     let env = Env::new();
     env.open().migrate_to("0bdd1c635e7a").unwrap();
     insert_sample(&env, "0bdd1c635e7a", true);
+    let before = dump(&env.db_file());
     let error = env.boot();
     assert!(
         error
@@ -273,13 +305,7 @@ fn rated_shots_before_history_uuid_fail_the_upgrade_like_python() {
         env.open().current_revision().unwrap().as_deref(),
         Some("0bdd1c635e7a")
     );
-    let tables: Vec<String> = dump(&env.db_file())["master"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| m["name"].as_str().unwrap().to_string())
-        .collect();
-    assert!(tables.contains(&"_alembic_tmp_shot_annotation".to_string()));
+    assert_eq!(dump(&env.db_file()), before);
 }
 
 /// A machine at the head with data rolls back to each revision (the
@@ -365,4 +391,181 @@ fn an_up_to_date_database_is_left_alone() {
     );
     drop(db);
     assert_eq!(dump(&env.db_file()), before);
+}
+
+/// What a power cut at any point of a migration would have left on disk: the
+/// database and its WAL, read every few SQLite operations while the migration
+/// runs, without repeats.
+fn power_cuts(env: &Env, migrate: impl FnOnce(&history::HistoryDb)) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let cuts = Arc::new(Mutex::new(Vec::new()));
+    let db = env.open();
+    let (seen, file) = (cuts.clone(), env.db_file());
+    db.with_connection(|conn| {
+        conn.progress_handler(
+            20,
+            Some(move || {
+                let mut wal = file.clone().into_os_string();
+                wal.push("-wal");
+                let cut = (
+                    std::fs::read(&file).unwrap(),
+                    std::fs::read(wal).unwrap_or_default(),
+                );
+                let mut seen = seen.lock().unwrap();
+                if seen.last() != Some(&cut) {
+                    seen.push(cut);
+                }
+                false
+            }),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    migrate(&db);
+    drop(db);
+    Arc::try_unwrap(cuts).unwrap().into_inner().unwrap()
+}
+
+/// A machine that loses power while the backend migrates at start: the next
+/// start has to finish the migration, to the database an uninterrupted one
+/// gives. With alembic's transactions (and the port's, until `run_step` opened
+/// one for the whole step) a cut between two DDL statements left the old
+/// revision with half of the step applied, and every later start failed on
+/// "table bug_reports already exists" or "no such index", for good.
+#[test]
+fn a_power_cut_during_a_migration_is_finished_by_the_next_start() {
+    // Up as a start after an update does it, down as one after a rollback.
+    for (from, to) in [(REVISIONS[0], HEAD), (HEAD, REVISIONS[1])] {
+        let machine = || {
+            let env = Env::new();
+            env.open().migrate_to(from).unwrap();
+            insert_sample(&env, from, true);
+            env
+        };
+        let uninterrupted = machine();
+        uninterrupted.open().migrate_to(to).unwrap();
+        let expected = dump(&uninterrupted.db_file());
+
+        let cuts = power_cuts(&machine(), |db| {
+            db.migrate_to(to).unwrap();
+        });
+        let mut found = BTreeSet::new();
+        for (index, (database, wal)) in cuts.iter().enumerate() {
+            let env = Env::new();
+            std::fs::create_dir_all(env.paths().history_dir).unwrap();
+            std::fs::write(env.db_file(), database).unwrap();
+            std::fs::write(env.paths().history_dir.join("history.sqlite-wal"), wal).unwrap();
+            let db = env.open();
+            found.insert(db.current_revision().unwrap().unwrap());
+            if let Err(error) = db.migrate_to(to) {
+                panic!(
+                    "{from} -> {to}, cut {index} of {}: the next start fails: {error}",
+                    cuts.len()
+                );
+            }
+            drop(db);
+            assert_same_database(
+                &format!("{from} -> {to}, cut {index}"),
+                &expected,
+                &dump(&env.db_file()),
+            );
+        }
+        // The cuts landed all along the way, not only before the first step.
+        assert!(found.len() >= 5, "{from} -> {to}: cut only at {found:?}");
+    }
+}
+
+/// `migrate-db` gives an older backend the database alembic's downgrade gives
+/// it, with the machine's data in it. An app update installs that backend
+/// next, and it fails every history request on any other schema.
+#[test]
+fn a_stopped_backend_is_downgraded_like_alembic() {
+    for revision in &REVISIONS[..6] {
+        let env = Env::new();
+        env.open().migrate_to(HEAD).unwrap();
+        insert_sample(&env, HEAD, true);
+        assert_eq!(
+            migrate::migrate_stopped(&env.db_file(), revision).unwrap(),
+            history::MigrationOutcome::Downgraded { from: HEAD.into() }
+        );
+        // Again, as the installer does after a power cut.
+        assert_eq!(
+            migrate::migrate_stopped(&env.db_file(), revision).unwrap(),
+            history::MigrationOutcome::AlreadyCurrent
+        );
+        check(&format!("data_downgrade/{revision}"), &env, None);
+    }
+}
+
+/// `migrate-db` keeps none of its steps when a later one fails. The installer
+/// then starts the backend that is still installed, which needs the revision
+/// the database had; one step down, it would run on a schema it cannot use.
+#[test]
+fn a_downgrade_that_fails_halfway_changes_nothing() {
+    let env = Env::new();
+    env.open().migrate_to(HEAD).unwrap();
+    insert_sample(&env, HEAD, true);
+    // The first step down succeeds, the second one drops this index.
+    env.connect()
+        .execute_batch("DROP INDEX ix_brew_history_completed_time")
+        .unwrap();
+    let before = dump(&env.db_file());
+    let error = migrate::migrate_stopped(&env.db_file(), REVISIONS[0]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with("migration b71d84a4c2ef failed"),
+        "{error}"
+    );
+    assert_eq!(dump(&env.db_file()), before);
+}
+
+/// `migrate-db` beside a backend that still runs would take the tables away
+/// under it: it has to give up and leave the database alone.
+#[test]
+fn a_database_in_use_is_not_migrated() {
+    let env = Env::new();
+    let running = env.open();
+    running.migrate_to(HEAD).unwrap();
+    let error = migrate::migrate_stopped(&env.db_file(), REVISIONS[5]).unwrap_err();
+    assert!(error.to_string().contains("locked"), "{error}");
+    assert_eq!(running.current_revision().unwrap().as_deref(), Some(HEAD));
+    drop(running);
+    migrate::migrate_stopped(&env.db_file(), REVISIONS[5]).unwrap();
+}
+
+/// What `migrate-db` cannot do is an error that changes nothing: a revision
+/// this backend does not know on either side, a file without a revision, and
+/// no file at all, which must not appear (the next backend would take an empty
+/// database for the machine's history).
+#[test]
+fn migrate_stopped_refuses_what_it_does_not_know() {
+    let env = Env::new();
+    env.open().migrate_to(HEAD).unwrap();
+    let before = dump(&env.db_file());
+    let error = migrate::migrate_stopped(&env.db_file(), "ffffffffffff").unwrap_err();
+    assert!(
+        matches!(error, history::Error::UnknownRevision { .. }),
+        "{error}"
+    );
+    assert_eq!(dump(&env.db_file()), before);
+
+    env.connect()
+        .execute_batch("UPDATE alembic_version SET version_num = 'ffffffffffff'")
+        .unwrap();
+    let error = migrate::migrate_stopped(&env.db_file(), HEAD).unwrap_err();
+    assert!(
+        matches!(error, history::Error::UnknownRevision { .. }),
+        "{error}"
+    );
+
+    let empty = Env::new();
+    drop(empty.open());
+    let before = dump(&empty.db_file());
+    let error = migrate::migrate_stopped(&empty.db_file(), HEAD).unwrap_err();
+    assert!(error.to_string().contains("no alembic revision"), "{error}");
+    assert_eq!(dump(&empty.db_file()), before);
+
+    let missing = Env::new();
+    migrate::migrate_stopped(&missing.db_file(), HEAD).unwrap_err();
+    assert!(!missing.db_file().exists());
 }

@@ -24,7 +24,7 @@ mod sql;
 use std::fs;
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::error::{Error, Result};
 use revisions::Ops;
@@ -123,7 +123,15 @@ fn position(id: &str) -> Option<usize> {
     REVISIONS.iter().position(|r| r.id == id)
 }
 
-/// Run one migration step in its own transaction, as alembic does on SQLite.
+/// Run one migration step in its own transaction.
+///
+/// Deliberate fix: alembic on pysqlite opens a step's transaction at its first
+/// INSERT, UPDATE or DELETE, so the DDL before it is committed statement by
+/// statement. A step that fails or loses power there leaves half of it behind
+/// (a dropped index, an `_alembic_tmp_` table) at the old revision, and every
+/// later attempt fails on it. Here the whole step is one transaction. Only the
+/// initial revision keeps alembic's way: its PRAGMAs cannot run in a
+/// transaction, and it checks for what it creates, so it can run again.
 fn run_step(
     conn: &Connection,
     revision: &Revision,
@@ -132,6 +140,9 @@ fn run_step(
 ) -> Result<()> {
     let mut runner = StepRunner::new(conn);
     let result = (|| {
+        if revision.down.is_some() {
+            runner.begin()?;
+        }
         let mut ops = Ops { run: &mut runner };
         apply(&mut ops)?;
         ops.run.exec(version_sql)?;
@@ -143,8 +154,8 @@ fn run_step(
         }
         Ok(())
     })();
-    match result {
-        Ok(()) => runner.commit(),
+    match result.and_then(|()| runner.commit()) {
+        Ok(()) => Ok(()),
         Err(error) => {
             runner.rollback();
             Err(Error::Migration {
@@ -234,6 +245,36 @@ pub fn migrate_to(conn: &Connection, target: &str) -> Result<MigrationOutcome> {
             }
         }
     }
+}
+
+/// `meticulous-backend migrate-db`: bring the database of a stopped backend to
+/// `target`, an older or a newer revision. An app update runs it before it
+/// replaces the backend with one that needs an older revision.
+///
+/// All steps are one transaction, so a failure or a power cut at any point
+/// leaves the database as it was and the command can run again. It holds the
+/// database exclusively and fails while anything else has it open: a backend
+/// still running would go on with a schema that is gone. A missing database is
+/// an error and is not created, and so is one without a revision, which only
+/// the backend's start can tell apart from a new one.
+pub fn migrate_stopped(database: &Path, target: &str) -> Result<MigrationOutcome> {
+    let conn = Connection::open_with_flags(
+        database,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    // As `HistoryDb::open`: alembic's table copies rely on it.
+    run(&conn, "PRAGMA foreign_keys=OFF")?;
+    run(&conn, "PRAGMA synchronous=EXTRA")?;
+    run(&conn, "PRAGMA locking_mode=EXCLUSIVE")?;
+    let transaction = Transaction::new_unchecked(&conn, TransactionBehavior::Exclusive)?;
+    if current_revision(&conn)?.is_none() {
+        return Err(Error::InvalidValue(
+            "the database has no alembic revision".into(),
+        ));
+    }
+    let outcome = migrate_to(&conn, target)?;
+    transaction.commit()?;
+    Ok(outcome)
 }
 
 /// `update_db_migrations()`: back up the revision scripts, then bring the

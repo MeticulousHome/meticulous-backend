@@ -179,10 +179,10 @@ pub fn run(conn: &Connection, sql: &str) -> Result<()> {
     Ok(())
 }
 
-/// Executes the statements of one alembic migration step the way alembic does
-/// on pysqlite: each step is its own transaction, which pysqlite only opens at
-/// the step's first DML statement. A failing step rolls back to that point;
-/// DDL it ran before its first DML stays.
+/// Executes the statements of one alembic migration step in a transaction of
+/// its own, or in the caller's if one is open. [`begin`](Self::begin) opens
+/// it before the first statement; a step that does not call it gets pysqlite's
+/// behaviour, a transaction that starts at the first DML statement.
 pub struct StepRunner<'c> {
     conn: &'c Connection,
     in_transaction: bool,
@@ -200,29 +200,41 @@ impl<'c> StepRunner<'c> {
         self.conn
     }
 
-    pub fn exec(&mut self, sql: &str) -> Result<()> {
-        if is_dml(sql) && !self.in_transaction && self.conn.is_autocommit() {
+    pub fn begin(&mut self) -> Result<()> {
+        if !self.in_transaction && self.conn.is_autocommit() {
             self.conn.execute_batch("BEGIN")?;
             self.in_transaction = true;
+        }
+        Ok(())
+    }
+
+    pub fn exec(&mut self, sql: &str) -> Result<()> {
+        if is_dml(sql) {
+            self.begin()?;
         }
         run(self.conn, sql)
     }
 
     pub fn commit(&mut self) -> Result<()> {
         if self.in_transaction {
+            if let Err(error) = self.conn.execute_batch("COMMIT") {
+                self.rollback();
+                return Err(error.into());
+            }
             self.in_transaction = false;
-            self.conn.execute_batch("COMMIT")?;
         }
         Ok(())
     }
 
     pub fn rollback(&mut self) {
-        if self.in_transaction {
-            self.in_transaction = false;
-            if let Err(error) = self.conn.execute_batch("ROLLBACK") {
-                tracing::warn!("rollback of a failed migration step failed: {error}");
-            }
+        // SQLite ends the transaction itself on some errors (a full disk).
+        if self.in_transaction
+            && !self.conn.is_autocommit()
+            && let Err(error) = self.conn.execute_batch("ROLLBACK")
+        {
+            tracing::warn!("rollback of a failed migration step failed: {error}");
         }
+        self.in_transaction = false;
     }
 }
 

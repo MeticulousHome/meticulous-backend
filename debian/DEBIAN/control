@@ -10,3 +10,4 @@ Depends: libc6 (>= 2.36), python3, bluez, dbus, gstreamer1.0-plugins-base, gstre
 Section: misc
 Priority: optional
 Meticulous-Db-Revision: ${DB_REVISION}
+Meticulous-Db-Revisions: ${DB_REVISIONS}

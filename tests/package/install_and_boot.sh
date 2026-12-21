@@ -1,9 +1,11 @@
 #!/bin/bash
 # Install the built .deb on a clean Debian bookworm (the machine image's base)
 # and boot it twice with tests/boot/boot_harness.py: once as a fresh machine,
-# once as a restart that finds its own config, profiles and history. Then a
-# third time on a copy of the package's data without the files the binary
-# also carries (crates/backend/src/bundled.rs), as a package missing them.
+# once as a restart that finds its own config, profiles and history. Then the
+# installed command takes that history down to the revision before, as an app
+# update to an older backend does, and a third boot brings it back. The fourth
+# runs on a copy of the package's data without the files the binary also
+# carries (crates/backend/src/bundled.rs), as a package missing them.
 #
 # Runs inside the container:
 #   docker run --rm -v "$PWD:/src:ro" -v "$PWD/out:/deb:ro" -v "$PWD/boot-reports:/reports" \
@@ -43,7 +45,28 @@ for boot in 1 2; do
 done
 echo "installed package booted twice"
 
-echo "== boot 3 (package without the built-in data files)"
+# The revisions as the installer reads them: from the installed package.
+read -r -a revisions <<< "$(dpkg-query -W -f='${Meticulous-Db-Revisions}' meticulous-backend)"
+older="${revisions[${#revisions[@]} - 2]}"
+echo "== migrate-db ${older}, then boot 3"
+HISTORY_PATH="${data_dir}/meticulous-user/history" meticulous-backend migrate-db "${older}"
+/tmp/harness/bin/python - "${data_dir}/meticulous-user/history/history.sqlite" "${older}" <<'EOF'
+import sqlite3
+import sys
+
+found = sqlite3.connect(sys.argv[1]).execute("SELECT version_num FROM alembic_version").fetchall()
+if found != [(sys.argv[2],)]:
+    sys.exit(f"migrate-db left the database at {found}, expected {sys.argv[2]}")
+EOF
+/tmp/harness/bin/python /src/tests/boot/boot_harness.py \
+    --binary /usr/bin/meticulous-backend \
+    --package-root /opt/meticulous-backend \
+    --data-dir "${data_dir}" \
+    --report /reports/boot-3-after-downgrade.json \
+    --boot-index 3
+echo "installed package migrated its database down and up again"
+
+echo "== boot 4 (package without the built-in data files)"
 stripped=$(mktemp -d)
 cp -a /opt/meticulous-backend/. "${stripped}/"
 rm -r "${stripped}/simple_profile.json" "${stripped}/sounds" \
@@ -52,6 +75,6 @@ rm -r "${stripped}/simple_profile.json" "${stripped}/sounds" \
     --binary /usr/bin/meticulous-backend \
     --package-root "${stripped}" \
     --data-dir "$(mktemp -d)" \
-    --report "/reports/boot-3-without-data-files.json" \
-    --boot-index 3
+    --report "/reports/boot-4-without-data-files.json" \
+    --boot-index 4
 echo "installed binary booted without its data files"

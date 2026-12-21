@@ -84,17 +84,23 @@ jobs:
         if-no-files-found: error
         retention-days: ${{ github.event_name == 'pull_request' && 14 || 90 }}
 
-    # The installer of an app update reads this control field to decide whether
-    # the package fits a machine's database, so it must be the revision of the
-    # source the binary was built from.
-    - name: Package states the database revision of its source
+    # The installer of an app update reads these control fields to decide
+    # whether the package fits a machine's database and who can migrate it, so
+    # they must be the revisions of the source the binary was built from.
+    - name: Package states the database revisions of its source
       run: |
-        expected=$(bash packaging/db-revision.sh)
+        check() {
+          if [ -z "$2" ] || [ "$2" != "$3" ]; then
+            echo "::error::the package's $1 is '$2', packaging/db-revision.sh says '$3'"
+            exit 1
+          fi
+        }
         actual=$(dpkg-deb -f out/meticulous-backend_*.deb Meticulous-Db-Revision)
-        if [ "$actual" != "$expected" ]; then
-          echo "::error::the package's Meticulous-Db-Revision is '$actual', packaging/db-revision.sh says '$expected'"
-          exit 1
-        fi
+        expected=$(bash packaging/db-revision.sh)
+        check Meticulous-Db-Revision "$actual" "$expected"
+        actual=$(dpkg-deb -f out/meticulous-backend_*.deb Meticulous-Db-Revisions)
+        expected=$(bash packaging/db-revision.sh --known)
+        check Meticulous-Db-Revisions "$actual" "$expected"
 
     # Also checks that the debug file belongs to the shipped binary (same
     # build id, the CRC its debuglink records) before Sentry gets it.
