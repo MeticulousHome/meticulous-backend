@@ -90,6 +90,106 @@ fn sent(profile: &Value) -> Result<Value, ProfileError> {
     )
 }
 
+/// Regression prevented: a rising or zero-start `over: "piston_position"` curve
+/// deadlocks the piston at 0 mm whenever actual chamber pressure already exceeds
+/// the starting setpoint (zero motion keeps displacement at 0 mm, so the target
+/// never rises), stalling the shot for 10+ seconds before spiking motor power.
+///
+/// Expected values: `ProfileError::PistonPositionCurve` / `"JSON validation error: ..."`
+/// from `crates/profile/src/profiles.rs` on rising start, mid-stroke bump, zero
+/// start, and `$variable`-resolved rising curves; `Ok(())` on a flat plateau +
+/// monotonic taper preceded by a rising `over: "time"` ramp stage.
+///
+/// Bug caught: reverting `validate_piston_position_curves` lets all four invalid
+/// curves pass `validate_profile` and `prepare_for_esp32`.
+#[test]
+fn piston_position_curves_must_start_positive_and_never_increase() {
+    let make_spring_profile = |points: Value, variables: Value| {
+        let mut profile = simple_profile();
+        profile["variables"] = variables;
+        profile["stages"] = json!([
+            {
+                "name": "Ramp Up",
+                "key": "ramp_1",
+                "type": "pressure",
+                "dynamics": {
+                    "points": [[0, 2.0], [2.0, 7.8]],
+                    "over": "time",
+                    "interpolation": "linear"
+                },
+                "exit_triggers": [
+                    {"type": "pressure", "value": 7.6, "relative": false, "comparison": ">="},
+                    {"type": "time", "value": 2.0, "relative": true, "comparison": ">="}
+                ],
+                "limits": [{"type": "flow", "value": 9.0}]
+            },
+            {
+                "name": "Spring Stroke",
+                "key": "spring_2",
+                "type": "pressure",
+                "dynamics": {
+                    "points": points,
+                    "over": "piston_position",
+                    "interpolation": "linear"
+                },
+                "exit_triggers": [
+                    {"type": "time", "value": 65, "relative": true, "comparison": ">="}
+                ],
+                "limits": [{"type": "flow", "value": 9.0}]
+            }
+        ]);
+        profile
+    };
+
+    // Valid: rising time-based ramp stage followed by flat plateau + monotonic taper.
+    let valid = make_spring_profile(json!([[0, 7.8], [5, 7.8], [18, 5.2], [32, 2.2]]), json!([]));
+    assert_eq!(validate_profile(&valid), Ok(()));
+    assert!(sent(&valid).is_ok());
+
+    // Invalid: rising at the start of the stroke (deadlock trap).
+    let rising_start = make_spring_profile(json!([[0, 2.5], [1.5, 8.8], [34, 3.0]]), json!([]));
+    let err = validate_profile(&rising_start).expect_err("rising start must fail");
+    assert!(matches!(err, ProfileError::PistonPositionCurve(_)));
+    assert!(
+        err.validation_message().as_deref().is_some_and(|m| m
+            .starts_with("JSON validation error:")
+            && m.contains("cannot increase")),
+        "unexpected validation message: {err:?}"
+    );
+    assert!(sent(&rising_start).is_err());
+
+    // Invalid: mid-stroke bump.
+    let mid_bump = make_spring_profile(
+        json!([[0, 9.0], [10, 6.0], [20, 6.5], [30, 3.0]]),
+        json!([]),
+    );
+    assert!(matches!(
+        validate_profile(&mid_bump),
+        Err(ProfileError::PistonPositionCurve(_))
+    ));
+
+    // Invalid: zero starting setpoint.
+    let zero_start = make_spring_profile(json!([[0, 0.0], [10, 0.0]]), json!([]));
+    let err = validate_profile(&zero_start).expect_err("zero start must fail");
+    assert!(
+        err.to_string().contains("must start above 0"),
+        "unexpected error: {err}"
+    );
+
+    // Invalid: rising curve produced via `$variable` references.
+    let var_rising = make_spring_profile(
+        json!([[0, "$start_p"], [4, "$peak_p"]]),
+        json!([
+            {"key": "start_p", "name": "Start", "type": "pressure", "value": 2.5},
+            {"key": "peak_p", "name": "Peak", "type": "pressure", "value": 8.8}
+        ]),
+    );
+    assert!(matches!(
+        validate_profile(&var_rising),
+        Err(ProfileError::PistonPositionCurve(_))
+    ));
+}
+
 /// `test_save_rejects_a_profile_missing_a_required_field`.
 #[test]
 fn save_rejects_a_profile_missing_a_required_field() {

@@ -777,6 +777,49 @@ async fn save_rejects_non_finite_numbers() {
     fx.assert_nothing_persisted();
 }
 
+/// Regression prevented: saving a profile with a rising `over: "piston_position"`
+/// curve via `POST /api/v1/profile/save` would persist a profile that deadlocks
+/// the piston whenever chamber pressure already exceeds the 0 mm setpoint.
+/// Expected values: HTTP 400 and `"JSON validation error: ..."` from
+/// `crates/backend/src/api/profiles.rs` (`SaveError::Espresso(ProfileError::Validation(_))`),
+/// with nothing persisted to disk.
+/// Bug caught: removing the `ProfileError::PistonPositionCurve` mapping in
+/// `crates/backend/src/profiles.rs` either persists the broken profile or drops
+/// the `"JSON validation error:"` prefix.
+#[tokio::test]
+async fn save_rejects_a_rising_piston_position_curve() {
+    let fx = Fx::new();
+    let mut profile = simple_profile();
+    profile["stages"] = json!([
+        {
+            "name": "Spring Stroke",
+            "key": "spring_1",
+            "type": "pressure",
+            "dynamics": {
+                "points": [[0, 2.5], [1.5, 8.8], [34, 3.0]],
+                "over": "piston_position",
+                "interpolation": "linear"
+            },
+            "exit_triggers": [
+                {"type": "time", "value": 65, "relative": true, "comparison": ">="}
+            ],
+            "limits": [{"type": "flow", "value": 9.0}]
+        }
+    ]);
+
+    let reply = fx.post_json("/profile/save", &profile).await;
+
+    assert_eq!(reply.status_code(), 400);
+    let body = body_json(&reply);
+    assert_eq!(body["status"], json!("error"));
+    let err = body["error"].as_str().expect("error string");
+    assert!(
+        err.starts_with("JSON validation error:") && err.contains("cannot increase"),
+        "unexpected error body: {body}"
+    );
+    fx.assert_nothing_persisted();
+}
+
 /// tests/test_api_profiles.py::TestEspressoProfileRoutes::test_rejected_save_does_not_leave_its_uploaded_image_on_disk
 ///
 /// A strict xfail: `save_profile` writes a data-URI image before validating.

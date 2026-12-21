@@ -81,6 +81,12 @@ pub enum ProfileError {
     /// `jsonschema.validate` raised this `best_match` error.
     #[error("{}", .0.message)]
     Schema(Box<ValidationError>),
+    /// Deliberate fix: Python accepted rising and zero-start `piston_position`
+    /// curves, which deadlock the piston whenever actual chamber pressure is
+    /// already above the `0 mm` setpoint. Every `over: "piston_position"` stage
+    /// must start strictly above 0 and never increase with displacement.
+    #[error("{0}")]
+    PistonPositionCurve(String),
     /// `build_manual_program` failed.
     #[error("{0}")]
     Program(ProgramError),
@@ -92,15 +98,18 @@ impl ProfileError {
         match self {
             ProfileError::Preprocess(err) => err.class_name(),
             ProfileError::MissingId => "KeyError",
-            ProfileError::Schema(_) => "ValidationError",
+            ProfileError::Schema(_) | ProfileError::PistonPositionCurve(_) => "ValidationError",
             ProfileError::Program(err) => err.class_name(),
         }
     }
 
-    /// `JSON validation error: <message>` for a schema error.
+    /// `JSON validation error: <message>` for a schema or curve validation error.
     pub fn validation_message(&self) -> Option<String> {
         match self {
             ProfileError::Schema(err) => Some(format!("JSON validation error: {}", err.message)),
+            ProfileError::PistonPositionCurve(message) => {
+                Some(format!("JSON validation error: {message}"))
+            }
             _ => None,
         }
     }
@@ -125,15 +134,83 @@ impl From<ProgramError> for ProfileError {
 }
 
 /// `ProfileManager.validate_profile(data)`: the variables must resolve, then
-/// the document (with its `$references` unresolved) must match the schema.
+/// the document (with its `$references` unresolved) must match the schema, and
+/// any `over: "piston_position"` stage must start above 0 and never increase
+/// with piston travel.
 pub fn validate_profile(data: &Value) -> Result<(), ProfileError> {
-    process_variables(data)?;
+    let preprocessed = process_variables(data)?;
     if data.get("id").is_none() {
         return Err(ProfileError::MissingId);
     }
     espresso_validator()
         .validate(data)
-        .map_err(ProfileError::Schema)
+        .map_err(ProfileError::Schema)?;
+    validate_piston_position_curves(&preprocessed)
+}
+
+/// Deliberate fix: reject `over: "piston_position"` curves that start at or
+/// below 0 or increase with displacement. A rising displacement target
+/// deadlocks the piston whenever chamber pressure already exceeds the `0 mm`
+/// setpoint (no motion -> displacement stays `0 mm` -> target never rises).
+/// Any ramp-up must live in a preceding `over: "time"` stage.
+fn validate_piston_position_curves(profile: &Value) -> Result<(), ProfileError> {
+    let Some(stages) = profile.get("stages").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    for (stage_index, stage) in stages.iter().enumerate() {
+        let Some(dynamics) = stage.get("dynamics") else {
+            continue;
+        };
+        if dynamics.get("over").and_then(Value::as_str) != Some("piston_position") {
+            continue;
+        }
+        let stage_name = stage
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .map(str::trim)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("#{}", stage_index + 1));
+
+        let Some(raw_points) = dynamics.get("points").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut points: Vec<(f64, f64)> = Vec::with_capacity(raw_points.len());
+        for pt in raw_points {
+            let Some(pair) = pt.as_array() else {
+                continue;
+            };
+            if pair.len() != 2 {
+                continue;
+            }
+            if let (Some(x), Some(y)) = (pair[0].as_f64(), pair[1].as_f64())
+                && x.is_finite()
+                && y.is_finite()
+            {
+                points.push((x, y));
+            }
+        }
+        if points.is_empty() {
+            continue;
+        }
+        points.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        if points[0].1 <= 0.0 {
+            return Err(ProfileError::PistonPositionCurve(format!(
+                "stage '{stage_name}' piston_position curve must start above 0 so the piston can move"
+            )));
+        }
+        for pair in points.windows(2) {
+            let prev_y = pair[0].1;
+            let next_y = pair[1].1;
+            if next_y > prev_y {
+                return Err(ProfileError::PistonPositionCurve(format!(
+                    "stage '{stage_name}' piston_position curve cannot increase with displacement ({prev_y} -> {next_y}); start at peak force and use a preceding time stage for any ramp-up"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `ProfileManager._profile_for_esp32(profile)`: the runtime fields, in

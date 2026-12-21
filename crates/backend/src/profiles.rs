@@ -185,6 +185,9 @@ impl From<profile::ProfileError> for ProfileError {
     fn from(error: profile::ProfileError) -> ProfileError {
         match error {
             profile::ProfileError::Schema(err) => ProfileError::Validation(err.message.clone()),
+            profile::ProfileError::PistonPositionCurve(message) => {
+                ProfileError::Validation(message)
+            }
             profile::ProfileError::Preprocess(err) if err.is_variable_error() => {
                 ProfileError::Variable {
                     class: err.class_name().to_string(),
@@ -1069,8 +1072,8 @@ fn validate_schema_only(data: &Value) -> Result<(), ProfileError> {
         tracing::info!("validating profile: {id}");
     }
     profile::validate_profile(data).map_err(|error| {
-        if let profile::ProfileError::Schema(err) = &error {
-            tracing::error!("JSON validation error: {}", err.message);
+        if let Some(message) = error.validation_message() {
+            tracing::error!("{message}");
         } else {
             tracing::info!(
                 "Profile variables could not be processed: {}: {error}",

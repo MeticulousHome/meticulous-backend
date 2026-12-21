@@ -1116,8 +1116,8 @@
         "final_weight": 36,
         "display": {
           "accentColor": "#B89B74",
-          "shortDescription": "Direct lever · 5.5→7.8→2.2 bar rise & taper · silky, nuanced",
-          "description": "Emulates a manual direct-lever pull. Pressure builds smoothly from 5.5 to 7.8 bar over the first 4 mm of travel, then tapers gracefully to 2.2 bar.",
+          "shortDescription": "Direct lever · 2→7.8→2.2 bar rise & taper · silky, nuanced",
+          "description": "Emulates a manual direct-lever pull. Pressure builds smoothly from 2 to 7.8 bar over 2 s, then tapers gracefully to 2.2 bar with piston travel.",
           "image": "/api/v1/profile/image/6da2249106e57c7393c41fce149bce22.png"
         },
         "variables": [],
@@ -1152,29 +1152,64 @@
             ]
           },
           {
-            "name": "Spring Stroke",
-            "key": "spring_2",
+            "name": "Ramp Up",
+            "key": "ramp_2",
             "type": "pressure",
             "dynamics": {
               "points": [
                 [
                   0,
-                  5.5
+                  2.0
                 ],
                 [
-                  4,
+                  2.0,
+                  7.8
+                ]
+              ],
+              "over": "time",
+              "interpolation": "linear"
+            },
+            "exit_triggers": [
+              {
+                "type": "pressure",
+                "value": 7.6,
+                "relative": false,
+                "comparison": ">="
+              },
+              {
+                "type": "time",
+                "value": 2.0,
+                "relative": true,
+                "comparison": ">="
+              }
+            ],
+            "limits": [
+              {
+                "type": "flow",
+                "value": 6.5
+              }
+            ]
+          },
+          {
+            "name": "Spring Stroke",
+            "key": "spring_3",
+            "type": "pressure",
+            "dynamics": {
+              "points": [
+                [
+                  0,
                   7.8
                 ],
                 [
-                  14,
+                  10,
                   6.0
                 ],
                 [
-                  26,
+                  22,
                   3.4
                 ],
                 [
-                  36,
+                  32,
                   2.2
                 ]
               ],
