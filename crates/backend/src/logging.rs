@@ -164,20 +164,31 @@ pub fn init(log_level: &str) -> Arc<LogHooks> {
         hooks: hooks.clone(),
         max_level,
     };
-    // The Python SDK's logging integration: ERROR records become events, no
-    // breadcrumbs. Without a Sentry client bound this does nothing.
+    let _ = subscriber(layer).try_init();
+    hooks
+}
+
+fn subscriber(layer: PythonLayer) -> impl Subscriber + Send + Sync {
+    use sentry::integrations::tracing::EventFilter;
+
+    // Only application errors become events. Keep dependency diagnostics,
+    // including those from the reporting client itself, in the local layer.
     let sentry = sentry::integrations::tracing::layer().event_filter(|meta| {
-        if *meta.level() == Level::ERROR {
-            sentry::integrations::tracing::EventFilter::Event
+        if *meta.level() != Level::ERROR {
+            return EventFilter::Ignore;
+        }
+        let target = meta.target();
+        let application = matches!(
+            target.split("::").next(),
+            Some("meticulous_backend" | "history")
+        ) || matches!(target, "tornado.access" | "tornado.application");
+        if application {
+            EventFilter::Event
         } else {
-            sentry::integrations::tracing::EventFilter::Ignore
+            EventFilter::Ignore
         }
     });
-    let _ = tracing_subscriber::registry()
-        .with(layer)
-        .with(sentry)
-        .try_init();
-    hooks
+    tracing_subscriber::registry().with(layer).with(sentry)
 }
 
 /// The backend's logging feeding `hooks`, for a test to install where it
@@ -208,6 +219,54 @@ pub fn pin_callsite_interest() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dependency failures must stay local. The backend and history crates
+    /// own the application errors, including the HTTP targets in http/mod.rs
+    /// and api/wifi.rs. The log-only test dispatcher misses extra reports,
+    /// so exercise both production layers with an in-memory transport.
+    #[test]
+    fn only_application_errors_become_reports() {
+        pin_callsite_interest();
+        let hooks = Arc::new(LogHooks::default());
+        let local = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let sink = local.clone();
+        hooks.set_shot_sink(Some(Arc::new(move |record| {
+            sink.lock().push(record.name.clone());
+        })));
+        let subscriber = subscriber(PythonLayer {
+            hooks,
+            max_level: Level::INFO,
+        });
+        let reports = sentry::test::with_captured_events(|| {
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::event!(
+                    target: "log",
+                    Level::ERROR,
+                    "log.target" = "transport::tls",
+                    message = "delivery failed"
+                );
+                tracing::error!(target: "transport::http", "delivery failed");
+                tracing::warn!(target: "meticulous_backend::machine", "warning");
+                tracing::error!(target: "meticulous_backend", "startup");
+                tracing::error!(target: "meticulous_backend::machine", "machine");
+                tracing::error!(target: "history::shots", "storage");
+                tracing::error!(target: "tornado.access", "request");
+                tracing::error!(target: "tornado.application", "handler");
+            });
+        });
+        assert_eq!(&local.lock()[..2], ["log", "transport.http"]);
+        let targets: Vec<_> = reports.iter().map(|e| e.logger.as_deref()).collect();
+        assert_eq!(
+            targets,
+            [
+                Some("meticulous_backend"),
+                Some("meticulous_backend::machine"),
+                Some("history::shots"),
+                Some("tornado.access"),
+                Some("tornado.application"),
+            ]
+        );
+    }
 
     fn log_from_anywhere() {
         tracing::error!("logged on two threads");
