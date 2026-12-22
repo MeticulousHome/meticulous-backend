@@ -211,6 +211,7 @@ fn parse_entry(item: &Value, images: &HashSet<&str>) -> Result<Entry, String> {
     // machine the rest of the list.
     if backend_meets(min_backend.as_deref())
         && let Err(error) = profile::validate_profile(profile)
+            .and_then(|()| profile::validate_piston_position_minimum(profile))
     {
         return Err(format!("profile {id} is not valid: {error}"));
     }
