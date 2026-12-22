@@ -1061,6 +1061,130 @@ async fn pour_over_handles_shake_to_level_ready_lift_mug_autosave_and_idle_timeo
     assert!(!app.pour_over_session.snapshot().active);
 }
 
+/// Starts a Free Pour on a 300 g rig and pours 180 g of water by t = 58 s, then lets the
+/// pour settle: the brew is in `waiting` at t = 60 s.
+async fn brew_waiting_after_a_pour(app: &std::sync::Arc<crate::app::App>) {
+    let started = call(
+        app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 15.0 }).to_string(),
+    )
+    .await;
+    assert_eq!(started.status_code(), 200);
+    app.pour_over_session
+        .tick_scale_frame(app, Some(7_000.0), 300.0, 0.0);
+    let armed = call(
+        app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "armReady": true }).to_string(),
+    )
+    .await;
+    assert_eq!(armed.status_code(), 200);
+    app.pour_over_session
+        .tick_scale_frame(app, Some(10_000.0), 300.0, 0.0);
+    for step in 1..=60 {
+        let t = 10_000.0 + f64::from(step) * 800.0;
+        let w = 300.0 + f64::from(step) * 3.0;
+        app.pour_over_session
+            .tick_scale_frame(app, Some(t), w, 3.75);
+    }
+    app.pour_over_session
+        .tick_scale_frame(app, Some(59_000.0), 480.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(app, Some(60_000.0), 480.0, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().stage, "waiting");
+    // The frame that sees the new stage starts the idle clock.
+    app.pour_over_session
+        .tick_scale_frame(app, Some(60_100.0), 480.0, 0.0);
+}
+
+/// 1. Regression prevented: a brew left on the scale in `waiting` never ends, so the Dial's
+///    screen stays on for good and no client can start another one (`"A Pour Over brew is
+///    already in progress"`).
+/// 2. Expected values: `ABANDONED_BREW_TIMEOUT_MS` (10 min) and `IDLE_ACTIVITY_DELTA_G` (1.5 g)
+///    in `pour_over_session.rs`.
+/// 3. Bug caught: without the rule the stage is still `waiting` after 10 minutes. No other test
+///    leaves a started brew untouched.
+#[tokio::test]
+async fn an_abandoned_brew_is_finished_and_saved_after_ten_minutes() {
+    let (_dir, app) = app();
+    brew_waiting_after_a_pour(&app).await;
+    let started_at = 60_100.0;
+
+    // Load-cell drift under 1.5 g is not someone at the machine.
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(started_at + 300_000.0), 481.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(started_at + 599_000.0), 480.0, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().stage, "waiting");
+
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(started_at + 600_000.0), 480.0, 0.0);
+    let done = app.pour_over_session.snapshot();
+    assert_eq!(done.stage, "result");
+    assert!(
+        done.saved_file.is_some(),
+        "the brew must be saved, not lost"
+    );
+    let last = call(&app, Method::GET, "/api/v1/history/pour-over/last", "").await;
+    assert_eq!(json(&last)["id"], done.run_id.as_deref().unwrap());
+
+    let next = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 15.0 }).to_string(),
+    )
+    .await;
+    assert_eq!(next.status_code(), 200);
+}
+
+/// 1. Regression prevented: a slow brewer loses the brew while still using the machine,
+///    because the ten minutes count from the last pour instead of the last sign of life.
+/// 2. Expected values: `ABANDONED_BREW_TIMEOUT_MS` and `IDLE_ACTIVITY_DELTA_G` in
+///    `pour_over_session.rs`; the UART button line (`Event,<name>`) the firmware sends.
+/// 3. Bug caught: dropping any of the three signals (weight, the machine's knob and buttons, a
+///    client's update) ends the brew in this test.
+#[tokio::test]
+async fn weight_the_knob_and_a_client_each_keep_a_brew_open() {
+    let (_dir, app) = app();
+    brew_waiting_after_a_pour(&app).await;
+    let mut now = 60_100.0;
+    // One sign of life every nine minutes, each checked nine minutes later, before the next.
+    let mut nine_minutes_later = |weight_g: f64| {
+        now += 540_000.0;
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(now), weight_g, 0.0);
+        app.pour_over_session.snapshot().stage
+    };
+
+    // The scale moves 2 g.
+    assert_eq!(nine_minutes_later(482.0), "waiting");
+    assert_eq!(nine_minutes_later(482.0), "waiting", "after the weight");
+
+    // The knob turns.
+    crate::machine::handle_line_for_test(&app, "Event,CW");
+    assert_eq!(nine_minutes_later(482.0), "waiting");
+    assert_eq!(nine_minutes_later(482.0), "waiting", "after the knob");
+
+    // The app changes the session.
+    let updated = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "temperatureC": 90.0 }).to_string(),
+    )
+    .await;
+    assert_eq!(updated.status_code(), 200);
+    assert_eq!(nine_minutes_later(482.0), "waiting");
+    assert_eq!(nine_minutes_later(482.0), "waiting", "after the app");
+
+    // Then nobody does anything.
+    assert_eq!(nine_minutes_later(482.0), "result");
+}
+
 /// Regression caught by the `pour-over-brew` Dial journey on real `fika-sil` firmware:
 /// 1. Regression without it: after finishing a pour at high status frame rates (50–100 Hz),
 ///    tiny ±0.03 g load-cell quantization jitter amplified by `1 / 0.01s` keeps `PourDetector`

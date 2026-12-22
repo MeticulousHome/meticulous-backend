@@ -59,6 +59,18 @@ OTA, so what Rust writes Python must read.
 
 Anything else that differs from the Python is a bug in the port.
 
+## Logic lives here, not in the clients
+
+The Dial, the app and any other client talk to this backend, so a rule kept here
+holds whoever started the action. When a brew, a session or a job starts, ends,
+times out, is saved or is discarded, and any threshold, detection, validation or
+default behind it, belongs in this repository. Clients show the state it reports
+and send what the user does.
+
+If a client carries such a rule, move it here instead of copying it. Example:
+`ABANDONED_BREW_TIMEOUT_MS` in `crates/backend/src/pour_over_session.rs`, which
+finishes a Pour Over brew nobody touches, on every client at once.
+
 ## Tests: when to add one
 
 ### The three questions

@@ -56,6 +56,8 @@ const IDLE_ACTIVITY_DELTA_G: f64 = 1.5;
 const MAX_IGNORED_NON_FINITE_WEIGHT_FRAMES: u32 = 5;
 const READY_LIFT_RESET_MS: f64 = 2500.0;
 const PREP_IDLE_TIMEOUT_MS: f64 = 5.0 * 60.0 * 1000.0;
+/// A started brew nobody touches while waiting, drawing down or paused is finished and saved.
+const ABANDONED_BREW_TIMEOUT_MS: f64 = 10.0 * 60.0 * 1000.0;
 
 // ---- Unified Setup: Brewer + Server latch & Add Coffee auto-arm ------------
 const PREP_RIG_MIN_WEIGHT_G: f64 = 20.0;
@@ -854,6 +856,7 @@ struct LiveSession {
     ready_lift_since_ms: Option<f64>,
     last_activity_ms: Option<f64>,
     last_activity_weight_g: f64,
+    last_activity_stage: String,
     pause_auto_save_sec: Option<u32>,
     water_baseline_raw_g: Option<f64>,
     last_valid_load_raw_g: Option<f64>,
@@ -1008,6 +1011,25 @@ impl LiveSession {
         }
     }
 
+    /// Restarts the idle clock while the brew shows any sign of life (water, weight or
+    /// stage) and returns how long it has been untouched.
+    fn track_activity(&mut self, now: f64) -> f64 {
+        let weight_moved =
+            (self.raw_weight_g - self.last_activity_weight_g).abs() >= IDLE_ACTIVITY_DELTA_G;
+        let stage_changed = self.stage != self.last_activity_stage;
+        match self.last_activity_ms {
+            Some(last_ms) if !weight_moved && !stage_changed && self.stage != "pouring" => {
+                now - last_ms
+            }
+            _ => {
+                self.last_activity_ms = Some(now);
+                self.last_activity_weight_g = self.raw_weight_g;
+                self.last_activity_stage.clone_from(&self.stage);
+                0.0
+            }
+        }
+    }
+
     fn to_history_record(&self, status: &str) -> Value {
         let completed_at = iso_now();
         let started_at = if self.started_at_iso.is_empty() {
@@ -1135,6 +1157,13 @@ impl PourOverSessionManager {
             .is_some_and(|s| s.stage != "idle" && s.stage != "result")
     }
 
+    /// The user turned the knob or pressed a button on the machine: restart the idle clock.
+    pub fn note_user_input(&self) {
+        if let Some(session) = self.state.lock().session.as_mut() {
+            session.last_activity_ms = None;
+        }
+    }
+
     pub fn emit_active_to(&self, app: &App, sid: &str) {
         let snap = self.snapshot();
         if snap.active {
@@ -1253,6 +1282,7 @@ impl PourOverSessionManager {
                 mode,
                 profile_id,
                 profile_name,
+                last_activity_stage: stage.clone(),
                 stage,
                 base_dose_g,
                 prep_target_dose_g: dose_g,
@@ -1357,7 +1387,7 @@ impl PourOverSessionManager {
                 session.apply_scaled_dose(new_dose);
                 session.prep_target_dose_g = session.dose_g;
             }
-            // Any explicit user interaction refreshes the pre-brew idle timer.
+            // Any explicit user interaction restarts the idle clock.
             session.last_activity_ms = None;
             if let Some(temp) = req.temperature_c
                 && temp.is_finite()
@@ -1630,27 +1660,26 @@ impl PourOverSessionManager {
         session.flow_gps = flow_gps;
         let mut auto_record: Option<Value> = None;
 
-        // Pre-brew idle timeout: auto-abort untouched Setup/Ready after 5 minutes so OLED sleeps.
-        // Once pouring starts (`brew_start_ms.is_some()`), there is intentionally no idle timeout
-        // so long drawdowns or pauses never abort an in-progress brew.
+        // Nobody is brewing: an untouched Setup/Ready is discarded after 5 minutes, and a brew
+        // left in `waiting`, `drawdown` or `paused` is finished and saved after 10. The rule lives
+        // here, not in a client, so it holds whoever started the brew, and an abandoned brew
+        // neither keeps the Dial awake nor blocks the next one.
+        let idle_ms = session.track_activity(now);
         if session.brew_start_ms.is_none() {
-            match session.last_activity_ms {
-                None => {
-                    session.last_activity_ms = Some(now);
-                    session.last_activity_weight_g = raw_weight_g;
-                }
-                Some(last_ms) => {
-                    if (raw_weight_g - session.last_activity_weight_g).abs()
-                        >= IDLE_ACTIVITY_DELTA_G
-                    {
-                        session.last_activity_ms = Some(now);
-                        session.last_activity_weight_g = raw_weight_g;
-                    } else if now - last_ms >= PREP_IDLE_TIMEOUT_MS {
-                        guard.session = None;
-                        return (Some(PourOverLiveState::idle()), None);
-                    }
-                }
+            if idle_ms >= PREP_IDLE_TIMEOUT_MS {
+                guard.session = None;
+                return (Some(PourOverLiveState::idle()), None);
             }
+        } else if idle_ms >= ABANDONED_BREW_TIMEOUT_MS {
+            tracing::info!(
+                run_id = session.run_id,
+                stage = session.stage,
+                "Finishing a Pour Over brew nobody touched for 10 minutes"
+            );
+            // The same end as the user pressing Finish, which takes the lock itself.
+            drop(guard);
+            let record = self.prepare_finish_record().unwrap_or_default();
+            return (Some(self.snapshot()), record);
         }
 
         // Phase 0: Unified Setup (`waiting_for_rig` | `weigh_coffee`)
