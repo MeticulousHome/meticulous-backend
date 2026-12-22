@@ -1,8 +1,7 @@
 //! Error reports to Meticulous' Sentry (`back.py`, `machine.py`).
 //!
-//! Two projects: the backend's, which receives every ERROR log record (the
-//! Python SDK's logging integration) and explicit captures, and the ESP32's,
-//! which receives what the firmware reports through the backend. Every event
+//! The backend project receives application ERROR logs and explicit captures.
+//! The ESP32 project receives firmware reports through the backend. Every event
 //! goes through the privacy scrubber before it leaves the machine, automatic
 //! breadcrumbs are off, and nothing is sent in manufacturing mode.
 
