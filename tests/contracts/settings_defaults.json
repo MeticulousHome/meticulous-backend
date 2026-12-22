@@ -55,7 +55,8 @@
     "mode"
   ],
   "profiles": [
-    "LastProfile"
+    "LastProfile",
+    "default_profiles_seeded"
   ],
   "manufacturing": [
     "enabled",
