@@ -196,14 +196,6 @@
     ]
   },
   {
-    "path": "/api/v1/machine/unlock",
-    "handler": "MachineUnlockHandler",
-    "module": "api.machine",
-    "methods": [
-      "post"
-    ]
-  },
-  {
     "path": "/api/v1/manufacturing[/]*",
     "handler": "ManufacturingSettingsHandler",
     "module": "api.settings",

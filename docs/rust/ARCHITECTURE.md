@@ -143,8 +143,6 @@ under `<base>/images/<md5>.png`. `<base>` is `DEFAULT_BASE_URL` in
   saved profile. A template's id must be a canonical UUID: a client saves
   the profile made from it under that id. The artwork is copied to the profile image folder and kept
   out of the unused-image cleanup (`ProfileManager::protect_template_images`).
-- Limited access (a factory machine) answers Simple alone, from
-  `simple_profile.rs`.
 
 ## Wi-Fi config request tracing
 

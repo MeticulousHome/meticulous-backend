@@ -20,7 +20,6 @@ use crate::host::Host;
 use crate::hostname::HostnameManager;
 use crate::http_client::{HttpClient, ReqwestClient};
 use crate::imager::DiscImager;
-use crate::limited_access::UnlockThrottle;
 use crate::logging::LogHooks;
 use crate::machine::Machine;
 use crate::notifications::NotificationManager;
@@ -86,8 +85,6 @@ pub struct App {
     pub backlight: Arc<BacklightController>,
     /// `DiscImager`.
     pub imager: Arc<DiscImager>,
-    /// `limited_access.UnlockThrottle`.
-    pub unlock_throttle: Arc<UnlockThrottle>,
     /// `SmokeValidationManager`.
     pub smoke: Arc<SmokeValidationManager>,
     pub hostname: Arc<HostnameManager>,
@@ -294,7 +291,6 @@ impl App {
             usb,
             backlight,
             imager,
-            unlock_throttle: Arc::new(UnlockThrottle::default()),
             smoke,
             hostname,
             timezone,

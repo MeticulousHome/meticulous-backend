@@ -1,5 +1,5 @@
-//! `api/machine.py`: unlocking a limited-access machine, the backlight, the
-//! factory reset, the OS update status and the system clock.
+//! `api/machine.py`: the backlight, the factory reset, the OS update status
+//! and the system clock.
 //!
 //! `GET /machine` (`MachineInfoHandler`) belongs here too; it is added with
 //! the machine runtime it reads.
@@ -9,17 +9,15 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::api::{local_only, redact_ip};
+use crate::api::local_only;
 use crate::app::App;
 use crate::config::keys;
 use crate::http::{Kind, Reply, Request, Route};
-use crate::limited_access;
 
 pub fn routes() -> Vec<Route> {
     let m = "api.machine";
     vec![
         Route::new("/machine", Kind::Base, m, "MachineInfoHandler").get(info),
-        Route::new("/machine/unlock", Kind::Base, m, "MachineUnlockHandler").post(unlock),
         Route::new(
             "/machine/backlight",
             Kind::Base,
@@ -75,64 +73,6 @@ fn cleanup_with(root: &Path, remove: impl Fn(&Path, bool) -> std::io::Result<()>
                 path.display()
             );
         }
-    }
-}
-
-fn invalid_body() -> Reply {
-    Reply::base().status(400).json(json!({
-        "status": "error",
-        "error": "body must be {\"code\": string}",
-        "data": {"code": "INVALID_BODY"},
-    }))
-}
-
-/// `MachineUnlockHandler.post`.
-async fn unlock(app: Arc<App>, req: Request) -> Reply {
-    let body = if req.body.is_empty() {
-        Value::Null
-    } else {
-        req.json().unwrap_or(Value::Null)
-    };
-    let code = body.get("code").cloned().unwrap_or(Value::Null);
-    let Some(text) = code.as_str() else {
-        return invalid_body();
-    };
-    if crate::ota::py_strip(text).is_empty() {
-        return invalid_body();
-    }
-    let throttle = &app.unlock_throttle;
-    let retry_after = throttle.retry_after(throttle.now());
-    if retry_after > 0 {
-        return Reply::base()
-            .status(429)
-            .with_header("Retry-After", retry_after.to_string())
-            .json(json!({
-                "status": "error",
-                "error": "too many failed attempts",
-                "data": {"code": "UNLOCK_THROTTLED", "retryAfterSeconds": retry_after},
-            }));
-    }
-    if !limited_access::validate_unlock_code(&app.config, &code) {
-        throttle.record_failure(throttle.now());
-        tracing::warn!("Rejected unlock code from {}", redact_ip(&req.remote_ip));
-        return Reply::base().status(403).json(json!({
-            "status": "error",
-            "error": "invalid unlock code",
-            "data": {"code": "INVALID_UNLOCK_CODE"},
-        }));
-    }
-    throttle.reset();
-    let unlocked = {
-        let app = app.clone();
-        tokio::task::spawn_blocking(move || limited_access::unlock(&app)).await
-    };
-    match unlocked {
-        Ok(channel) => Reply::base().json(json!({
-            "status": "ok",
-            "update_channel": channel,
-            "limited_access": false,
-        })),
-        Err(_) => Reply::error(Kind::Base, 500, &req),
     }
 }
 
