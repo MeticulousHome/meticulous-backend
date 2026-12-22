@@ -613,7 +613,11 @@ impl ProfileManager {
             "simplified profile streamed to ESP32: data MD5={}",
             payload_md5(&program)
         );
-        app.machine.send_json_with_hash(app, &program);
+        if !app.machine.send_json_with_hash(app, &program) {
+            return Err(ProfileError::Other(
+                "failed to stream profile to ESP32".to_string(),
+            ));
+        }
         self.set_last_profile(&data);
         let id = data
             .get("id")
