@@ -3,9 +3,15 @@
 # package Dockerfile.deb assembles, from a cross-compiled binary. Writes
 # out/meticulous-backend_<version>_arm64.deb and, next to it, the binary's
 # debug file out/meticulous-backend_<version>_arm64.debug (see Dockerfile.deb).
+#
+# /src is the host's checkout. git refuses to read it here when it is owned
+# by another user, so the host computes the version (packaging/version.sh)
+# and passes it as METICULOUS_BACKEND_VERSION, which the same script checks
+# and returns. Without the variable the version is computed here.
 set -euo pipefail
 cd /src
-version=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
+version=$(bash packaging/version.sh --from-env)
+dpkg --validate-version "$version"
 
 cargo build --release --locked --target aarch64-unknown-linux-gnu -p meticulous-backend
 

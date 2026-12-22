@@ -4,7 +4,8 @@
 # info and symbols, for Sentry to symbolicate its crash reports.
 #
 # Without BuildKit, build the packager stage and copy both out of /out:
-#   DOCKER_BUILDKIT=0 docker build -f Dockerfile.deb --target packager -t meticulous-deb .
+#   DOCKER_BUILDKIT=0 docker build -f Dockerfile.deb --target packager \
+#       --build-arg VERSION="$(bash packaging/version.sh)" -t meticulous-deb .
 #
 # The Rust backend is built natively for the target architecture (CI runs
 # this on an arm64 runner for the machines and on amd64 for the tests). The
@@ -50,8 +51,15 @@ FROM debian:bookworm AS packager
 
 RUN apt-get update -y && apt-get install -y --no-install-recommends dpkg-dev gettext-base
 
-ARG VERSION=0.1.0
+# No default: the version carries the commit, which only the host knows
+# (.git is not in the build context). build-deb.sh passes packaging/version.sh.
+ARG VERSION
 ARG ARCH=amd64
+RUN if [ -z "$VERSION" ]; then \
+        echo "VERSION is not set: build with build-deb.sh, or pass the output of packaging/version.sh as --build-arg VERSION" >&2; \
+        exit 1; \
+    fi \
+    && dpkg --validate-version "$VERSION"
 
 WORKDIR /pkg
 
