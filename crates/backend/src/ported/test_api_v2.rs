@@ -1371,3 +1371,195 @@ async fn high_rate_scale_jitter_does_not_trap_pour_detector_in_pouring() {
     assert_eq!(snap.pours.len(), 1);
     assert!((snap.water_poured_g - 250.0).abs() < 0.5);
 }
+
+/// 1. Regression prevented: after Pour 1 (bloom), flipping an immersion switch lever or
+///    briefly lifting/swirling the dripper and immediately pouring Pour 2 (including >100 g
+///    without holding still for 500 ms first) previously trapped the session in `paused`
+///    indefinitely and dropped Pour 2 completely.
+/// 2. Expected values: `pour_over_session.rs` `LIFT_RETURN_MATCH_TOLERANCE_G` and
+///    `SmoothRiseTracker` resuming directly into `pouring` / `waiting` with all poured water
+///    preserved (`230.0 g`, 2 pours).
+/// 3. Bug caught: fails before this fix because `last_valid_load_raw_g` latched onto the
+///    pre-dip lever press (`76.3 g`), `finalize_active_pour` committed a phantom spike pour,
+///    and `paused` refused to resume both during active pouring and past `+100 g`.
+#[tokio::test]
+async fn pour_over_resumes_after_switch_lever_dip_and_immediate_large_second_pour() {
+    use crate::pour_over_session::{PourOverEquipmentContext, SyncedBrewer};
+
+    let (_dir, app) = app();
+    app.pour_over_session
+        .update_equipment(PourOverEquipmentContext {
+            brewers: vec![SyncedBrewer {
+                id: "brewer-switch".into(),
+                variant_id: None,
+                label: "Hario Switch".into(),
+                weight_g: 335.8,
+                wet_filter_offset_g: 0.0,
+                effective_weight_g: 335.8,
+                is_default: true,
+                weight_source: "measured".into(),
+                is_estimate: false,
+            }],
+            vessels: Vec::new(),
+            default_brewer_id: Some("brewer-switch".into()),
+            updated_at: None,
+        });
+
+    let _ = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 15.0 }).to_string(),
+    )
+    .await;
+    let base = 35.9 + 335.8 + 15.0;
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(500.0), base, 0.0);
+    let _ = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "armReady": true }).to_string(),
+    )
+    .await;
+
+    // Pour 1 (bloom): 0 -> 61.5g over 7.5s, then settle into `waiting`.
+    let mut t = 1000.0;
+    for step in 1..=30 {
+        t += 250.0;
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), base + (step as f64) * 2.05, 8.2);
+    }
+    for _ in 0..8 {
+        t += 250.0;
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), base + 61.5, 0.0);
+    }
+    assert_eq!(app.pour_over_session.snapshot().stage, "waiting");
+    assert_eq!(app.pour_over_session.snapshot().pours.len(), 1);
+
+    // Switch lever flip: press down (+14.8g over 800ms) then pull up (-27g below bloom -> paused),
+    // return to 61.5g for just 400ms (shorter than 500ms settle!) and immediately pour 168.5g.
+    for w in [67.5, 68.2, 69.1, 76.3, 60.9, 52.1, 43.5, 34.4, 59.8, 61.5] {
+        t += 200.0;
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), base + w, 0.0);
+    }
+    // Immediate Pour 2 at 50 Hz cadence (20ms frames): 61.5g -> 230.0g (+168.5g, > old 100g cap).
+    let steps = 1123;
+    for step in 1..=steps {
+        t += 20.0;
+        let w = 61.5 + 168.5 * (step as f64 / steps as f64);
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), base + w, 7.5);
+    }
+    assert_eq!(
+        app.pour_over_session.snapshot().stage,
+        "pouring",
+        "immediate Pour 2 after a lever flip/lift must resume directly into pouring"
+    );
+
+    // Settle to end Pour 2.
+    for _ in 0..10 {
+        t += 200.0;
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), base + 230.0, 0.0);
+    }
+    let snap = app.pour_over_session.snapshot();
+    assert_eq!(snap.stage, "waiting");
+    assert_eq!(
+        snap.pours.len(),
+        2,
+        "must record Pour 1 and Pour 2 without a phantom lever-press pour: {:?}",
+        snap.pours
+    );
+    assert!(
+        (snap.water_poured_g - 230.0).abs() <= 1.0,
+        "expected ~230.0g total water, got {}",
+        snap.water_poured_g
+    );
+}
+
+/// 1. Regression prevented: (a) a fast initial bloom splash in `ready` that settles past 30 g
+///    was misclassified as placing a brewer and auto-tared away, erasing Pour 1; (b) a brief
+///    mid-pour kettle bump froze live weight & flow inside `disturbance_active` for the rest
+///    of the pour because `resumed_pouring` divided total cumulative jump by 0.1 s.
+/// 2. Expected values: `PREP_READY_HARDWARE_MAX_SETTLE_S` (2.5 s) and `SmoothRiseTracker`
+///    local rise rate (`START_FLOW_GPS..=SHAKE_RESUME_RISE_MAX_GPS`) in `pour_over_session.rs`.
+/// 3. Bug caught: fails before this fix because the 55.8 g bloom is zeroed to 0.0 g and the
+///    mid-pour bump freezes live weight until the pour completely stops.
+#[tokio::test]
+async fn pour_over_recovers_from_mid_pour_bump_and_never_tares_fast_bloom() {
+    let (_dir, app) = app();
+    let _ = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 15.0, "brewerWeightG": 76.8 }).to_string(),
+    )
+    .await;
+    let base = 96.9 + 76.8 + 15.0;
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(500.0), base, 0.0);
+    let _ = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "armReady": true }).to_string(),
+    )
+    .await;
+
+    // 1. Fast initial bloom splash (0 -> 30.6g jump into disturbance) followed by smooth
+    //    pouring to 55.8g over 4.0s: must recover into Pour 1 rather than auto-taring it.
+    let mut t = 1000.0;
+    for step in 0..=20 {
+        t += 200.0;
+        let w = 30.6 + (55.8 - 30.6) * (step as f64 / 20.0);
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), base + w, 6.0);
+    }
+    for _ in 0..8 {
+        t += 200.0;
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), base + 55.8, 0.0);
+    }
+    let after_bloom = app.pour_over_session.snapshot();
+    assert_eq!(after_bloom.stage, "waiting");
+    assert_eq!(after_bloom.pours.len(), 1);
+    assert!(
+        (after_bloom.water_poured_g - 55.8).abs() <= 0.5,
+        "fast bloom must not be auto-tared as hardware, got {}g",
+        after_bloom.water_poured_g
+    );
+
+    // 2. Pour 2 (55.8g -> 155.8g) with a +23g mid-pour kettle bump at 80g followed by
+    //    continued 4 g/s pouring: live weight must recover within ~1s while still pouring.
+    for step in 1..=24 {
+        t += 200.0;
+        let w = 55.8 + (step as f64) * 1.0;
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), base + w, 5.0);
+    }
+    // Mid-pour bump (+23g impulse -> enters disturbance), then smooth 4 g/s pouring from 103g.
+    t += 200.0;
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(t), base + 103.0, 25.0);
+    for step in 1..=25 {
+        t += 200.0;
+        let w = 103.0 + (step as f64) * 0.8;
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), base + w, 4.0);
+    }
+    let mid_pour = app.pour_over_session.snapshot();
+    assert_eq!(mid_pour.stage, "pouring");
+    assert!(
+        mid_pour.weight_g >= 120.0,
+        "live weight must unfreeze while Pour 2 continues after a bump, got {}g",
+        mid_pour.weight_g
+    );
+    assert!(
+        mid_pour.flow_gps >= 2.0,
+        "live flow must recover while pouring continues, got {} g/s",
+        mid_pour.flow_gps
+    );
+}

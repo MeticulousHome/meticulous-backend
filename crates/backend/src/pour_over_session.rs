@@ -69,8 +69,8 @@ const FLOW_MAX_ESTIMATED_GPS: f64 = 20.0;
 const LIFT_DROP_THRESHOLD_G: f64 = 20.0;
 const LIFT_RETURN_STABLE_MS: f64 = 500.0;
 const LIFT_RETURN_STABLE_RANGE_G: f64 = 1.0;
-const LIFT_RETURN_MATCH_TOLERANCE_G: f64 = 6.0;
-const LIFT_RETURN_MAX_EXTRA_G: f64 = 100.0;
+const LIFT_RETURN_MATCH_TOLERANCE_G: f64 = 10.0;
+const PREP_READY_HARDWARE_MAX_SETTLE_S: f64 = 2.5;
 const AUTO_FINISH_YIELD_STABLE_MS: f64 = 2000.0;
 const AUTO_FINISH_YIELD_STABLE_RANGE_G: f64 = 1.5;
 const AUTO_FINISH_YIELD_MAX_WAIT_MS: f64 = 3000.0;
@@ -793,6 +793,79 @@ impl StabilityWindow {
     }
 }
 
+/// Tracks monotonic, pour-rate weight increases across `DETECTOR_MIN_WINDOW_MS`
+/// windows so both `disturbance_active` and `paused` can resume seamlessly when
+/// clean pouring starts (at 5 Hz or 50+ Hz) without requiring a 500 ms flat hold.
+#[derive(Debug, Default)]
+struct SmoothRiseTracker {
+    start_ms: Option<f64>,
+    start_w: f64,
+    prev_ms: Option<f64>,
+    prev_w: f64,
+    rising_windows: u32,
+}
+
+impl SmoothRiseTracker {
+    fn reset(&mut self, weight_g: f64, now_ms: Option<f64>) {
+        self.start_ms = None;
+        self.start_w = weight_g;
+        self.prev_ms = now_ms;
+        self.prev_w = weight_g;
+        self.rising_windows = 0;
+    }
+
+    fn update(&mut self, now_ms: f64, weight_g: f64, min_weight_g: f64) -> bool {
+        let Some(prev_ms) = self.prev_ms else {
+            self.prev_ms = Some(now_ms);
+            self.prev_w = weight_g;
+            return false;
+        };
+        let dt_ms = now_ms - prev_ms;
+        if dt_ms < DETECTOR_MIN_WINDOW_MS {
+            return false;
+        }
+        let dt_s = dt_ms / 1000.0;
+        let step_g = weight_g - self.prev_w;
+        let step_gps = step_g / dt_s;
+        self.prev_ms = Some(now_ms);
+        self.prev_w = weight_g;
+
+        if weight_g < min_weight_g {
+            self.start_ms = None;
+            self.rising_windows = 0;
+            return false;
+        }
+        if (START_FLOW_GPS..=SHAKE_RESUME_RISE_MAX_GPS).contains(&step_gps) {
+            if self.start_ms.is_none() {
+                self.start_ms = Some(prev_ms);
+                self.start_w = weight_g - step_g;
+                self.rising_windows = 1;
+            } else {
+                self.rising_windows += 1;
+            }
+        } else if step_g < -0.5 || step_gps > SHAKE_MAX_STEP_GPS {
+            self.start_ms = None;
+            self.rising_windows = 0;
+            return false;
+        }
+
+        let Some(start_ms) = self.start_ms else {
+            return false;
+        };
+        let span_ms = now_ms - start_ms;
+        let gained_g = weight_g - self.start_w;
+        let avg_gps = if span_ms > 0.0 {
+            gained_g / (span_ms / 1000.0)
+        } else {
+            0.0
+        };
+        self.rising_windows >= SHAKE_RESUME_RISE_COUNT
+            && span_ms >= SHAKE_RESUME_RISE_MIN_MS
+            && gained_g >= MIN_RETAINED_POUR_G
+            && (START_FLOW_GPS..=SHAKE_RESUME_RISE_MAX_GPS).contains(&avg_gps)
+    }
+}
+
 // ---- Live Session State & Socket.IO Payload --------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1103,9 +1176,8 @@ struct LiveSession {
     disturbance_start_ms: Option<f64>,
     disturbance_pre_weight_g: f64,
     disturbance_stability: StabilityWindow,
-    disturbance_rise_start_ms: Option<f64>,
-    disturbance_rise_prev_w: f64,
-    disturbance_rise_count: u32,
+    disturbance_rise: SmoothRiseTracker,
+    pause_resume_rise: SmoothRiseTracker,
     flow_estimator: PourFlowEstimator,
     last_sample_ms: f64,
     detector: PourDetector,
@@ -1275,9 +1347,7 @@ impl LiveSession {
         self.disturbance_start_ms = None;
         self.disturbance_pre_weight_g = self.clean_weight_g;
         self.disturbance_stability.reset();
-        self.disturbance_rise_start_ms = None;
-        self.disturbance_rise_prev_w = self.clean_weight_g;
-        self.disturbance_rise_count = 0;
+        self.disturbance_rise.reset(self.clean_weight_g, now_ms);
     }
 
     fn commit_pour_record(
@@ -1361,6 +1431,7 @@ impl LiveSession {
         self.prep_bean_capture_stability.reset();
         self.prep_captured_rig_stability.reset();
         self.empty_pause_stability.reset();
+        self.pause_resume_rise.reset(0.0, None);
     }
 
     fn advance_completed_targets(&mut self) {
@@ -1714,9 +1785,8 @@ impl PourOverSessionManager {
                 disturbance_start_ms: None,
                 disturbance_pre_weight_g: 0.0,
                 disturbance_stability: StabilityWindow::default(),
-                disturbance_rise_start_ms: None,
-                disturbance_rise_prev_w: 0.0,
-                disturbance_rise_count: 0,
+                disturbance_rise: SmoothRiseTracker::default(),
+                pause_resume_rise: SmoothRiseTracker::default(),
                 flow_estimator: PourFlowEstimator::default(),
                 last_sample_ms: 0.0,
                 detector: PourDetector::default(),
@@ -2468,6 +2538,10 @@ impl PourOverSessionManager {
             }
 
             if !auto_finished {
+                let water_base = session.water_baseline_raw_g.unwrap_or(0.0);
+                let signed_water_g = raw_weight_g - water_base;
+                let anchor_water_g = session.committed_water_g.max(session.peak_water_g);
+                let min_resume_water_g = (anchor_water_g - LIFT_RETURN_MATCH_TOLERANCE_G).max(-2.0);
                 let is_stable = session.stability.update(
                     now,
                     raw_weight_g,
@@ -2475,39 +2549,75 @@ impl PourOverSessionManager {
                     LIFT_RETURN_STABLE_MS,
                 );
                 session.stable = is_stable;
-                if is_stable
+                let resumed_by_settle = is_stable
                     && session.beverage_g.is_none()
-                    && let Some(prev_load) = session.last_valid_load_raw_g
-                    && raw_weight_g >= prev_load - LIFT_RETURN_MATCH_TOLERANCE_G
-                    && raw_weight_g <= prev_load + LIFT_RETURN_MAX_EXTRA_G
-                {
-                    // Full rig returned cleanly (e.g. after lift-to-swirl) -> resume
-                    // without triggering a phantom pour!
-                    let water_base = session.water_baseline_raw_g.unwrap_or(0.0);
-                    let resumed_water_g = (raw_weight_g - water_base)
-                        .max(session.committed_water_g)
-                        .max(0.0);
+                    && signed_water_g >= min_resume_water_g;
+                let resumed_by_pour = session.beverage_g.is_none()
+                    && session
+                        .pause_resume_rise
+                        .update(now, signed_water_g, min_resume_water_g);
+
+                if resumed_by_settle || resumed_by_pour {
+                    // Full rig returned cleanly (either held steady after a lift-to-swirl, or
+                    // set back down and immediately poured into) -> resume without getting stuck!
+                    let rise_start_ms = session.pause_resume_rise.start_ms.unwrap_or(now);
+                    let rise_start_w = session.pause_resume_rise.start_w.max(0.0);
+                    let resumed_water_g = signed_water_g.max(anchor_water_g).max(0.0);
                     session.lift_candidate_ms = None;
                     session.yield_lift_since_ms = None;
                     session.beverage_g = None;
                     session.retained_g = None;
                     session.pause_auto_save_sec = None;
                     session.weight_g = resumed_water_g;
-                    session.flow_gps = 0.0;
                     session.last_valid_load_raw_g = Some(raw_weight_g);
                     session.reset_disturbance_state(resumed_water_g, Some(now));
-                    session.flow_estimator.reanchor(now, resumed_water_g);
-                    session.detector.reset();
+                    session.pause_resume_rise.reset(resumed_water_g, Some(now));
                     session.stability.reset();
                     session.yield_stability.reset();
                     session.empty_pause_stability.reset();
-                    let all_done = !session.pour_targets.is_empty()
-                        && session.completed_target_count >= session.pour_targets.len();
-                    session.stage = if all_done {
-                        "drawdown".into()
+                    if resumed_by_pour {
+                        let start_w = anchor_water_g.max(rise_start_w).min(resumed_water_g);
+                        let span_s = ((now - rise_start_ms) / 1000.0).max(0.1);
+                        let est_flow = plausible_peak_flow((resumed_water_g - start_w) / span_s);
+                        session.flow_estimator.reanchor(now, resumed_water_g);
+                        session.flow_gps = est_flow;
+                        session.detector.reset();
+                        session.detector.pouring = true;
+                        session.detector.previous = Some(DetectorSample {
+                            time_ms: now,
+                            weight_g: resumed_water_g,
+                            flow_gps: est_flow,
+                        });
+                        let brew_start = session.brew_start_ms.unwrap_or(now);
+                        let next_num = (session.pours.len() + 1).min(MAX_POURS);
+                        session.active_pour = Some(ActivePour {
+                            number: next_num,
+                            start_time_ms: (rise_start_ms - brew_start).max(0.0),
+                            start_weight_g: start_w,
+                            baseline_water_g: anchor_water_g,
+                            peak_weight_g: resumed_water_g,
+                            peak_flow_gps: est_flow,
+                        });
+                        session.committed_water_g = session.committed_water_g.max(start_w);
+                        session.peak_water_g = session.peak_water_g.max(resumed_water_g);
+                        session.stage = "pouring".into();
                     } else {
-                        "waiting".into()
-                    };
+                        if resumed_water_g > anchor_water_g + MIN_RETAINED_POUR_G {
+                            session.committed_water_g =
+                                session.committed_water_g.max(resumed_water_g);
+                            session.peak_water_g = session.peak_water_g.max(resumed_water_g);
+                        }
+                        session.flow_gps = 0.0;
+                        session.flow_estimator.reanchor(now, resumed_water_g);
+                        session.detector.reset();
+                        let all_done = !session.pour_targets.is_empty()
+                            && session.completed_target_count >= session.pour_targets.len();
+                        session.stage = if all_done {
+                            "drawdown".into()
+                        } else {
+                            "waiting".into()
+                        };
+                    }
                 }
             }
             Some(session.snapshot())
@@ -2573,15 +2683,35 @@ impl PourOverSessionManager {
                     session.elapsed_ms = (now - start_ms).clamp(0.0, MAX_BREW_DURATION_MS);
                 }
                 session.lift_candidate_ms = Some(now);
-                // Preserve an in-progress pour if the user lifted right after pouring (e.g. lift-to-swirl).
-                if let Some(peak_w) = session.active_pour.as_ref().map(|ap| ap.peak_weight_g) {
+                // Preserve a genuine in-progress pour if the user lifted right after pouring
+                // (e.g. lift-to-swirl), but discard a brief (< 2.5 s) disturbed press right
+                // before a lift (e.g. flipping a Switch lever or grabbing the dripper).
+                if let Some(ap) = session.active_pour.take() {
                     let elapsed_ms = session.elapsed_ms;
-                    session.finalize_active_pour(elapsed_ms, Some(peak_w));
+                    let pour_dur_ms = (elapsed_ms - ap.start_time_ms).max(0.0);
+                    if session.disturbance_active && pour_dur_ms < 2500.0 {
+                        session.committed_water_g = ap.baseline_water_g;
+                        session.peak_water_g = ap.baseline_water_g;
+                    } else {
+                        let confirmed_w = session.committed_water_g.max(session.peak_water_g);
+                        let safe_end_w = if session.disturbance_active
+                            || ap.peak_weight_g > confirmed_w + 10.0
+                        {
+                            confirmed_w
+                        } else {
+                            ap.peak_weight_g
+                        };
+                        let clamped_end_ms = elapsed_ms.max(ap.start_time_ms);
+                        let _ = session.commit_pour_record(ap, clamped_end_ms, Some(safe_end_w));
+                    }
                 }
-                session.active_pour = None;
+                let anchor_water_g = session.committed_water_g.max(session.peak_water_g);
+                session.last_valid_load_raw_g = Some(water_base + anchor_water_g);
                 session.disturbance_active = false;
                 session.disturbance_start_ms = None;
                 session.disturbance_stability.reset();
+                session.disturbance_rise.reset(signed_water_g, Some(now));
+                session.pause_resume_rise.reset(signed_water_g, Some(now));
                 session.flow_estimator.reset();
                 session.flow_gps = 0.0;
                 session.detector.reset();
@@ -2665,9 +2795,7 @@ impl PourOverSessionManager {
                                 session.committed_water_g.max(ap.peak_weight_g)
                             });
                         session.disturbance_stability.reset();
-                        session.disturbance_rise_start_ms = None;
-                        session.disturbance_rise_prev_w = weight_g;
-                        session.disturbance_rise_count = 0;
+                        session.disturbance_rise.reset(weight_g, Some(now));
                         session.water_history.clear();
                         session.detector.reset_candidate();
                         session
@@ -2701,38 +2829,22 @@ impl PourOverSessionManager {
                     );
 
                     // Also detect seamless resumption of clean pouring out of a brief swirl
-                    // without requiring a full 450 ms flat pause first.
-                    let rise_step = weight_g - session.disturbance_rise_prev_w;
-                    let rise_dt_s = ((now - session.disturbance_rise_start_ms.unwrap_or(now))
-                        / 1000.0)
-                        .max(0.1);
-                    if weight_g > session.disturbance_pre_weight_g + 0.5
-                        && (SHAKE_RESUME_RISE_MIN_G..=SHAKE_RATE_MIN_STEP_G).contains(&rise_step)
-                        && (weight_g - session.disturbance_pre_weight_g) / rise_dt_s
-                            <= SHAKE_RESUME_RISE_MAX_GPS
-                    {
-                        if session.disturbance_rise_start_ms.is_none() {
-                            session.disturbance_rise_start_ms = Some(now);
-                            session.disturbance_rise_count = 1;
-                        } else {
-                            session.disturbance_rise_count += 1;
-                        }
-                    } else if !(-0.3..=SHAKE_RATE_MIN_STEP_G).contains(&rise_step) {
-                        session.disturbance_rise_start_ms = None;
-                        session.disturbance_rise_count = 0;
-                    }
-                    session.disturbance_rise_prev_w = weight_g;
-
-                    let resumed_pouring = session.disturbance_rise_start_ms.is_some_and(|start| {
-                        session.disturbance_rise_count >= SHAKE_RESUME_RISE_COUNT
-                            && now - start >= SHAKE_RESUME_RISE_MIN_MS
-                            && weight_g >= session.disturbance_pre_weight_g + MIN_RETAINED_POUR_G
-                    });
+                    // or bump using the local rise rate (not total jump / 0.1 s), without
+                    // requiring a full 450 ms flat pause first.
+                    let resumed_pouring = session.disturbance_rise.update(
+                        now,
+                        weight_g,
+                        session.disturbance_pre_weight_g + 0.5,
+                    );
 
                     if settled || resumed_pouring {
+                        let disturbance_dur_s =
+                            ((now - session.disturbance_start_ms.unwrap_or(now)) / 1000.0).max(0.5);
+
                         // Pre-pour grounds addition while `ready` after bean-first dose lock:
                         // auto-tare cleanly instead of counting grounds as Pour 1.
                         if settled
+                            && !resumed_pouring
                             && session.stage == "ready"
                             && session.brew_start_ms.is_none()
                             && session.is_grounds_addition_match(weight_g)
@@ -2747,8 +2859,12 @@ impl PourOverSessionManager {
                         }
 
                         // Pre-pour hardware addition while `ready` (e.g. placing the Brewer on top
-                        // of a Server that already auto-armed): re-anchor water zero cleanly.
+                        // of a Server that already auto-armed): a discrete step settling quickly
+                        // (<= 2.5 s) re-anchors water zero, whereas a multi-second rising bloom
+                        // pour is never zeroed out.
                         if settled
+                            && !resumed_pouring
+                            && disturbance_dur_s <= PREP_READY_HARDWARE_MAX_SETTLE_S
                             && session.stage == "ready"
                             && session.brew_start_ms.is_none()
                             && weight_g >= PREP_READY_HARDWARE_ADD_MIN_G
@@ -2780,8 +2896,6 @@ impl PourOverSessionManager {
                             return (Some(session.snapshot()), auto_record);
                         }
 
-                        let disturbance_dur_s =
-                            ((now - session.disturbance_start_ms.unwrap_or(now)) / 1000.0).max(0.5);
                         let net_gain_g = weight_g - session.disturbance_pre_weight_g;
                         let returned_to_baseline =
                             weight_g <= session.disturbance_pre_weight_g + MIN_RETAINED_POUR_G;
@@ -2794,18 +2908,23 @@ impl PourOverSessionManager {
                             } else {
                                 weight_g
                             };
+                            let rise_start_ms = session.disturbance_rise.start_ms.unwrap_or(now);
+                            let rise_start_w = session.disturbance_rise.start_w.max(0.0);
                             session.disturbance_active = false;
                             session.disturbance_start_ms = None;
                             session.disturbance_stability.reset();
-                            session.disturbance_rise_start_ms = None;
-                            session.disturbance_rise_count = 0;
+                            session
+                                .disturbance_rise
+                                .reset(recovered_weight_g, Some(now));
                             session.clean_weight_g = recovered_weight_g;
                             session.clean_weight_time_ms = Some(now);
                             session.weight_g = recovered_weight_g;
-                            if let Some(ap) = session.active_pour.as_mut()
-                                && recovered_weight_g < ap.peak_weight_g
-                            {
-                                ap.peak_weight_g = ap.start_weight_g.max(recovered_weight_g);
+                            if let Some(ap) = session.active_pour.as_mut() {
+                                if recovered_weight_g < ap.peak_weight_g {
+                                    ap.peak_weight_g = ap.start_weight_g.max(recovered_weight_g);
+                                } else {
+                                    ap.peak_weight_g = ap.peak_weight_g.max(recovered_weight_g);
+                                }
                             }
                             if !returned_to_baseline {
                                 session.committed_water_g =
@@ -2822,10 +2941,32 @@ impl PourOverSessionManager {
                             session.water_history.push_back((now, recovered_weight_g));
                             session.flow_estimator.reanchor(now, recovered_weight_g);
                             session.flow_gps = if resumed_pouring {
-                                plausible_peak_flow(flow_gps)
+                                let span_s = ((now - rise_start_ms) / 1000.0).max(0.1);
+                                plausible_peak_flow(
+                                    ((recovered_weight_g - rise_start_w) / span_s).max(0.0),
+                                )
                             } else {
                                 0.0
                             };
+                            if resumed_pouring && session.active_pour.is_none() {
+                                let baseline_w = session.disturbance_pre_weight_g.max(0.0);
+                                if session.brew_start_ms.is_none() {
+                                    session.brew_start_ms = Some(rise_start_ms);
+                                    session.started_at_iso = iso_now();
+                                }
+                                let brew_start = session.brew_start_ms.unwrap_or(now);
+                                let next_num = (session.pours.len() + 1).min(MAX_POURS);
+                                session.active_pour = Some(ActivePour {
+                                    number: next_num,
+                                    start_time_ms: (rise_start_ms - brew_start).max(0.0),
+                                    start_weight_g: baseline_w,
+                                    baseline_water_g: baseline_w,
+                                    peak_weight_g: recovered_weight_g,
+                                    peak_flow_gps: session.flow_gps,
+                                });
+                                session.detector.pouring = true;
+                                session.stage = "pouring".into();
+                            }
                             session.detector.reanchor(DetectorSample {
                                 time_ms: now,
                                 weight_g: recovered_weight_g,
