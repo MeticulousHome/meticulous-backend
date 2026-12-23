@@ -90,6 +90,7 @@ pub struct Shot {
     pub id: String,
     pub push_to_brew_time: i64,
     pub live_brew_id: Option<String>,
+    pub heating_algorithm: Option<String>,
 }
 
 /// Python `max(value, 0)` on a number from the ESP: a negative value gives
@@ -116,6 +117,7 @@ impl Shot {
             id: uuid::Uuid::new_v4().to_string(),
             push_to_brew_time,
             live_brew_id: None,
+            heating_algorithm: None,
         }
     }
 
@@ -182,6 +184,14 @@ impl Shot {
                 self.profile = Some(p.clone());
             }
         }
+        if self.heating_algorithm.is_none()
+            && app
+                .machine
+                .esp_info()
+                .is_some_and(|info| info.temperature_controls_supported())
+        {
+            self.heating_algorithm = Some("v4".into());
+        }
         self.data.push(Value::Object(Self::format_sample(shot)));
     }
 
@@ -198,6 +208,9 @@ impl Shot {
         shot.insert("push_to_brew_time".into(), json!(self.push_to_brew_time));
         if let Some(live_brew_id) = &self.live_brew_id {
             shot.insert("live_brew_id".into(), json!(live_brew_id));
+        }
+        if let Some(heating_algorithm) = &self.heating_algorithm {
+            shot.insert("heating_algorithm".into(), json!(heating_algorithm));
         }
         if let Some(profile) = &self.profile
             && crate::config::python_truthy(profile)
@@ -354,6 +367,14 @@ impl ShotManager {
         {
             data.insert("live_brew_id".into(), json!(live_brew_id));
         }
+        if !data.contains_key("heating_algorithm")
+            && app
+                .machine
+                .esp_info()
+                .is_some_and(|info| info.temperature_controls_supported())
+        {
+            data.insert("heating_algorithm".into(), json!("v4"));
+        }
         if !data.contains_key("profile")
             && let Some(last) = app.profiles.last_profile()
         {
@@ -440,5 +461,20 @@ mod tests {
         assert!(!shot.to_json().contains_key("live_brew_id"));
         shot.live_brew_id = Some("esp-1234-5678".into());
         assert_eq!(shot.to_json()["live_brew_id"], json!("esp-1234-5678"));
+    }
+
+    /// 1. **Customer/Dial regression prevented:** Brew Temp v4 shots uploaded
+    ///    to Community or synced over LAN must carry `"heating_algorithm": "v4"`
+    ///    so Community reads `sensors.tube` instead of raw `external_1`, while
+    ///    legacy shots keep their exact byte layout.
+    /// 2. **Expected-value source:** `Shot::to_json` + `EspInfo::temperature_controls_supported()`.
+    /// 3. **Bug caught:** v4 shots missing a heating-generation tag because
+    ///    `heating_eta_s` is `"NaN"` once extraction begins.
+    #[test]
+    fn shot_to_json_includes_heating_algorithm_only_when_present() {
+        let mut shot = Shot::new(0);
+        assert!(!shot.to_json().contains_key("heating_algorithm"));
+        shot.heating_algorithm = Some("v4".into());
+        assert_eq!(shot.to_json()["heating_algorithm"], json!("v4"));
     }
 }
