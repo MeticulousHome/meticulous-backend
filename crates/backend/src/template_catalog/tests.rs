@@ -7,8 +7,9 @@
 //!    keeps a template that was withdrawn, shows nothing at all, makes the
 //!    Dial wait for the network when the menu opens, a catalog update changes
 //!    or deletes a profile the user saved, a machine never gets an update
-//!    because its one look a day failed, or a Dial without the template
-//!    picker starts new profiles from the wrong template.
+//!    because its one look a day failed, a Dial without the template
+//!    picker starts new profiles from the wrong template, a new machine opens
+//!    on an empty carousel, or one in use gets profiles nobody asked for.
 //! 2. **Where the expected values come from:** the catalog contract this
 //!    module's documentation states (`schema` 1, one manifest per channel, a
 //!    higher `version` wins, artwork named by its MD5), the snapshot shipped
@@ -126,6 +127,11 @@ fn template(id: &str, name: &str, artwork: Option<&[u8]>) -> Value {
 
 fn entry(profile: Value) -> Value {
     json!({"profile": profile, "seed": false, "min_backend": null, "min_firmware": null})
+}
+
+/// A template a new machine's carousel starts with.
+fn seeded(profile: &Value) -> Value {
+    json!({"profile": profile, "seed": true, "min_backend": null, "min_firmware": null})
 }
 
 fn requiring(profile: Value, min_backend: Option<&str>, min_firmware: Option<&str>) -> Value {
@@ -1706,4 +1712,179 @@ fn only_a_canonical_uuid_is_a_template_id() {
     ] {
         assert!(!is_canonical_uuid(id), "{id:?}");
     }
+}
+
+// --- a new machine's carousel ------------------------------------------------
+
+/// A backend started on `root` with the package at `package`, as `main` starts
+/// the profiles. Starting twice on one `root` is a restart.
+fn started(root: &Path, package: &Path) -> Arc<App> {
+    let app = boot(root, None, |env| {
+        env.paths.template_catalog = package.to_path_buf();
+    });
+    app.profiles.init(&app);
+    app
+}
+
+/// What the Dial and the app show: the saved profiles, in the user's order.
+async fn carousel(app: &Arc<App>) -> Value {
+    let reply = call(app, Method::GET, "/api/v1/profile/list", "").await;
+    assert_eq!(reply.status_code(), 200);
+    let list = reply_json(&reply);
+    let own = list.as_array().expect("list").iter();
+    Value::Array(
+        own.filter(|p| p["manual"] != json!(true))
+            .cloned()
+            .collect(),
+    )
+}
+
+/// A package whose `stable` manifest seeds "One" and "Two" and offers "Three"
+/// without seeding it.
+fn seeding_package(two: &Value) -> tempfile::TempDir {
+    let package = tempfile::tempdir().expect("package");
+    let picture = artwork("one");
+    let mut from_the_future = seeded(&template(&id(4), "Future", None));
+    from_the_future["min_backend"] = json!("999.0");
+    write_package(
+        package.path(),
+        &[(
+            "stable",
+            manifest(
+                "stable",
+                1,
+                vec![
+                    seeded(&template(&id(1), "One", Some(&picture))),
+                    entry(template(&id(3), "Three", None)),
+                    seeded(two),
+                    from_the_future,
+                ],
+                vec![],
+                vec![listed(&picture)],
+            ),
+        )],
+        &[&picture],
+    );
+    package
+}
+
+/// Regression: a new machine opens on an empty carousel, opens on the hidden
+/// Manual mode profile, or a profile its user deleted comes back at the next
+/// start.
+/// Expected: the templates the manifest marks `seed`, under their ids and in
+/// its order, without the one that asks for a newer backend; the first one
+/// focused, with its artwork served; after deleting it and restarting, on a
+/// package that publishes another version of the other, the other alone, as
+/// it was saved.
+/// Catches: `seed` ignored or read as "every template", the last profile saved
+/// left focused, or the seeding not recorded.
+#[tokio::test]
+async fn a_new_machine_starts_with_the_seeded_templates_once() {
+    let root = tempfile::tempdir().expect("root");
+    let package = seeding_package(&template(&id(2), "Two", None));
+    let app = started(root.path(), package.path());
+    let list = carousel(&app).await;
+    assert_eq!(names(&list), ["One", "Two"]);
+    assert_eq!(list[0]["id"], json!(id(1)));
+    assert_eq!(app.profiles.hover().to_value()["id"], json!(id(1)));
+    assert_eq!(image_status(&app, &file_name(&artwork("one"))).await, 200);
+
+    let uri = format!("/api/v1/profile/delete/{}", id(1));
+    let reply = call(&app, Method::DELETE, &uri, "").await;
+    assert_eq!(reply.status_code(), 200);
+    let left = carousel(&app).await;
+    drop(app);
+
+    let republished = seeding_package(&template(&id(2), "Two, retuned", None));
+    let app = started(root.path(), republished.path());
+    assert_eq!(carousel(&app).await, left);
+    assert_eq!(names(&left), ["Two"]);
+}
+
+/// Regression: an update fills the carousel of a machine in use with profiles
+/// its user never asked for, one with profiles or one whose user keeps it
+/// empty.
+/// Expected: the carousel as it was, on the update and on the next start.
+/// Catches: every machine without the mark taken for a new one, or only the
+/// saved profiles looked at.
+#[tokio::test]
+async fn a_machine_in_use_keeps_its_carousel() {
+    let bare = tempfile::tempdir().expect("package");
+    write_package(
+        bare.path(),
+        &[("stable", offering("stable", 1, &[], &[]))],
+        &[],
+    );
+    let package = seeding_package(&template(&id(2), "Two", None));
+    let mine = template(&id(9), "Mine", None);
+    for keeps_it in [true, false] {
+        let root = tempfile::tempdir().expect("root");
+        // Before the update: the user makes a profile and, in one case, brews
+        // it and deletes it.
+        let app = started(root.path(), bare.path());
+        let saved = call(&app, Method::POST, "/api/v1/profile/save", mine.to_string()).await;
+        assert_eq!(saved.status_code(), 200);
+        if !keeps_it {
+            for (method, action) in [(Method::GET, "load"), (Method::DELETE, "delete")] {
+                let uri = format!("/api/v1/profile/{action}/{}", id(9));
+                let reply = call(&app, method, &uri, "").await;
+                assert_eq!(reply.status_code(), 200, "{action}");
+            }
+        }
+        let before = carousel(&app).await;
+        assert_eq!(names(&before).len(), usize::from(keeps_it));
+        drop(app);
+
+        for _ in ["the update", "the next start"] {
+            let app = started(root.path(), package.path());
+            assert_eq!(carousel(&app).await, before);
+        }
+    }
+}
+
+/// Regression: a machine from the production line opens on an empty carousel,
+/// because the line's test shots count as use; or a first start cut by the
+/// power switch leaves half the profiles for good, or saves over the ones it
+/// has.
+/// Expected: both seeded templates, in order. The line's shots are legacy JSON
+/// loads, which leave `legacy_dummy_profile` as the last profile; the cut start
+/// left the first one saved and nothing recorded.
+/// Catches: any last profile read as use, saved seeds read as the user's own
+/// profiles, or the seeding starting over.
+#[tokio::test]
+async fn a_line_tested_or_interrupted_machine_is_still_new() {
+    let package = seeding_package(&template(&id(2), "Two", None));
+
+    let root = tempfile::tempdir().expect("root");
+    let bare = tempfile::tempdir().expect("package");
+    write_package(
+        bare.path(),
+        &[("stable", offering("stable", 1, &[], &[]))],
+        &[],
+    );
+    let app = started(root.path(), bare.path());
+    app.profiles
+        .remember_last_profile(&crate::profiles::legacy_dummy_profile());
+    drop(app);
+    let app = started(root.path(), package.path());
+    assert_eq!(names(&carousel(&app).await), ["One", "Two"]);
+    assert_eq!(app.profiles.hover().to_value()["id"], json!(id(1)));
+
+    let root = tempfile::tempdir().expect("root");
+    let app = started(root.path(), bare.path());
+    let first = template(&id(1), "One", Some(&artwork("one")));
+    let saved = call(
+        &app,
+        Method::POST,
+        "/api/v1/profile/save",
+        first.to_string(),
+    )
+    .await;
+    assert_eq!(saved.status_code(), 200);
+    let before = carousel(&app).await;
+    drop(app);
+    let app = started(root.path(), package.path());
+    let after = carousel(&app).await;
+    assert_eq!(names(&after), ["One", "Two"]);
+    assert_eq!(after[0], before[0]);
 }

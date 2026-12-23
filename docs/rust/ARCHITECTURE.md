@@ -139,7 +139,14 @@ under `<base>/images/<md5>.png`. `<base>` is `DEFAULT_BASE_URL` in
   machine has. The fetch follows no redirect and is https only unless
   `PROFILE_CATALOG_URL` names the base. Off for the emulator and with the
   hardware faked, unless that variable is set.
-- **Templates are not profiles.** Nothing in the catalog reads or writes a
+- **A new machine starts with the templates marked `seed`.**
+  `ProfileManager::init` saves them once as the user's profiles, under their
+  own ids, on a machine that has no profile and never loaded one, and records
+  it in the config (`profiles.default_profiles_seeded`). One the user deletes
+  stays deleted; a machine already in use is not touched; a factory reset
+  seeds again. They come from the package's snapshot, since a new machine has
+  not been online yet.
+- **Templates are not profiles.** Beyond that, nothing in the catalog reads or writes a
   saved profile. A template's id must be a canonical UUID: a client saves
   the profile made from it under that id. The artwork is copied to the profile image folder and kept
   out of the unused-image cleanup (`ProfileManager::protect_template_images`).

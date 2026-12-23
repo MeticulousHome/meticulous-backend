@@ -21,9 +21,11 @@
 //! the authoring side's to avoid; the shipped snapshot is tested for it.
 //!
 //! Templates only feed that list. A profile the user made from one is theirs:
-//! nothing here reads, changes or deletes a saved profile. `seed` (which
-//! templates a new machine's carousel starts with) is carried and not acted
-//! on.
+//! nothing here reads, changes or deletes a saved profile. The templates
+//! marked `seed` are also the profiles a new machine's carousel starts with:
+//! [`TemplateCatalog::seeds`] names them and
+//! [`ProfileManager::init`](crate::profiles::ProfileManager::init) saves them,
+//! once.
 
 pub mod manifest;
 mod refresh;
@@ -398,10 +400,7 @@ impl TemplateCatalog {
         let offered = |entries: &[Entry]| -> Vec<Value> {
             entries
                 .iter()
-                .filter(|entry| {
-                    backend_meets(entry.min_backend.as_deref())
-                        && firmware_meets(firmware.as_deref(), entry.min_firmware.as_deref())
-                })
+                .filter(|entry| runs_here(entry, firmware.as_deref()))
                 .map(|entry| entry.profile.clone())
                 .collect()
         };
@@ -420,6 +419,27 @@ impl TemplateCatalog {
             );
         }
         json!({"default": default, "community": community})
+    }
+
+    /// The profiles a new machine's carousel starts with: the templates of
+    /// the manifest served marked `seed`, `default` before `community`, each
+    /// in its order. Asked for as the backend starts, when the ESP32 may not
+    /// have said its firmware yet: a template with a `min_firmware` is then
+    /// left out.
+    pub fn seeds(&self, app: &App) -> Vec<Value> {
+        let Some(active) = self.current().1 else {
+            return Vec::new();
+        };
+        let firmware = app.machine.esp_info().map(|info| info.firmware_v);
+        let Manifest {
+            default, community, ..
+        } = &active.manifest;
+        default
+            .iter()
+            .chain(community)
+            .filter(|entry| entry.seed && runs_here(entry, firmware.as_deref()))
+            .map(|entry| entry.profile.clone())
+            .collect()
     }
 
     /// The list was asked for: have [`run_refresher`] look for a newer one,
@@ -452,6 +472,12 @@ impl TemplateCatalog {
         self.wake.notify_one();
         true
     }
+}
+
+/// Whether this machine has the backend and the firmware `entry` asks for.
+fn runs_here(entry: &Entry, firmware: Option<&str>) -> bool {
+    backend_meets(entry.min_backend.as_deref())
+        && firmware_meets(firmware, entry.min_firmware.as_deref())
 }
 
 fn md5_hex(bytes: &[u8]) -> String {
