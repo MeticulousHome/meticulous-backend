@@ -858,6 +858,12 @@ impl ProfileManager {
 
     /// `list_profiles`: in the user's order, the rest after.
     pub fn list_profiles(&self) -> Vec<Value> {
+        self.list_profiles_with_stats().0
+    }
+
+    /// `list_profiles`, plus the number of missing `profile_order` entries that
+    /// triggered synchronous `add_to_order` repairs.
+    pub fn list_profiles_with_stats(&self) -> (Vec<Value>, usize) {
         let mut all = self.state.lock().known.clone();
         let order = self.config.get(keys::USER, keys::PROFILE_ORDER);
         let mut list = Vec::new();
@@ -873,12 +879,13 @@ impl ProfileManager {
         }
         let mut rest: Vec<(String, Value)> = all.into_iter().collect();
         rest.sort_by(|a, b| a.0.cmp(&b.0));
+        let repairs = rest.len();
         for (id, profile) in rest {
             list.push(profile);
             // Deliberate fix: Python appended a stale loop variable here.
             self.add_to_order(&id);
         }
-        list
+        (list, repairs)
     }
 
     /// `get_last_profile`: `{"load_time", "profile"}` or `None`.

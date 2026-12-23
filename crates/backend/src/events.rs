@@ -125,6 +125,11 @@ pub async fn live(app: Arc<App>) {
         if let Some(sensors) = app.machine.sensor_sensors() {
             app.sio.emit("sensors", &sensors.to_sio_sensors());
         }
+        app.diagnostics.maybe_log_stalled(
+            Instant::now(),
+            crate::diagnostics::STALL_THRESHOLD,
+            crate::diagnostics::STALL_LOG_COOLDOWN,
+        );
         tokio::time::sleep(MIN_INTERVAL).await;
         let _ = tokio::time::timeout(
             HEARTBEAT.saturating_sub(MIN_INTERVAL),

@@ -316,16 +316,22 @@ impl ConfigStore {
 
     /// `MeticulousConfig.save()`: write the whole tree, then run the hooks.
     pub fn save(&self) {
-        {
+        let lock_start = std::time::Instant::now();
+        let (lock_wait, write_dur) = {
             let _saving = SAVE_LOCK.lock();
+            let lock_wait = lock_start.elapsed();
+            let write_start = std::time::Instant::now();
             let text = to_yaml(&self.tree.read());
             if let Err(error) = write_atomically(&self.path, text.as_bytes()) {
                 tracing::error!("Failed to save config: {error}");
             }
-        }
+            (lock_wait, write_start.elapsed())
+        };
+        let hooks_start = std::time::Instant::now();
         for hook in self.save_hooks.lock().iter() {
             hook();
         }
+        crate::diagnostics::maybe_log_slow_config_save(lock_wait, write_dur, hooks_start.elapsed());
     }
 
     /// A copy of the whole tree.
