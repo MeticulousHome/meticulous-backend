@@ -193,6 +193,10 @@ async fn save(app: Arc<App>, req: Request) -> Reply {
                 json!({"status": "error", "error": format!("JSON validation error: {message}")}),
             )
         }
+        Some(Err(SaveError::Espresso(ProfileError::PistonPositionMinimum(message), _))) => {
+            tracing::warn!("Rejected espresso profile: {message}");
+            error(400, json!({"status": "error", "error": message}))
+        }
         Some(Err(SaveError::Espresso(e, _))) => {
             tracing::warn!("Failed to save profile: {e}");
             error(
@@ -311,6 +315,9 @@ async fn load_by_id(app: Arc<App>, req: Request) -> Reply {
                 403,
                 json!({"status": "error", "error": "high strain on motor"}),
             ),
+            Some(Err(ProfileError::PistonPositionMinimum(message))) => {
+                error(400, json!({"status": "error", "error": message}))
+            }
             Some(Err(ProfileError::Validation(message))) => error(
                 400,
                 json!({"status": "error", "error": format!("JSON validation error: {message}")}),
@@ -338,6 +345,9 @@ async fn load_by_id(app: Arc<App>, req: Request) -> Reply {
             404,
             json!({"status": "error", "error": "profile not found", "id": id}),
         ),
+        Some(Err(ProfileError::PistonPositionMinimum(message))) => {
+            error(400, json!({"status": "error", "error": message}))
+        }
         Some(Err(ProfileError::Validation(message))) => error(
             400,
             json!({"status": "error", "error": format!("JSON validation error: {message}")}),
@@ -382,6 +392,9 @@ async fn load_posted(app: Arc<App>, req: Request) -> Reply {
             403,
             json!({"status": "error", "error": "high strain on motor"}),
         ),
+        Some(Err(ProfileError::PistonPositionMinimum(message))) => {
+            error(400, json!({"status": "error", "error": message}))
+        }
         Some(Err(ProfileError::Validation(message))) => error(
             400,
             json!({"status": "error", "error": format!("JSON validation error: {message}")}),
