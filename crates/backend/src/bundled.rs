@@ -50,7 +50,6 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::app::App;
-    use crate::config::keys;
     use crate::env::BackendMode;
     use crate::testing::{app_custom, call, json};
 
@@ -143,25 +142,7 @@ mod tests {
             assert_same_reply(full, stripped, Method::GET, uri).await;
         }
 
-        // A factory machine offers only the simple profile.
-        for app in [full, stripped] {
-            app.config
-                .set(keys::USER, keys::UPDATE_CHANNEL, json!("factory"));
-        }
         let simple: Value = serde_json::from_str(super::SIMPLE_PROFILE).expect("JSON");
-        let simple_id = simple["id"].as_str().expect("id");
-        for uri in [
-            "/api/v1/profile/list".to_string(),
-            "/api/v1/profile/list?full=true".to_string(),
-            format!("/api/v1/profile/get/{simple_id}"),
-        ] {
-            assert_same_reply(full, stripped, Method::GET, &uri).await;
-        }
-        for app in [full, stripped] {
-            app.config
-                .set(keys::USER, keys::UPDATE_CHANNEL, json!("stable"));
-        }
-
         let id = "3b0e5d7a-8f43-4c1e-9b2a-6d5f4e3c2b1a";
         let mut profile = simple.clone();
         profile["id"] = json!(id);

@@ -611,26 +611,6 @@ async fn without_a_usable_manifest_the_list_is_the_built_in_simple() {
     );
 }
 
-/// Regression: a factory machine in limited access offers the catalog's
-/// templates instead of the one profile it is allowed to run.
-/// Expected: `simple_profile.json` alone, as `SimpleProfile::defaults`
-/// answers, on a machine whose catalog holds two other templates.
-/// Catches: the catalog answering before the limited-access check.
-#[tokio::test]
-async fn limited_access_offers_simple_alone_whatever_the_catalog_holds() {
-    let published = Published::start().await;
-    let (one, two) = (template(&id(1), "One", None), template(&id(2), "Two", None));
-    let machine = Machine::new(&published, &[&one, &two], &[]);
-    let app = &machine.app;
-    assert_eq!(names(&offered(app).await["default"]), ["One", "Two"]);
-    app.config
-        .set(keys::USER, keys::UPDATE_CHANNEL, json!("factory"));
-    assert_eq!(
-        offered(app).await,
-        json!({"default": [simple()], "community": []})
-    );
-}
-
 /// Regression: a template that needs a newer backend or firmware is offered
 /// on a machine that cannot run it; or one such template, written for a
 /// schema this backend does not know, costs older machines the whole list.

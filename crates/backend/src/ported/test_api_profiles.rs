@@ -1170,39 +1170,6 @@ async fn loading_a_schema_valid_profile_body_without_display() {
     fx.assert_nothing_sent();
 }
 
-/// tests/test_api_profiles.py::TestEspressoProfileRoutes::test_limited_access_loads_the_bundled_simple_profile_by_id
-#[tokio::test]
-async fn limited_access_loads_the_bundled_simple_profile_by_id() {
-    let fx = Fx::with_config(|app| {
-        app.config.set(
-            keys::USER,
-            keys::UPDATE_CHANNEL,
-            json!(crate::limited_access::LIMITED_ACCESS_CHANNEL),
-        );
-    });
-    let profile = simple_profile();
-
-    let reply = fx.get(&format!("/profile/load/{SIMPLE_PROFILE_ID}")).await;
-
-    assert_eq!(reply.status_code(), 200);
-    assert_eq!(
-        body_json(&reply),
-        json!({"name": "Simple", "id": SIMPLE_PROFILE_ID})
-    );
-    assert_eq!(
-        fx.uart(),
-        expected_serial_bytes(&expected_esp32_payload(&profile))
-    );
-    assert_eq!(
-        fx.emitted()[0],
-        event(
-            "profile",
-            json!({"change": "load", "profile_id": SIMPLE_PROFILE_ID})
-        )
-    );
-    assert_eq!(fx.app.profiles.known_count(), 0);
-}
-
 // --- legacy ----------------------------------------------------------------
 
 fn legacy_document() -> Value {
@@ -1811,37 +1778,15 @@ async fn profile_built_from_a_manual_brew_is_saved_like_any_other_profile() {
 
 // --- tests/test_simple_profile.py ------------------------------------------
 
-/// tests/test_simple_profile.py::test_defaults_have_only_the_simple_profile
-#[test]
-fn defaults_have_only_the_simple_profile() {
-    let simple = SimpleProfile::new(repo().join("simple_profile.json"));
-    let defaults = simple.defaults();
-    let default_ids: Vec<Value> = defaults["default"]
-        .as_array()
-        .expect("list")
-        .iter()
-        .map(|p| p["id"].clone())
-        .collect();
-    assert_eq!(default_ids, vec![json!(SIMPLE_PROFILE_ID)]);
-    assert_eq!(defaults["community"], json!([]));
-}
-
 /// tests/test_simple_profile.py::test_missing_file_is_empty_not_fatal,
 /// changed on purpose: still not fatal, but a missing file serves the
 /// profile built into the binary (`bundled::SIMPLE_PROFILE`) instead of
-/// nothing, so a package without the file keeps a factory machine's only
-/// profile.
+/// nothing, so a package without the file still has a template to offer.
 #[test]
 fn missing_file_is_not_fatal_and_serves_the_built_in_profile() {
     let dir = tempfile::tempdir().expect("tempdir");
     let simple = SimpleProfile::new(dir.path().join("missing.json"));
-    let bundled = simple_profile();
-    assert_eq!(simple.get(), Some(bundled.clone()));
-    assert_eq!(simple.list(true), vec![bundled.clone()]);
-    assert_eq!(
-        simple.defaults(),
-        json!({"default": [bundled], "community": []})
-    );
+    assert_eq!(simple.get(), Some(simple_profile()));
 }
 
 // --- tests/test_profile_uart_payload.py ------------------------------------

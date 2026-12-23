@@ -221,15 +221,11 @@ pub fn list_profiles(
     let mut records = Vec::new();
 
     if include_espresso {
-        let profiles = if crate::limited_access::is_limited_access(&app.config) {
-            app.simple_profile.list(true)
-        } else {
-            app.profiles
-                .list_profiles()
-                .into_iter()
-                .filter(|p| p.get("manual") != Some(&Value::Bool(true)))
-                .collect()
-        };
+        let profiles = app
+            .profiles
+            .list_profiles()
+            .into_iter()
+            .filter(|p| p.get("manual") != Some(&Value::Bool(true)));
         for profile in profiles {
             records.push(record_from_value(profile, BrewType::Espresso));
         }
