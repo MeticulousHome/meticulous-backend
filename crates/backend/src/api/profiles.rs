@@ -80,9 +80,6 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 
 async fn list(app: Arc<App>, req: Request) -> Reply {
     let full = req.get_argument_or("full", "false").to_lowercase() == "true";
-    if crate::limited_access::is_limited_access(&app.config) {
-        return Reply::base().dumps(Value::Array(app.simple_profile.list(full)));
-    }
     let profiles: Vec<Value> = app
         .profiles
         .list_profiles()
@@ -103,9 +100,6 @@ async fn list(app: Arc<App>, req: Request) -> Reply {
 /// opens its new-profile menu, which is when a newer list is worth looking
 /// for: in the background, the answer is the list the machine has.
 async fn defaults(app: Arc<App>, _req: Request) -> Reply {
-    if crate::limited_access::is_limited_access(&app.config) {
-        return Reply::base().dumps(app.simple_profile.defaults());
-    }
     app.templates.request_refresh();
     Reply::base().dumps(app.templates.defaults(&app))
 }
@@ -292,33 +286,6 @@ async fn load_by_id(app: Arc<App>, req: Request) -> Reply {
         return busy();
     }
     let id = req.arg(0).unwrap_or("").to_string();
-    let limited = if crate::limited_access::is_limited_access(&app.config) {
-        app.simple_profile.get_by_id(&id)
-    } else {
-        None
-    };
-    if let Some(limited) = limited {
-        let outcome = blocking({
-            let app = app.clone();
-            move || app.profiles.send_profile_to_esp32(&app, limited)
-        })
-        .await;
-        return match outcome {
-            Some(Ok(Some(profile))) => {
-                Reply::base().json(json!({"name": profile.get("name"), "id": profile.get("id")}))
-            }
-            Some(Ok(None)) => error(
-                403,
-                json!({"status": "error", "error": "high strain on motor"}),
-            ),
-            Some(Err(ProfileError::Validation(message))) => error(
-                400,
-                json!({"status": "error", "error": format!("JSON validation error: {message}")}),
-            ),
-            // PARITY: other errors are uncaught on this path in Python.
-            _ => Reply::error(Kind::Base, 500, &req),
-        };
-    }
     let outcome = blocking({
         let app = app.clone();
         let id = id.clone();
@@ -443,12 +410,7 @@ async fn legacy(app: Arc<App>, req: Request) -> Reply {
 async fn get(app: Arc<App>, req: Request) -> Reply {
     let id = req.arg(0).unwrap_or("").to_string();
     tracing::info!("Request for profile {id}");
-    let limited = if crate::limited_access::is_limited_access(&app.config) {
-        app.simple_profile.get_by_id(&id)
-    } else {
-        None
-    };
-    match limited.or_else(|| app.profiles.get_profile(&id)) {
+    match app.profiles.get_profile(&id) {
         Some(profile) if crate::config::python_truthy(&profile) => Reply::base().json(profile),
         _ => error(
             404,
