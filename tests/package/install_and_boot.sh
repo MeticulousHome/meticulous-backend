@@ -3,7 +3,8 @@
 # and boot it twice with tests/boot/boot_harness.py: once as a fresh machine,
 # once as a restart that finds its own config, profiles and history. Then a
 # third time on a copy of the package's data without the files the binary
-# also carries (crates/backend/src/bundled.rs), as a package missing them.
+# also carries (crates/backend/src/bundled.rs), as a package missing them. The
+# images stay: the binary does not carry them.
 #
 # Runs inside the container:
 #   docker run --rm -v "$PWD:/src:ro" -v "$PWD/out:/deb:ro" -v "$PWD/boot-reports:/reports" \
@@ -47,7 +48,8 @@ echo "== boot 3 (package without the built-in data files)"
 stripped=$(mktemp -d)
 cp -a /opt/meticulous-backend/. "${stripped}/"
 rm -r "${stripped}/simple_profile.json" "${stripped}/sounds" \
-    "${stripped}/images/default/accent_colors.json" "${stripped}/profile_catalog"
+    "${stripped}/images/default/accent_colors.json" "${stripped}/profile_catalog/index.json" \
+    "${stripped}"/profile_catalog/*/manifest.json
 /tmp/harness/bin/python /src/tests/boot/boot_harness.py \
     --binary /usr/bin/meticulous-backend \
     --package-root "${stripped}" \
