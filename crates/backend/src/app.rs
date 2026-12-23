@@ -15,6 +15,7 @@ use crate::bug_report::{BugReports, ReportsConfig};
 use crate::config::{self, ConfigStore};
 use crate::dbus_monitor::DbusMonitor;
 use crate::debug_shots::ShotDebugManager;
+use crate::diagnostics::BlockingDiagnostics;
 use crate::env::Env;
 use crate::host::Host;
 use crate::hostname::HostnameManager;
@@ -49,6 +50,7 @@ pub struct App {
     pub log: Arc<LogHooks>,
     pub reporting: Arc<Reporting>,
     pub redaction: Arc<Redaction>,
+    pub diagnostics: Arc<BlockingDiagnostics>,
     pub config: Arc<ConfigStore>,
     pub sio: Arc<Sio>,
     pub sounds: Arc<SoundPlayer>,
@@ -119,6 +121,7 @@ impl App {
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Arc<App> {
         let redaction = Redaction::new(env.paths.redaction_key.clone());
+        let diagnostics = BlockingDiagnostics::new();
         let config = Arc::new(ConfigStore::open(
             env.paths.config_file(),
             config::defaults(),
@@ -265,6 +268,7 @@ impl App {
             log,
             reporting,
             redaction,
+            diagnostics,
             config,
             sio,
             sounds,

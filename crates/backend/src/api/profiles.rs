@@ -78,11 +78,26 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     tokio::task::spawn_blocking(f).await.ok()
 }
 
+async fn blocking_tracked<T: Send + 'static>(
+    app: &Arc<App>,
+    kind: crate::diagnostics::BlockingKind,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let guard = app.diagnostics.submit(kind);
+    tokio::task::spawn_blocking(move || {
+        guard.mark_started();
+        let _guard = guard;
+        f()
+    })
+    .await
+    .ok()
+}
+
 async fn list(app: Arc<App>, req: Request) -> Reply {
+    let started = std::time::Instant::now();
     let full = req.get_argument_or("full", "false").to_lowercase() == "true";
-    let profiles: Vec<Value> = app
-        .profiles
-        .list_profiles()
+    let (raw_profiles, order_repairs) = app.profiles.list_profiles_with_stats();
+    let profiles: Vec<Value> = raw_profiles
         .into_iter()
         // Manual profiles are reached from the manual-mode setup flow.
         .filter(|p| p.get("manual") != Some(&Value::Bool(true)))
@@ -93,7 +108,17 @@ async fn list(app: Arc<App>, req: Request) -> Reply {
             p
         })
         .collect();
-    Reply::base().dumps(Value::Array(profiles))
+    let count = profiles.len();
+    let reply = Reply::base().dumps(Value::Array(profiles));
+    app.diagnostics.maybe_log_profile_list(
+        std::time::Instant::now(),
+        started.elapsed(),
+        full,
+        count,
+        reply.body().len(),
+        order_repairs,
+    );
+    reply
 }
 
 /// The templates a new profile starts from. The Dial asks when the user
@@ -286,7 +311,7 @@ async fn load_by_id(app: Arc<App>, req: Request) -> Reply {
         return busy();
     }
     let id = req.arg(0).unwrap_or("").to_string();
-    let outcome = blocking({
+    let outcome = blocking_tracked(&app, crate::diagnostics::BlockingKind::ProfileLoad, {
         let app = app.clone();
         let id = id.clone();
         move || -> Result<Option<Value>, ProfileError> {
@@ -336,7 +361,7 @@ async fn load_posted(app: Arc<App>, req: Request) -> Reply {
         }
     };
     tracing::warn!("Parsed data: {}", crate::metconfig::py_repr(&data));
-    let outcome = blocking({
+    let outcome = blocking_tracked(&app, crate::diagnostics::BlockingKind::ProfileLoad, {
         let app = app.clone();
         move || app.profiles.send_profile_to_esp32(&app, data)
     })

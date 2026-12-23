@@ -21,6 +21,7 @@ mod contract;
 mod dbus_monitor;
 mod debug_shots;
 mod device_identity;
+mod diagnostics;
 mod env;
 mod esp_tool;
 mod events;
