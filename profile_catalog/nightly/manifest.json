@@ -1,16 +1,15 @@
 {
   "schema": 1,
   "channel": "nightly",
-  "version": 1797563669,
-  "generated_at": "2026-12-18T03:14:29Z",
-  "source_commit": "821c358be71e9341f903f0d981b1d95f37b8cb83",
+  "version": 1797985437,
+  "generated_at": "2026-12-23T00:23:57Z",
+  "source_commit": "c9fa732e02a71463dddcdaeeaa96023dca714de4",
   "default": [
     {
       "profile": {
         "id": "f5db85cc-ab0d-4c81-aee8-bcac7da77141",
         "name": "Simple",
         "author": "Meticulous",
-        "isLast": true,
         "stages": [
           {
             "key": "flow_1",
@@ -98,7 +97,6 @@
           "image": "/api/v1/profile/image/59894b10354b95395b434b49399966f2.png"
         },
         "author_id": "50e75a28-2b94-400a-bc6b-f4b9e6f3709a",
-        "temporary": false,
         "variables": [
           {
             "key": "pressure_limit",
@@ -119,7 +117,7 @@
             "value": 10
           }
         ],
-        "temperature": 90,
+        "temperature": 86,
         "final_weight": 36,
         "last_changed": 1785373233.6271884,
         "previous_authors": [
@@ -135,7 +133,7 @@
           }
         ]
       },
-      "seed": false,
+      "seed": true,
       "min_backend": null,
       "min_firmware": null
     },
@@ -146,13 +144,13 @@
         "author": "Meticulous",
         "author_id": "50e75a28-2b94-400a-bc6b-f4b9e6f3709a",
         "previous_authors": [],
-        "temperature": 86,
+        "temperature": 84,
         "final_weight": 27,
         "display": {
           "image": "/api/v1/profile/image/263c941f35af71109fbb89b4d6d6f3f0.png",
           "accentColor": "#A85328",
-          "shortDescription": "Simple · 1.0 mL/s flow · 86°C · 1:1.5 ratio (27g)",
-          "description": "Syrupy, concentrated ristretto built on the Simple constant-flow profile. Targets 1.0 mL/s at 86°C for a 1:1.5 ratio (27g from an 18g dose)."
+          "shortDescription": "Simple · 1.0 mL/s flow · 84°C · 1:1.5 ratio (27g)",
+          "description": "Syrupy, concentrated ristretto built on the Simple constant-flow profile. Targets 1.0 mL/s at 84°C for a 1:1.5 ratio (27g from an 18g dose)."
         },
         "variables": [
           {
@@ -255,7 +253,7 @@
           }
         ]
       },
-      "seed": false,
+      "seed": true,
       "min_backend": null,
       "min_firmware": null
     },
@@ -266,13 +264,13 @@
         "author": "Meticulous",
         "author_id": "50e75a28-2b94-400a-bc6b-f4b9e6f3709a",
         "previous_authors": [],
-        "temperature": 88,
-        "final_weight": 39.6,
+        "temperature": 85,
+        "final_weight": 34,
         "display": {
           "image": "/api/v1/profile/image/ca649405efb43d77191128eb470c85e0.png",
           "accentColor": "#7A553B",
-          "shortDescription": "Simple · 1.8 mL/s flow · 88°C · 1:2.2 ratio (39.6g)",
-          "description": "Smooth, chocolate-forward dark roast built on the Simple constant-flow profile. Targets 1.8 mL/s at 88°C for a 1:2.2 ratio (39.6g from an 18g dose)."
+          "shortDescription": "Simple · 1.8 mL/s flow · 85°C · 1:1.9 ratio (34g)",
+          "description": "Smooth, chocolate-forward dark roast built on the Simple constant-flow profile. Targets 1.8 mL/s at 85°C for a 1:1.9 ratio (34g from an 18g dose)."
         },
         "variables": [
           {
@@ -375,7 +373,7 @@
           }
         ]
       },
-      "seed": false,
+      "seed": true,
       "min_backend": null,
       "min_firmware": null
     },
@@ -386,13 +384,13 @@
         "author": "Meticulous",
         "author_id": "50e75a28-2b94-400a-bc6b-f4b9e6f3709a",
         "previous_authors": [],
-        "temperature": 90,
-        "final_weight": 41.4,
+        "temperature": 86,
+        "final_weight": 40,
         "display": {
           "image": "/api/v1/profile/image/8049ce595c736ada3258169561e5df5b.png",
           "accentColor": "#B86F40",
-          "shortDescription": "Simple · 2.5 mL/s flow · 90°C · 1:2.3 ratio (41.4g)",
-          "description": "Balanced, sweet medium roast built on the Simple constant-flow profile. Targets 2.5 mL/s at 90°C for a 1:2.3 ratio (41.4g from an 18g dose)."
+          "shortDescription": "Simple · 2.5 mL/s flow · 86°C · 1:2.2 ratio (40g)",
+          "description": "Balanced, sweet medium roast built on the Simple constant-flow profile. Targets 2.5 mL/s at 86°C for a 1:2.2 ratio (40g from an 18g dose)."
         },
         "variables": [
           {
@@ -495,7 +493,7 @@
           }
         ]
       },
-      "seed": false,
+      "seed": true,
       "min_backend": null,
       "min_firmware": null
     },
@@ -506,13 +504,13 @@
         "author": "Meticulous",
         "author_id": "50e75a28-2b94-400a-bc6b-f4b9e6f3709a",
         "previous_authors": [],
-        "temperature": 92,
-        "final_weight": 54,
+        "temperature": 88,
+        "final_weight": 50,
         "display": {
           "image": "/api/v1/profile/image/e9b41e4dcbaea58dd5c28e0add895be5.png",
           "accentColor": "#D98C45",
-          "shortDescription": "Low Contact · 4 mL/s max flow · 92°C · 1:3.0 ratio (54g)",
-          "description": "Clarity and sweetness for light roasts built on Low Contact. Caps extraction flow at 4 mL/s at 92°C for a juicy 1:3.0 ratio (54g from an 18g dose)."
+          "shortDescription": "Low Contact · 4 mL/s max flow · 88°C · 1:2.8 ratio (50g)",
+          "description": "Clarity and sweetness for light roasts built on Low Contact. Caps extraction flow at 4 mL/s at 88°C for a juicy 1:2.8 ratio (50g from an 18g dose)."
         },
         "variables": [
           {
@@ -607,7 +605,7 @@
           }
         ]
       },
-      "seed": false,
+      "seed": true,
       "min_backend": null,
       "min_firmware": null
     },
@@ -730,7 +728,7 @@
           }
         ]
       },
-      "seed": false,
+      "seed": true,
       "min_backend": null,
       "min_firmware": null
     },
@@ -740,8 +738,8 @@
         "id": "a1e04b10-6c21-4d8a-9101-000000000001",
         "author": "Meticulous",
         "author_id": "50e75a28-2b94-400a-bc6b-f4b9e6f3709a",
-        "temperature": 92.5,
-        "final_weight": 40,
+        "temperature": 86,
+        "final_weight": 38,
         "display": {
           "accentColor": "#9C5A2B",
           "shortDescription": "Spring lever · 8.8→3 bar taper · balanced, syrupy espresso",
@@ -751,8 +749,8 @@
         "variables": [],
         "stages": [
           {
-            "name": "Pre-infusion",
-            "key": "preinfusion_1",
+            "name": "Fill",
+            "key": "fill_1",
             "type": "pressure",
             "dynamics": {
               "points": [
@@ -766,8 +764,20 @@
             },
             "exit_triggers": [
               {
+                "type": "pressure",
+                "value": 2.1,
+                "relative": false,
+                "comparison": ">="
+              },
+              {
+                "type": "weight",
+                "value": 1,
+                "relative": false,
+                "comparison": ">="
+              },
+              {
                 "type": "time",
-                "value": 6.0,
+                "value": 12,
                 "relative": true,
                 "comparison": ">="
               }
@@ -775,13 +785,48 @@
             "limits": [
               {
                 "type": "flow",
-                "value": 6.0
+                "value": 8
+              }
+            ]
+          },
+          {
+            "name": "Pre-infusion",
+            "key": "preinfusion_2",
+            "type": "pressure",
+            "dynamics": {
+              "points": [
+                [
+                  0,
+                  2.5
+                ]
+              ],
+              "over": "time",
+              "interpolation": "linear"
+            },
+            "exit_triggers": [
+              {
+                "type": "weight",
+                "value": 1,
+                "relative": false,
+                "comparison": ">="
+              },
+              {
+                "type": "time",
+                "value": 10,
+                "relative": true,
+                "comparison": ">="
+              }
+            ],
+            "limits": [
+              {
+                "type": "flow",
+                "value": 6
               }
             ]
           },
           {
             "name": "Spring Stroke",
-            "key": "spring_2",
+            "key": "spring_3",
             "type": "pressure",
             "dynamics": {
               "points": [
@@ -799,7 +844,7 @@
                 ],
                 [
                   34,
-                  3.0
+                  3
                 ]
               ],
               "over": "piston_position",
@@ -816,7 +861,7 @@
             "limits": [
               {
                 "type": "flow",
-                "value": 6.5
+                "value": 9
               }
             ]
           }
@@ -833,8 +878,8 @@
         "id": "a1e04b10-6c21-4d8a-9101-000000000002",
         "author": "Meticulous",
         "author_id": "50e75a28-2b94-400a-bc6b-f4b9e6f3709a",
-        "temperature": 92.0,
-        "final_weight": 38,
+        "temperature": 86,
+        "final_weight": 36,
         "display": {
           "accentColor": "#A45C32",
           "shortDescription": "Spring lever · 9→3.6 bar high-torque · rich, bold body",
@@ -844,8 +889,8 @@
         "variables": [],
         "stages": [
           {
-            "name": "Pre-infusion",
-            "key": "preinfusion_1",
+            "name": "Fill",
+            "key": "fill_1",
             "type": "pressure",
             "dynamics": {
               "points": [
@@ -859,8 +904,20 @@
             },
             "exit_triggers": [
               {
+                "type": "pressure",
+                "value": 2.7,
+                "relative": false,
+                "comparison": ">="
+              },
+              {
+                "type": "weight",
+                "value": 1,
+                "relative": false,
+                "comparison": ">="
+              },
+              {
                 "type": "time",
-                "value": 9.0,
+                "value": 12,
                 "relative": true,
                 "comparison": ">="
               }
@@ -868,19 +925,54 @@
             "limits": [
               {
                 "type": "flow",
-                "value": 6.0
+                "value": 8
               }
             ]
           },
           {
-            "name": "Spring Stroke",
-            "key": "spring_2",
+            "name": "Pre-infusion",
+            "key": "preinfusion_2",
             "type": "pressure",
             "dynamics": {
               "points": [
                 [
                   0,
-                  9.0
+                  3.2
+                ]
+              ],
+              "over": "time",
+              "interpolation": "linear"
+            },
+            "exit_triggers": [
+              {
+                "type": "weight",
+                "value": 1,
+                "relative": false,
+                "comparison": ">="
+              },
+              {
+                "type": "time",
+                "value": 14,
+                "relative": true,
+                "comparison": ">="
+              }
+            ],
+            "limits": [
+              {
+                "type": "flow",
+                "value": 6
+              }
+            ]
+          },
+          {
+            "name": "Spring Stroke",
+            "key": "spring_3",
+            "type": "pressure",
+            "dynamics": {
+              "points": [
+                [
+                  0,
+                  9
                 ],
                 [
                   11,
@@ -909,7 +1001,7 @@
             "limits": [
               {
                 "type": "flow",
-                "value": 6.5
+                "value": 9
               }
             ]
           }
@@ -926,7 +1018,7 @@
         "id": "a1e04b10-6c21-4d8a-9101-000000000003",
         "author": "Meticulous",
         "author_id": "50e75a28-2b94-400a-bc6b-f4b9e6f3709a",
-        "temperature": 93.5,
+        "temperature": 86,
         "final_weight": 44,
         "display": {
           "accentColor": "#D49A4A",
@@ -937,14 +1029,14 @@
         "variables": [],
         "stages": [
           {
-            "name": "Pre-infusion",
-            "key": "preinfusion_1",
+            "name": "Fill",
+            "key": "fill_1",
             "type": "pressure",
             "dynamics": {
               "points": [
                 [
                   0,
-                  2.0
+                  2
                 ]
               ],
               "over": "time",
@@ -952,8 +1044,20 @@
             },
             "exit_triggers": [
               {
+                "type": "pressure",
+                "value": 1.7,
+                "relative": false,
+                "comparison": ">="
+              },
+              {
+                "type": "weight",
+                "value": 1,
+                "relative": false,
+                "comparison": ">="
+              },
+              {
                 "type": "time",
-                "value": 7.0,
+                "value": 12,
                 "relative": true,
                 "comparison": ">="
               }
@@ -961,23 +1065,58 @@
             "limits": [
               {
                 "type": "flow",
-                "value": 6.0
+                "value": 8
               }
             ]
           },
           {
-            "name": "Spring Stroke",
-            "key": "spring_2",
+            "name": "Pre-infusion",
+            "key": "preinfusion_2",
             "type": "pressure",
             "dynamics": {
               "points": [
                 [
                   0,
-                  6.0
+                  2
+                ]
+              ],
+              "over": "time",
+              "interpolation": "linear"
+            },
+            "exit_triggers": [
+              {
+                "type": "weight",
+                "value": 1,
+                "relative": false,
+                "comparison": ">="
+              },
+              {
+                "type": "time",
+                "value": 12,
+                "relative": true,
+                "comparison": ">="
+              }
+            ],
+            "limits": [
+              {
+                "type": "flow",
+                "value": 6
+              }
+            ]
+          },
+          {
+            "name": "Spring Stroke",
+            "key": "spring_3",
+            "type": "pressure",
+            "dynamics": {
+              "points": [
+                [
+                  0,
+                  6
                 ],
                 [
                   12,
-                  5.0
+                  5
                 ],
                 [
                   26,
@@ -1002,7 +1141,7 @@
             "limits": [
               {
                 "type": "flow",
-                "value": 6.5
+                "value": 9
               }
             ]
           }
@@ -1019,8 +1158,8 @@
         "id": "a1e04b10-6c21-4d8a-9101-000000000004",
         "author": "Meticulous",
         "author_id": "50e75a28-2b94-400a-bc6b-f4b9e6f3709a",
-        "temperature": 91.0,
-        "final_weight": 34,
+        "temperature": 86,
+        "final_weight": 32,
         "display": {
           "accentColor": "#5C3018",
           "shortDescription": "Spring lever · 9.8→2.8 bar steep taper · thick, creamy crema",
@@ -1030,8 +1169,8 @@
         "variables": [],
         "stages": [
           {
-            "name": "Pre-infusion",
-            "key": "preinfusion_1",
+            "name": "Fill",
+            "key": "fill_1",
             "type": "pressure",
             "dynamics": {
               "points": [
@@ -1045,8 +1184,20 @@
             },
             "exit_triggers": [
               {
+                "type": "pressure",
+                "value": 1.5,
+                "relative": false,
+                "comparison": ">="
+              },
+              {
+                "type": "weight",
+                "value": 1,
+                "relative": false,
+                "comparison": ">="
+              },
+              {
                 "type": "time",
-                "value": 5.0,
+                "value": 12,
                 "relative": true,
                 "comparison": ">="
               }
@@ -1054,13 +1205,48 @@
             "limits": [
               {
                 "type": "flow",
-                "value": 6.0
+                "value": 8
+              }
+            ]
+          },
+          {
+            "name": "Pre-infusion",
+            "key": "preinfusion_2",
+            "type": "pressure",
+            "dynamics": {
+              "points": [
+                [
+                  0,
+                  1.8
+                ]
+              ],
+              "over": "time",
+              "interpolation": "linear"
+            },
+            "exit_triggers": [
+              {
+                "type": "weight",
+                "value": 1,
+                "relative": false,
+                "comparison": ">="
+              },
+              {
+                "type": "time",
+                "value": 10,
+                "relative": true,
+                "comparison": ">="
+              }
+            ],
+            "limits": [
+              {
+                "type": "flow",
+                "value": 6
               }
             ]
           },
           {
             "name": "Spring Stroke",
-            "key": "spring_2",
+            "key": "spring_3",
             "type": "pressure",
             "dynamics": {
               "points": [
@@ -1095,7 +1281,7 @@
             "limits": [
               {
                 "type": "flow",
-                "value": 6.5
+                "value": 9
               }
             ]
           }
@@ -1112,25 +1298,105 @@
         "id": "a1e04b10-6c21-4d8a-9101-000000000005",
         "author": "Meticulous",
         "author_id": "50e75a28-2b94-400a-bc6b-f4b9e6f3709a",
-        "temperature": 92.5,
+        "temperature": 86,
         "final_weight": 36,
         "display": {
           "accentColor": "#B89B74",
-          "shortDescription": "Direct lever · 5.5→7.8→2.2 bar rise & taper · silky, nuanced",
-          "description": "Emulates a manual direct-lever pull. Pressure builds smoothly from 5.5 to 7.8 bar over the first 4 mm of travel, then tapers gracefully to 2.2 bar.",
+          "shortDescription": "Direct lever · 2→7.8→2.2 bar rise & taper · silky, nuanced",
+          "description": "Emulates a manual direct-lever pull. Pressure builds smoothly from 2 to 7.8 bar over 2 s, then tapers gracefully to 2.2 bar with piston travel.",
           "image": "/api/v1/profile/image/6da2249106e57c7393c41fce149bce22.png"
         },
         "variables": [],
         "stages": [
           {
-            "name": "Pre-infusion",
-            "key": "preinfusion_1",
+            "name": "Fill",
+            "key": "fill_1",
             "type": "pressure",
             "dynamics": {
               "points": [
                 [
                   0,
-                  2.0
+                  2
+                ]
+              ],
+              "over": "time",
+              "interpolation": "linear"
+            },
+            "exit_triggers": [
+              {
+                "type": "pressure",
+                "value": 1.7,
+                "relative": false,
+                "comparison": ">="
+              },
+              {
+                "type": "weight",
+                "value": 1,
+                "relative": false,
+                "comparison": ">="
+              },
+              {
+                "type": "time",
+                "value": 12,
+                "relative": true,
+                "comparison": ">="
+              }
+            ],
+            "limits": [
+              {
+                "type": "flow",
+                "value": 8
+              }
+            ]
+          },
+          {
+            "name": "Pre-infusion",
+            "key": "preinfusion_2",
+            "type": "pressure",
+            "dynamics": {
+              "points": [
+                [
+                  0,
+                  2
+                ]
+              ],
+              "over": "time",
+              "interpolation": "linear"
+            },
+            "exit_triggers": [
+              {
+                "type": "weight",
+                "value": 1,
+                "relative": false,
+                "comparison": ">="
+              },
+              {
+                "type": "time",
+                "value": 12,
+                "relative": true,
+                "comparison": ">="
+              }
+            ],
+            "limits": [
+              {
+                "type": "flow",
+                "value": 6
+              }
+            ]
+          },
+          {
+            "name": "Ramp Up",
+            "key": "ramp_3",
+            "type": "pressure",
+            "dynamics": {
+              "points": [
+                [
+                  0,
+                  2
+                ],
+                [
+                  2,
+                  7.8
                 ]
               ],
               "over": "time",
@@ -1139,7 +1405,7 @@
             "exit_triggers": [
               {
                 "type": "time",
-                "value": 6.5,
+                "value": 2,
                 "relative": true,
                 "comparison": ">="
               }
@@ -1147,34 +1413,30 @@
             "limits": [
               {
                 "type": "flow",
-                "value": 6.0
+                "value": 9
               }
             ]
           },
           {
             "name": "Spring Stroke",
-            "key": "spring_2",
+            "key": "spring_4",
             "type": "pressure",
             "dynamics": {
               "points": [
                 [
                   0,
-                  5.5
-                ],
-                [
-                  4,
                   7.8
                 ],
                 [
-                  14,
-                  6.0
+                  10,
+                  6
                 ],
                 [
-                  26,
+                  22,
                   3.4
                 ],
                 [
-                  36,
+                  32,
                   2.2
                 ]
               ],
@@ -1192,7 +1454,7 @@
             "limits": [
               {
                 "type": "flow",
-                "value": 6.5
+                "value": 9
               }
             ]
           }
@@ -1209,8 +1471,8 @@
         "id": "a1e04b10-6c21-4d8a-9101-000000000006",
         "author": "Meticulous",
         "author_id": "50e75a28-2b94-400a-bc6b-f4b9e6f3709a",
-        "temperature": 93.0,
-        "final_weight": 42,
+        "temperature": 86,
+        "final_weight": 40,
         "display": {
           "accentColor": "#F0380F",
           "shortDescription": "Spring lever · 9.5→6.2→4.4 bar two-rate taper · sweet & clean",
@@ -1220,8 +1482,8 @@
         "variables": [],
         "stages": [
           {
-            "name": "Pre-infusion",
-            "key": "preinfusion_1",
+            "name": "Fill",
+            "key": "fill_1",
             "type": "pressure",
             "dynamics": {
               "points": [
@@ -1235,8 +1497,20 @@
             },
             "exit_triggers": [
               {
+                "type": "pressure",
+                "value": 2.1,
+                "relative": false,
+                "comparison": ">="
+              },
+              {
+                "type": "weight",
+                "value": 1,
+                "relative": false,
+                "comparison": ">="
+              },
+              {
                 "type": "time",
-                "value": 5.5,
+                "value": 12,
                 "relative": true,
                 "comparison": ">="
               }
@@ -1244,13 +1518,48 @@
             "limits": [
               {
                 "type": "flow",
-                "value": 6.0
+                "value": 8
+              }
+            ]
+          },
+          {
+            "name": "Pre-infusion",
+            "key": "preinfusion_2",
+            "type": "pressure",
+            "dynamics": {
+              "points": [
+                [
+                  0,
+                  2.5
+                ]
+              ],
+              "over": "time",
+              "interpolation": "linear"
+            },
+            "exit_triggers": [
+              {
+                "type": "weight",
+                "value": 1,
+                "relative": false,
+                "comparison": ">="
+              },
+              {
+                "type": "time",
+                "value": 10,
+                "relative": true,
+                "comparison": ">="
+              }
+            ],
+            "limits": [
+              {
+                "type": "flow",
+                "value": 6
               }
             ]
           },
           {
             "name": "Spring Stroke",
-            "key": "spring_2",
+            "key": "spring_3",
             "type": "pressure",
             "dynamics": {
               "points": [
@@ -1285,7 +1594,7 @@
             "limits": [
               {
                 "type": "flow",
-                "value": 6.5
+                "value": 9
               }
             ]
           }

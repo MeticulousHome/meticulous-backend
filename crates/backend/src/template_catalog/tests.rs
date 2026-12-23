@@ -539,23 +539,40 @@ fn the_shipped_snapshot_is_a_valid_catalog_with_its_artwork() {
 /// new profile from another template than Simple, and the Dial journeys of
 /// the integration suite lose the profile they build on. Every such Dial
 /// takes `default[0]` as the template of a new profile
-/// (`qt/qml/Dial/Core/Profiles.qml`, `simpleProfile`), and a `stable` machine
-/// must offer what it always did.
+/// (`qt/qml/Dial/Core/Profiles.qml`, `simpleProfile`).
 /// Expected: the id of `simple_profile.json` and the name `Simple` first in
-/// `default` on every channel of the shipped snapshot; on `stable`, nothing
-/// else.
+/// `default` on every channel of the shipped snapshot.
 /// Catches: a snapshot refreshed from a publish that moved Simple down the
-/// list, or that added templates to `stable`.
+/// list.
 #[test]
-fn the_shipped_snapshot_offers_simple_first_and_alone_on_stable() {
+fn the_shipped_snapshot_offers_simple_first() {
     let simple = simple();
     for channel in CHANNELS {
         let first = &shipped(channel, "default")[0];
         assert_eq!(first["id"], simple["id"], "{channel}");
         assert_eq!(first["name"], "Simple", "{channel}");
     }
-    assert_eq!(names(&json!(shipped("stable", "default"))), ["Simple"]);
-    assert_eq!(shipped("stable", "community"), Vec::<Value>::new());
+}
+
+/// Regression: a new machine opens on an empty carousel, or on another profile
+/// than Simple. It has never been online, so it starts with what the snapshot
+/// in its package seeds, whatever is published by then.
+/// Expected: Simple first and other profiles after it, on every channel's
+/// image. Which ones is ProfileDefaults' choice (`seed` in its catalog.json),
+/// so the list is not repeated here.
+/// Catches: a snapshot refreshed from a publish without seeds, or with another
+/// one ahead of Simple.
+#[tokio::test]
+async fn a_new_machine_starts_on_simple_with_the_shipped_snapshot() {
+    for channel in CHANNELS {
+        let root = tempfile::tempdir().expect("root");
+        let app = boot(root.path(), None, |env| built_for(env, channel));
+        app.profiles.init(&app);
+        let list = carousel(&app).await;
+        assert_eq!(names(&list)[0], "Simple", "{channel}");
+        assert!(names(&list).len() > 1, "{channel}");
+        assert_eq!(app.profiles.hover().to_value()["id"], simple()["id"]);
+    }
 }
 
 /// Regression: a package that lost `profile_catalog/` (as a Python .deb once
