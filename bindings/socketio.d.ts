@@ -93,6 +93,9 @@ export interface PourOverLiveState {
   prepRigSettled: boolean;
   prepCoffeeG: number | null;
   prepSuspiciousHardware: boolean;
+  prepDoseCaptured: boolean;
+  prepCapturedDoseG: number | null;
+  prepGroundsAutoTaredG: number | null;
   prepAutoArmProgress: number;
   pauseAutoSaveSec: number | null;
 }
