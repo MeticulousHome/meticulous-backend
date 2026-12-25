@@ -56,6 +56,10 @@ struct MockCommunityState {
     shot_responses: VecDeque<(StatusCode, Value)>,
     uploaded_shots: Vec<Value>,
     profile_deliveries: VecDeque<Value>,
+    profile_sync_polls: usize,
+    profile_sync_poll_interval_secs: Option<u64>,
+    profile_sync_poll_header_secs: Option<String>,
+    profile_sync_status_override: Option<(StatusCode, Option<String>)>,
     delivery_reports: Vec<(String, Value)>,
     machine_changes: Vec<Value>,
     dial_hovers: Vec<Value>,
@@ -143,16 +147,35 @@ async fn start_mock_community(
             get(
                 |State(st): State<Arc<Mutex<MockCommunityState>>>| async move {
                     let mut s = st.lock();
+                    s.profile_sync_polls += 1;
+                    if let Some((code, retry_after)) = s.profile_sync_status_override.take() {
+                        let mut headers = HeaderMap::new();
+                        headers.insert("content-type", "application/json".parse().unwrap());
+                        if let Some(ra) = retry_after {
+                            headers.insert("retry-after", ra.parse().unwrap());
+                        }
+                        return (
+                            code,
+                            headers,
+                            json!({ "error": "rate_limited" }).to_string(),
+                        );
+                    }
                     let delivery = s.profile_deliveries.pop_front();
                     let active_profile = s.active_profile_from_cloud.take();
-                    json_resp(
-                        StatusCode::OK,
-                        json!({
-                            "enabled": true,
-                            "delivery": delivery,
-                            "activeProfile": active_profile,
-                        }),
-                    )
+                    let mut body = json!({
+                        "enabled": true,
+                        "delivery": delivery,
+                        "activeProfile": active_profile,
+                    });
+                    if let Some(secs) = s.profile_sync_poll_interval_secs {
+                        body["pollIntervalSeconds"] = json!(secs);
+                    }
+                    let mut headers = HeaderMap::new();
+                    headers.insert("content-type", "application/json".parse().unwrap());
+                    if let Some(hdr) = s.profile_sync_poll_header_secs.clone() {
+                        headers.insert("x-poll-interval-seconds", hdr.parse().unwrap());
+                    }
+                    (StatusCode::OK, headers, body.to_string())
                 },
             ),
         )
@@ -1343,5 +1366,93 @@ async fn live_relay_emits_ended_on_back_to_back_restart_and_reconciles_dropped_p
     );
 
     relay_task.abort();
+    server_handle.abort();
+}
+
+/// Verifies server-controlled adaptive profile-sync polling (`pollIntervalSeconds`
+/// body field, `X-Poll-Interval-Seconds` header fallback, clamping to `[2s, 300s]`,
+/// fast `3s` burst during active windows, and `429 Retry-After` poll deferral).
+///
+/// 1. Regression prevented: awake idle machines keep hammering Community at a
+///    fixed short interval (or ignore `429 Retry-After`) even when the server
+///    advises a slower idle cadence, or fail to drop back to `3s` when active.
+/// 2. Expected values: `DEFAULT_IDLE_POLL_MS` (20s), `DEFAULT_ACTIVE_POLL_MS`
+///    (3s), and `[MIN_SERVER_POLL_INTERVAL_SECS, MAX_SERVER_POLL_INTERVAL_SECS]`
+///    (`2s..=300s`) in `crates/backend/src/community/service.rs`.
+/// 3. Bug caught: ignoring `pollIntervalSeconds` / `X-Poll-Interval-Seconds`,
+///    failing to clamp extreme server hints, or retrying immediately after a
+///    `429` with `Retry-After`.
+#[tokio::test]
+async fn adaptive_profile_sync_poll_interval_and_retry_after() {
+    let mock_state = Arc::new(Mutex::new(MockCommunityState {
+        auth_id: Uuid::new_v4(),
+        key_id: Uuid::new_v4(),
+        ..Default::default()
+    }));
+    let (api_base, server_handle) = start_mock_community(mock_state.clone()).await;
+    // Omit poll_override_ms so next_sleep_duration exercises production adaptive logic.
+    let (_dir, app) = app_with_community(&api_base, None, None);
+    app.profiles.init(&app);
+    app.pour_over.init();
+
+    app.community
+        .begin_enrollment(&app, Some("004411".into()))
+        .expect("begin_enrollment");
+    assert!(app.community.step_enrollment(&app).await);
+
+    // Immediately after enrollment, active window keeps fast 3s polling.
+    assert_eq!(app.community.next_sleep_duration(), Duration::from_secs(3));
+
+    // Once idle (active window expired) and before any server hint, default is 20s.
+    app.community.expire_active_window_for_test();
+    assert_eq!(app.community.next_sleep_duration(), Duration::from_secs(20));
+
+    // 1. JSON `pollIntervalSeconds` is honored.
+    mock_state.lock().profile_sync_poll_interval_secs = Some(45);
+    app.community.step_profile_sync(&app).await;
+    assert_eq!(app.community.next_sleep_duration(), Duration::from_secs(45));
+
+    // 2. Out-of-range JSON hints clamp to [2s, 300s].
+    mock_state.lock().profile_sync_poll_interval_secs = Some(0);
+    app.community.step_profile_sync(&app).await;
+    assert_eq!(app.community.next_sleep_duration(), Duration::from_secs(2));
+
+    mock_state.lock().profile_sync_poll_interval_secs = Some(9_999);
+    app.community.step_profile_sync(&app).await;
+    assert_eq!(
+        app.community.next_sleep_duration(),
+        Duration::from_secs(300)
+    );
+
+    // 3. When JSON omits `pollIntervalSeconds`, `X-Poll-Interval-Seconds` header is honored.
+    {
+        let mut st = mock_state.lock();
+        st.profile_sync_poll_interval_secs = None;
+        st.profile_sync_poll_header_secs = Some("30".into());
+    }
+    app.community.step_profile_sync(&app).await;
+    assert_eq!(app.community.next_sleep_duration(), Duration::from_secs(30));
+
+    // 4. Explicit sync request re-enters the fast 3s active window despite a 30s idle hint.
+    app.community.request_sync_now();
+    assert_eq!(app.community.next_sleep_duration(), Duration::from_secs(3));
+    app.community.expire_active_window_for_test();
+    assert_eq!(app.community.next_sleep_duration(), Duration::from_secs(30));
+
+    // 5. 429 with Retry-After defers the next profile-sync poll.
+    mock_state.lock().profile_sync_status_override =
+        Some((StatusCode::TOO_MANY_REQUESTS, Some("45".into())));
+    let polls_before = mock_state.lock().profile_sync_polls;
+    app.community.step_profile_sync(&app).await;
+    assert_eq!(mock_state.lock().profile_sync_polls, polls_before + 1);
+
+    // Immediate subsequent tick must not hit `/profile-sync` while Retry-After is active.
+    app.community.step_profile_sync(&app).await;
+    assert_eq!(
+        mock_state.lock().profile_sync_polls,
+        polls_before + 1,
+        "429 Retry-After must defer subsequent profile-sync polls"
+    );
+
     server_handle.abort();
 }
