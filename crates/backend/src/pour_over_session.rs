@@ -3202,8 +3202,11 @@ impl PourOverSessionManager {
                     // While still in `ready` expecting grounds, hold off on `resumed_pouring`
                     // as long as weight stays inside the expected coffee dose band so a fast
                     // single-shot 15g grounds dump settles and auto-tares instead of starting Pour 1.
+                    let disturbance_elapsed_s =
+                        (now - session.disturbance_start_ms.unwrap_or(now)) / 1000.0;
                     let awaiting_grounds_settle = session.stage == "ready"
                         && session.brew_start_ms.is_none()
+                        && disturbance_elapsed_s <= PREP_READY_HARDWARE_MAX_SETTLE_S
                         && session.is_grounds_addition_candidate(weight_g);
                     let resumed_pouring = !awaiting_grounds_settle
                         && session.disturbance_rise.update(

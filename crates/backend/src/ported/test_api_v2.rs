@@ -1924,3 +1924,60 @@ async fn pour_over_autodetects_brewer_material_clusters_and_rezeros_ready() {
     assert_eq!(pouring.stage, "pouring");
     assert_eq!(pouring.weight_g, 22.0);
 }
+
+#[tokio::test]
+async fn pour_over_batch_brew_40g_bloom_is_never_zeroed_as_grounds_or_hardware() {
+    let (_dir, app) = app();
+    let _ = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 40.0 }).to_string(),
+    )
+    .await;
+
+    // Bean-first 40g dose lock in a 45g dosing cup, then Carafe + Brewer + 40g grounds (330g)
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1_000.0), 45.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1_700.0), 45.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(2_000.0), 85.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(3_200.0), 85.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(3_500.0), 0.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(6_000.0), 330.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(7_300.0), 330.0, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().stage, "ready");
+
+    // Batch-brew Bloom starts with an 11g frame (impulse > 40 g/s), then pours continuously to 103g
+    let mut t = 9_500.0;
+    let mut w = 11.0;
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(t), 330.0 + w, 11.0);
+    for _ in 1..=70 {
+        t += 260.0;
+        w = (w + 1.35).min(103.0);
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), 330.0 + w, 5.2);
+    }
+    for _ in 1..=10 {
+        t += 300.0;
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), 330.0 + 103.0, 0.0);
+    }
+
+    let snap = app.pour_over_session.snapshot();
+    assert_eq!(snap.prep_grounds_auto_tared_g, None);
+    assert_eq!(snap.stage, "waiting");
+    assert!(
+        (snap.weight_g - 103.0).abs() <= 1.0,
+        "expected ~103g bloom, got {}",
+        snap.weight_g
+    );
+    assert_eq!(snap.pours.len(), 1);
+    assert!((snap.pours[0].water_g - 103.0).abs() <= 1.0);
+}
