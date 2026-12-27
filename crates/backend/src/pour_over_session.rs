@@ -92,6 +92,10 @@ const PREP_RIG_STABLE_MS: f64 = 600.0;
 const PREP_RIG_STABLE_RANGE_G: f64 = 0.6;
 const PREP_HARDWARE_MAX_DOSE_G: f64 = 60.0;
 const PREP_KNOWN_BREWER_TOLERANCE_G: f64 = 12.0;
+const PREP_COMMUNITY_CLUSTER_TOLERANCE_G: f64 = 16.0;
+const PREP_MEASURED_BREWER_MIN_G: f64 = 45.0;
+const PREP_PAIR_MATCH_TOLERANCE_G: f64 = 6.0;
+const READY_NEGATIVE_REZERO_MIN_G: f64 = 3.0;
 const PREP_COFFEE_AUTO_ARM_STABLE_MS: f64 = 2000.0;
 const PREP_COFFEE_AUTO_ARM_STABLE_RANGE_G: f64 = 0.35;
 const PREP_BEAN_CAPTURE_STABLE_MS: f64 = 800.0;
@@ -132,6 +136,20 @@ fn iso_now() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SyncedBrewerWeightCluster {
+    pub weight_g: f64,
+    #[serde(default)]
+    pub min_g: f64,
+    #[serde(default)]
+    pub max_g: f64,
+    #[serde(default)]
+    pub sample_count: u32,
+    #[serde(default)]
+    pub user_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SyncedBrewer {
     pub id: String,
     #[serde(default)]
@@ -148,6 +166,8 @@ pub struct SyncedBrewer {
     pub weight_source: String,
     #[serde(default)]
     pub is_estimate: bool,
+    #[serde(default)]
+    pub weight_clusters: Vec<SyncedBrewerWeightCluster>,
 }
 
 fn default_weight_source() -> String {
@@ -995,6 +1015,9 @@ pub struct PourOverLiveState {
     pub prep_dose_captured: bool,
     pub prep_captured_dose_g: Option<f64>,
     pub prep_grounds_auto_tared_g: Option<f64>,
+    pub prep_detected_brewer_label: Option<String>,
+    pub prep_detected_brewer_weight_g: Option<f64>,
+    pub prep_detected_brewer_source: Option<String>,
     pub prep_auto_arm_progress: f64,
     pub pause_auto_save_sec: Option<u32>,
 }
@@ -1038,6 +1061,9 @@ impl PourOverLiveState {
             prep_dose_captured: false,
             prep_captured_dose_g: None,
             prep_grounds_auto_tared_g: None,
+            prep_detected_brewer_label: None,
+            prep_detected_brewer_weight_g: None,
+            prep_detected_brewer_source: None,
             prep_auto_arm_progress: 0.0,
             pause_auto_save_sec: None,
         }
@@ -1111,6 +1137,9 @@ impl PourOverLiveState {
                 field("prepDoseCaptured", Ts::Boolean),
                 field("prepCapturedDoseG", Ts::nullable(Ts::Number)),
                 field("prepGroundsAutoTaredG", Ts::nullable(Ts::Number)),
+                field("prepDetectedBrewerLabel", Ts::nullable(Ts::String)),
+                field("prepDetectedBrewerWeightG", Ts::nullable(Ts::Number)),
+                field("prepDetectedBrewerSource", Ts::nullable(Ts::String)),
                 field("prepAutoArmProgress", Ts::Number),
                 field("pauseAutoSaveSec", Ts::nullable(Ts::Number)),
             ]),
@@ -1150,11 +1179,15 @@ struct LiveSession {
     prep_captured_dose_g: Option<f64>,
     prep_grounds_added_after_arm: bool,
     prep_grounds_auto_tared_g: Option<f64>,
+    prep_detected_brewer_label: Option<String>,
+    prep_detected_brewer_weight_g: Option<f64>,
+    prep_detected_brewer_source: Option<String>,
     prep_pending_dose_g: Option<f64>,
     prep_auto_arm_progress: f64,
     prep_auto_arm_suppressed: bool,
     prep_suppressed_raw_g: Option<f64>,
     ready_lift_since_ms: Option<f64>,
+    ready_negative_stability: StabilityWindow,
     yield_lift_since_ms: Option<f64>,
     last_activity_ms: Option<f64>,
     last_activity_weight_g: f64,
@@ -1329,11 +1362,208 @@ impl LiveSession {
         self.prep_pending_dose_g = None;
         self.prep_suspicious_hardware = false;
         self.prep_grounds_auto_tared_g = None;
+        self.prep_detected_brewer_label = None;
+        self.prep_detected_brewer_weight_g = None;
+        self.prep_detected_brewer_source = None;
         self.prep_auto_arm_progress = 0.0;
         self.prep_hardware_stability.reset();
         self.prep_coffee_stability.reset();
         self.prep_bean_capture_stability.reset();
         self.prep_captured_rig_stability.reset();
+        self.ready_negative_stability.reset();
+    }
+
+    fn matches_known_brewer_or_cluster(
+        &self,
+        equipment: &PourOverEquipmentContext,
+        weight_delta_g: f64,
+    ) -> bool {
+        if self.brewer_weight_g >= 30.0
+            && (weight_delta_g - self.brewer_weight_g).abs() <= PREP_KNOWN_BREWER_TOLERANCE_G
+        {
+            return true;
+        }
+        for b in &equipment.brewers {
+            let eff = b.effective_weight();
+            if eff >= 30.0 && (weight_delta_g - eff).abs() <= PREP_KNOWN_BREWER_TOLERANCE_G {
+                return true;
+            }
+            for c in &b.weight_clusters {
+                if (weight_delta_g - c.weight_g).abs() <= PREP_COMMUNITY_CLUSTER_TOLERANCE_G {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Identify or live-measure a dripper placed sequentially on top of a settled vessel.
+    fn detect_sequential_brewer(
+        &mut self,
+        equipment: &PourOverEquipmentContext,
+        added_brewer_g: f64,
+        vessel_raw_g: f64,
+    ) {
+        if !added_brewer_g.is_finite() || added_brewer_g < 25.0 {
+            return;
+        }
+        if vessel_raw_g >= PREP_RIG_MIN_WEIGHT_G {
+            let clean_vessel_g = round_tenth(vessel_raw_g);
+            self.server_weight_g = Some(clean_vessel_g);
+            if let Some(vessel) = equipment.match_vessel(clean_vessel_g) {
+                self.vessel_id = Some(vessel.id.clone());
+                self.vessel_name = Some(vessel.name.clone());
+            }
+        }
+
+        let measured_g = round_tenth(added_brewer_g);
+
+        // Tier 1: Personal saved/history brewers (non-catalog) within ±12g.
+        let mut best_personal: Option<(&SyncedBrewer, f64)> = None;
+        for b in &equipment.brewers {
+            let eff = b.effective_weight();
+            if b.id.starts_with("catalog:") || eff < 25.0 {
+                continue;
+            }
+            let diff = (measured_g - eff).abs();
+            if diff <= PREP_KNOWN_BREWER_TOLERANCE_G
+                && best_personal.is_none_or(|(_, best)| diff < best)
+            {
+                best_personal = Some((b, diff));
+            }
+        }
+        if let Some((brewer, _)) = best_personal {
+            self.brewer_id = Some(brewer.id.clone());
+            self.brewer_label = Some(brewer.label.clone());
+            self.brewer_weight_g = measured_g;
+            self.brewer_is_estimate = false;
+            self.prep_detected_brewer_label = Some(brewer.label.clone());
+            self.prep_detected_brewer_weight_g = Some(measured_g);
+            self.prep_detected_brewer_source = Some("saved".into());
+            return;
+        }
+
+        // Tier 2a: Active brewer's Community material clusters (e.g. V60 Plastic -> Ceramic).
+        if let Some(active_id) = self.brewer_id.as_deref()
+            && let Some(active_brewer) = equipment
+                .brewers
+                .iter()
+                .find(|b| b.id == active_id || b.variant_id.as_deref() == Some(active_id))
+            && !active_brewer.weight_clusters.is_empty()
+        {
+            let matched_active = active_brewer
+                .weight_clusters
+                .iter()
+                .any(|c| (measured_g - c.weight_g).abs() <= PREP_COMMUNITY_CLUSTER_TOLERANCE_G);
+            if matched_active {
+                self.brewer_weight_g = measured_g;
+                self.brewer_is_estimate = false;
+                self.prep_detected_brewer_label = Some(active_brewer.label.clone());
+                self.prep_detected_brewer_weight_g = Some(measured_g);
+                self.prep_detected_brewer_source = Some("community".into());
+                return;
+            }
+        }
+
+        // Tier 2b: Any brewer's Community empirical cluster within ±16g.
+        let mut best_cluster: Option<(&SyncedBrewer, f64)> = None;
+        for b in &equipment.brewers {
+            for c in &b.weight_clusters {
+                let diff = (measured_g - c.weight_g).abs();
+                if diff <= PREP_COMMUNITY_CLUSTER_TOLERANCE_G
+                    && best_cluster.is_none_or(|(_, best)| diff < best)
+                {
+                    best_cluster = Some((b, diff));
+                }
+            }
+        }
+        if let Some((brewer, _)) = best_cluster {
+            self.brewer_id = Some(brewer.id.clone());
+            self.brewer_label = Some(brewer.label.clone());
+            self.brewer_weight_g = measured_g;
+            self.brewer_is_estimate = false;
+            self.prep_detected_brewer_label = Some(brewer.label.clone());
+            self.prep_detected_brewer_weight_g = Some(measured_g);
+            self.prep_detected_brewer_source = Some("community".into());
+            return;
+        }
+
+        // Tier 3: Unsaved dripper (>= 45g) — use live measured weight directly.
+        if measured_g >= PREP_MEASURED_BREWER_MIN_G {
+            self.brewer_weight_g = measured_g;
+            self.brewer_is_estimate = false;
+            let label = self
+                .brewer_label
+                .clone()
+                .unwrap_or_else(|| "Measured brewer".into());
+            self.prep_detected_brewer_label = Some(label);
+            self.prep_detected_brewer_weight_g = Some(measured_g);
+            self.prep_detected_brewer_source = Some("measured".into());
+        }
+    }
+
+    /// Match a combined rig weight against unique (savedVessel + personalBrewer) pairs (±6g).
+    fn try_unique_vessel_brewer_pair_match(
+        &mut self,
+        equipment: &PourOverEquipmentContext,
+        rig_weight_g: f64,
+    ) {
+        if !rig_weight_g.is_finite()
+            || rig_weight_g < PREP_AUTO_ARM_MIN_RIG_WEIGHT_G
+            || equipment.vessels.is_empty()
+        {
+            return;
+        }
+        let personal_brewers: Vec<&SyncedBrewer> = equipment
+            .brewers
+            .iter()
+            .filter(|b| !b.id.starts_with("catalog:") && b.effective_weight() >= 25.0)
+            .collect();
+        if personal_brewers.len() < 2 {
+            return;
+        }
+
+        let mut matched: Option<(&SyncedBrewer, &SyncedVessel, f64)> = None;
+        let mut ambiguous = false;
+        for brewer in personal_brewers {
+            let eff = brewer.effective_weight();
+            let mut best_for_brewer: Option<(&SyncedVessel, f64)> = None;
+            for vessel in &equipment.vessels {
+                if vessel.weight_g < 20.0 {
+                    continue;
+                }
+                let diff = (rig_weight_g - (vessel.weight_g + eff)).abs();
+                if diff <= PREP_PAIR_MATCH_TOLERANCE_G
+                    && best_for_brewer.is_none_or(|(_, best)| diff < best)
+                {
+                    best_for_brewer = Some((vessel, diff));
+                }
+            }
+            if let Some((vessel, diff)) = best_for_brewer {
+                if matched.is_some() {
+                    ambiguous = true;
+                    break;
+                }
+                matched = Some((brewer, vessel, diff));
+            }
+        }
+
+        if ambiguous {
+            return;
+        }
+        if let Some((brewer, vessel, _)) = matched {
+            let eff = brewer.effective_weight();
+            self.brewer_id = Some(brewer.id.clone());
+            self.brewer_label = Some(brewer.label.clone());
+            self.brewer_weight_g = eff;
+            self.brewer_is_estimate = brewer.is_estimate;
+            self.vessel_id = Some(vessel.id.clone());
+            self.vessel_name = Some(vessel.name.clone());
+            self.server_weight_g = Some(vessel.weight_g);
+            self.prep_detected_brewer_label = Some(brewer.label.clone());
+            self.prep_detected_brewer_weight_g = Some(eff);
+            self.prep_detected_brewer_source = Some("pair_match".into());
+        }
     }
 
     fn reset_disturbance_state(&mut self, clean_weight_g: f64, now_ms: Option<f64>) {
@@ -1482,6 +1712,9 @@ impl LiveSession {
             prep_dose_captured: self.prep_dose_captured,
             prep_captured_dose_g: self.prep_captured_dose_g,
             prep_grounds_auto_tared_g: self.prep_grounds_auto_tared_g,
+            prep_detected_brewer_label: self.prep_detected_brewer_label.clone(),
+            prep_detected_brewer_weight_g: self.prep_detected_brewer_weight_g,
+            prep_detected_brewer_source: self.prep_detected_brewer_source.clone(),
             prep_auto_arm_progress: round_tenth(self.prep_auto_arm_progress * 10.0) / 10.0,
             pause_auto_save_sec: self.pause_auto_save_sec,
         }
@@ -1759,11 +1992,15 @@ impl PourOverSessionManager {
                 prep_captured_dose_g: None,
                 prep_grounds_added_after_arm: false,
                 prep_grounds_auto_tared_g: None,
+                prep_detected_brewer_label: None,
+                prep_detected_brewer_weight_g: None,
+                prep_detected_brewer_source: None,
                 prep_pending_dose_g: None,
                 prep_auto_arm_progress: 0.0,
                 prep_auto_arm_suppressed: false,
                 prep_suppressed_raw_g: None,
                 ready_lift_since_ms: None,
+                ready_negative_stability: StabilityWindow::default(),
                 yield_lift_since_ms: None,
                 last_activity_ms: None,
                 last_activity_weight_g: initial_raw_weight_g,
@@ -2292,13 +2529,13 @@ impl PourOverSessionManager {
 
                 let upper_dose_bound =
                     (session.prep_target_dose_g * PREP_COFFEE_MAX_RATIO).max(PREP_SUSPICIOUS_MIN_G);
-                let matches_known_brewer = session.brewer_weight_g >= 30.0
-                    && (coffee_g - session.brewer_weight_g).abs() <= PREP_KNOWN_BREWER_TOLERANCE_G
-                    && coffee_g > session.prep_target_dose_g * PREP_COFFEE_MAX_RATIO;
+                let matches_known_brewer = coffee_g >= 30.0
+                    && coffee_g > session.prep_target_dose_g * PREP_COFFEE_MAX_RATIO
+                    && session.matches_known_brewer_or_cluster(&equipment_snapshot, coffee_g);
 
                 if coffee_g > PREP_HARDWARE_MAX_DOSE_G || matches_known_brewer {
                     // Heavy hardware (>60g) or known brewer weight placed on top of server:
-                    // wait 0.6s steady, then auto-re-zero baseline right back to ADD COFFEE.
+                    // wait 0.6s steady, identify/measure the dripper, then re-zero to ADD COFFEE.
                     session.prep_suspicious_hardware = false;
                     session.prep_auto_arm_progress = 0.0;
                     session.prep_pending_dose_g = None;
@@ -2310,6 +2547,12 @@ impl PourOverSessionManager {
                         PREP_RIG_STABLE_RANGE_G,
                         PREP_RIG_STABLE_MS,
                     ) {
+                        let added_hardware_g = round_tenth((raw_weight_g - base).max(0.0));
+                        session.detect_sequential_brewer(
+                            &equipment_snapshot,
+                            added_hardware_g,
+                            base,
+                        );
                         session.prep_baseline_raw_g = Some(raw_weight_g);
                         session.prep_coffee_g = Some(0.0);
                         if session.stage == "weigh_coffee" {
@@ -2422,6 +2665,8 @@ impl PourOverSessionManager {
                     if settled {
                         session.prep_baseline_raw_g = Some(raw_weight_g);
                         session.prep_coffee_g = Some(0.0);
+                        session
+                            .try_unique_vessel_brewer_pair_match(&equipment_snapshot, raw_weight_g);
                         session.stability.reset();
                     }
                 } else {
@@ -2666,6 +2911,7 @@ impl PourOverSessionManager {
                 // Returned after a quick shake-to-level -> re-anchor baseline cleanly
                 // without triggering a phantom pour!
                 session.ready_lift_since_ms = None;
+                session.ready_negative_stability.reset();
                 session.water_baseline_raw_g = Some(raw_weight_g);
                 session.last_valid_load_raw_g = Some(raw_weight_g);
                 session.reset_disturbance_state(0.0, Some(now));
@@ -2673,6 +2919,40 @@ impl PourOverSessionManager {
                 session.detector.reset();
                 session.weight_g = 0.0;
                 session.flow_gps = 0.0;
+                Some(session.snapshot())
+            } else if session.stage == "ready"
+                && session.brew_start_ms.is_none()
+                && (-LIFT_DROP_THRESHOLD_G..=-READY_NEGATIVE_REZERO_MIN_G).contains(&signed_water_g)
+            {
+                // Swapping to a 3..20g lighter vessel while armed in Ready before pouring:
+                // once steady for 600ms, re-zero baseline downward so Pour 1 keeps every gram.
+                session.detector.reset();
+                session.weight_g = 0.0;
+                session.flow_gps = 0.0;
+                if session.ready_negative_stability.update(
+                    now,
+                    raw_weight_g,
+                    PREP_RIG_STABLE_RANGE_G,
+                    PREP_RIG_STABLE_MS,
+                ) {
+                    session.water_baseline_raw_g = Some(raw_weight_g);
+                    session.last_valid_load_raw_g = Some(raw_weight_g);
+                    if session.brewer_weight_g > 0.0 && raw_weight_g > session.brewer_weight_g {
+                        let est_server_g = round_tenth(
+                            (raw_weight_g - session.brewer_weight_g - session.dose_g).max(0.0),
+                        );
+                        if est_server_g > 10.0 {
+                            session.server_weight_g = Some(est_server_g);
+                            if let Some(vessel) = equipment_snapshot.match_vessel(est_server_g) {
+                                session.vessel_id = Some(vessel.id.clone());
+                                session.vessel_name = Some(vessel.name.clone());
+                            }
+                        }
+                    }
+                    session.reset_disturbance_state(0.0, Some(now));
+                    session.flow_estimator.reanchor(now, 0.0);
+                    session.ready_negative_stability.reset();
+                }
                 Some(session.snapshot())
             } else if session.brew_start_ms.is_some()
                 && (signed_water_g
@@ -2869,9 +3149,16 @@ impl PourOverSessionManager {
                             && session.brew_start_ms.is_none()
                             && weight_g >= PREP_READY_HARDWARE_ADD_MIN_G
                         {
+                            let prev_base_raw_g = session.water_baseline_raw_g.unwrap_or(0.0);
+                            session.detect_sequential_brewer(
+                                &equipment_snapshot,
+                                round_tenth(weight_g),
+                                prev_base_raw_g,
+                            );
                             session.water_baseline_raw_g = Some(raw_weight_g);
                             session.last_valid_load_raw_g = Some(raw_weight_g);
-                            if session.brewer_weight_g > 0.0
+                            if session.server_weight_g.is_none()
+                                && session.brewer_weight_g > 0.0
                                 && raw_weight_g > session.brewer_weight_g
                             {
                                 let est_server_g = round_tenth(
@@ -3072,6 +3359,9 @@ impl PourOverSessionManager {
                         if session.prep_grounds_added_after_arm {
                             session.prep_grounds_auto_tared_g = None;
                         }
+                        session.prep_detected_brewer_label = None;
+                        session.prep_detected_brewer_weight_g = None;
+                        session.prep_detected_brewer_source = None;
                         if session.brew_start_ms.is_none() {
                             session.brew_start_ms = Some(start_sample.time_ms);
                             session.started_at_iso = iso_now();

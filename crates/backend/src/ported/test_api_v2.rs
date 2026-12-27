@@ -346,6 +346,7 @@ async fn pour_over_session_handles_zero_click_rig_dose_scaling_pouring_and_bever
                 is_default: true,
                 weight_source: "measured".into(),
                 is_estimate: false,
+                weight_clusters: Vec::new(),
             }],
             vessels: vec![SyncedVessel {
                 id: "vessel-range".into(),
@@ -748,6 +749,7 @@ async fn pour_over_short_bump_never_auto_finishes_as_one_second_brew() {
                 is_default: true,
                 weight_source: "measured".into(),
                 is_estimate: false,
+                weight_clusters: Vec::new(),
             }],
             vessels: Vec::new(),
             default_brewer_id: Some("brewer-v60".into()),
@@ -827,6 +829,7 @@ async fn pour_over_ignores_mid_brew_shake_swirl_and_pre_lift_grab() {
                 is_default: true,
                 weight_source: "measured".into(),
                 is_estimate: false,
+                weight_clusters: Vec::new(),
             }],
             vessels: Vec::new(),
             default_brewer_id: Some("brewer-v60".into()),
@@ -979,6 +982,7 @@ async fn pour_over_captures_bean_first_dose_and_auto_arms_on_rig_placement() {
                 is_default: true,
                 weight_source: "measured".into(),
                 is_estimate: false,
+                weight_clusters: Vec::new(),
             }],
             vessels: vec![SyncedVessel {
                 id: "vessel-1".into(),
@@ -1085,6 +1089,7 @@ async fn pour_over_unified_setup_handles_rinse_plastic_brewer_two_scoop_and_auto
                 is_default: true,
                 weight_source: "measured".into(),
                 is_estimate: false,
+                weight_clusters: Vec::new(),
             }],
             vessels: Vec::new(),
             default_brewer_id: Some("plastic-v60".into()),
@@ -1183,6 +1188,8 @@ async fn pour_over_unified_setup_handles_rinse_plastic_brewer_two_scoop_and_auto
 
     // --- Scenario 4: Uncalibrated lightweight plastic brewer (48g) flags amber prompt ---
     let _ = call(&app, Method::POST, "/api/v2/pour-over/session/abort", "").await;
+    app.pour_over_session
+        .update_equipment(PourOverEquipmentContext::default());
     let started_uncal = call(
         &app,
         Method::POST,
@@ -1399,6 +1406,7 @@ async fn pour_over_resumes_after_switch_lever_dip_and_immediate_large_second_pou
                 is_default: true,
                 weight_source: "measured".into(),
                 is_estimate: false,
+                weight_clusters: Vec::new(),
             }],
             vessels: Vec::new(),
             default_brewer_id: Some("brewer-switch".into()),
@@ -1562,4 +1570,169 @@ async fn pour_over_recovers_from_mid_pour_bump_and_never_tares_fast_bloom() {
         "live flow must recover while pouring continues, got {} g/s",
         mid_pour.flow_gps
     );
+}
+
+#[tokio::test]
+async fn pour_over_autodetects_brewer_material_clusters_and_rezeros_ready() {
+    use crate::pour_over_session::{
+        PourOverEquipmentContext, SyncedBrewer, SyncedBrewerWeightCluster, SyncedVessel,
+    };
+
+    let (_dir, app) = app();
+    app.pour_over_session
+        .update_equipment(PourOverEquipmentContext {
+            brewers: vec![
+                SyncedBrewer {
+                    id: "b-v60".into(),
+                    variant_id: Some("var-v60-02".into()),
+                    label: "Hario V60 02".into(),
+                    weight_g: 113.0,
+                    wet_filter_offset_g: 0.0,
+                    effective_weight_g: 113.0,
+                    is_default: true,
+                    weight_source: "measured".into(),
+                    is_estimate: false,
+                    weight_clusters: vec![
+                        SyncedBrewerWeightCluster {
+                            weight_g: 113.0,
+                            min_g: 91.0,
+                            max_g: 135.0,
+                            sample_count: 15,
+                            user_count: 6,
+                        },
+                        SyncedBrewerWeightCluster {
+                            weight_g: 382.0,
+                            min_g: 378.0,
+                            max_g: 395.0,
+                            sample_count: 18,
+                            user_count: 5,
+                        },
+                    ],
+                },
+                SyncedBrewer {
+                    id: "b-origami".into(),
+                    variant_id: Some("var-origami".into()),
+                    label: "Origami Ceramic".into(),
+                    weight_g: 307.0,
+                    wet_filter_offset_g: 0.0,
+                    effective_weight_g: 307.0,
+                    is_default: false,
+                    weight_source: "measured".into(),
+                    is_estimate: false,
+                    weight_clusters: Vec::new(),
+                },
+            ],
+            vessels: vec![
+                SyncedVessel {
+                    id: "v-server".into(),
+                    name: "Server".into(),
+                    weight_g: 157.0,
+                    sample_count: 5,
+                    auto_learned: true,
+                },
+                SyncedVessel {
+                    id: "v-mug".into(),
+                    name: "Big Mug".into(),
+                    weight_g: 327.0,
+                    sample_count: 5,
+                    auto_learned: true,
+                },
+            ],
+            default_brewer_id: Some("b-v60".into()),
+            updated_at: None,
+        });
+
+    // 1. Sequential saved brewer switch: Mug (327g) -> Origami (+307g -> 634g)
+    let _ = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 15.0 }).to_string(),
+    )
+    .await;
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1_000.0), 327.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1_700.0), 327.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(2_500.0), 634.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(3_200.0), 634.0, 0.0);
+    let detected = app.pour_over_session.snapshot();
+    assert_eq!(detected.brewer_id.as_deref(), Some("b-origami"));
+    assert_eq!(detected.brewer_weight_g, 307.0);
+    assert_eq!(
+        detected.prep_detected_brewer_source.as_deref(),
+        Some("saved")
+    );
+
+    // 2. Community cluster switch: Cup (200g) -> Ceramic V60 (+384g -> 584g)
+    let _ = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 15.0, "brewerId": "b-v60" }).to_string(),
+    )
+    .await;
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(10_000.0), 200.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(10_700.0), 200.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(11_500.0), 584.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(12_200.0), 584.0, 0.0);
+    let comm = app.pour_over_session.snapshot();
+    assert_eq!(comm.brewer_label.as_deref(), Some("Hario V60 02"));
+    assert_eq!(comm.brewer_weight_g, 384.0);
+    assert_eq!(
+        comm.prep_detected_brewer_source.as_deref(),
+        Some("community")
+    );
+
+    // 3. Unique (Vessel + Brewer) pair match (634g = 327 + 307)
+    let _ = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 15.0 }).to_string(),
+    )
+    .await;
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(20_000.0), 634.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(20_700.0), 634.0, 0.0);
+    let pair = app.pour_over_session.snapshot();
+    assert_eq!(pair.brewer_id.as_deref(), Some("b-origami"));
+    assert_eq!(
+        pair.prep_detected_brewer_source.as_deref(),
+        Some("pair_match")
+    );
+
+    // 4. Lighter vessel swap (-12g) in Ready re-zeros cleanly downward
+    let _ = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "armReady": true }).to_string(),
+    )
+    .await;
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(22_000.0), 622.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(22_700.0), 622.0, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().weight_g, 0.0);
+    for i in 1..=10 {
+        app.pour_over_session.tick_scale_frame(
+            &app,
+            Some(23_000.0 + (i as f64) * 250.0),
+            622.0 + (i as f64) * 2.0,
+            8.0,
+        );
+    }
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(25_750.0), 644.0, 8.0);
+    let pouring = app.pour_over_session.snapshot();
+    assert_eq!(pouring.stage, "pouring");
+    assert_eq!(pouring.weight_g, 22.0);
 }

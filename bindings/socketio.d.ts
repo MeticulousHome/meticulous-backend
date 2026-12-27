@@ -96,6 +96,9 @@ export interface PourOverLiveState {
   prepDoseCaptured: boolean;
   prepCapturedDoseG: number | null;
   prepGroundsAutoTaredG: number | null;
+  prepDetectedBrewerLabel: string | null;
+  prepDetectedBrewerWeightG: number | null;
+  prepDetectedBrewerSource: string | null;
   prepAutoArmProgress: number;
   pauseAutoSaveSec: number | null;
 }
