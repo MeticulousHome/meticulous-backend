@@ -1180,6 +1180,7 @@ struct LiveSession {
     prep_dose_captured: bool,
     prep_captured_dose_g: Option<f64>,
     prep_grounds_added_after_arm: bool,
+    prep_grounds_cumulative_g: f64,
     prep_grounds_auto_tared_g: Option<f64>,
     prep_detected_brewer_label: Option<String>,
     prep_detected_brewer_weight_g: Option<f64>,
@@ -1190,6 +1191,7 @@ struct LiveSession {
     prep_suppressed_raw_g: Option<f64>,
     ready_lift_since_ms: Option<f64>,
     ready_negative_stability: StabilityWindow,
+    ready_grounds_stability: StabilityWindow,
     yield_lift_since_ms: Option<f64>,
     last_activity_ms: Option<f64>,
     last_activity_weight_g: f64,
@@ -1271,25 +1273,54 @@ impl LiveSession {
         }
     }
 
-    fn is_grounds_addition_match(&self, added_g: f64) -> bool {
-        if !self.prep_dose_captured || self.prep_grounds_added_after_arm || !self.pours.is_empty() {
-            return false;
+    fn grounds_addition_max_g(&self) -> Option<(f64, f64)> {
+        if self.prep_grounds_added_after_arm || !self.pours.is_empty() {
+            return None;
         }
-        let Some(expected) = self.prep_captured_dose_g else {
+        let expected = self.prep_captured_dose_g.unwrap_or(self.dose_g);
+        if !expected.is_finite() || expected < 5.0 {
+            return None;
+        }
+        let tol = (expected * 0.20).max(2.5);
+        let mut max_g = (expected + tol).min(expected * 1.35);
+        if let Some(first_target) = self.pour_targets.first() {
+            let cap =
+                first_target.stop_weight_g * if self.prep_dose_captured { 0.60 } else { 0.55 };
+            max_g = max_g.min(cap);
+        }
+        if max_g < 4.0 {
+            return None;
+        }
+        Some((expected, max_g))
+    }
+
+    fn is_grounds_addition_candidate(&self, added_g: f64) -> bool {
+        let Some((_, max_g)) = self.grounds_addition_max_g() else {
             return false;
         };
-        let tol = (expected * 0.15).max(2.0);
-        let min_g = (expected - tol).max(4.0);
-        let max_g = expected + tol;
-        if added_g < min_g || added_g > max_g {
+        added_g >= 0.5 && (self.prep_grounds_cumulative_g + added_g) <= max_g
+    }
+
+    fn is_grounds_addition_match(&self, added_g: f64) -> bool {
+        let Some((expected, max_g)) = self.grounds_addition_max_g() else {
+            return false;
+        };
+        let total_g = self.prep_grounds_cumulative_g + added_g;
+        if total_g > max_g {
             return false;
         }
-        if let Some(first_target) = self.pour_targets.first()
-            && added_g >= first_target.stop_weight_g * 0.70
-        {
-            return false;
+        if self.prep_dose_captured {
+            // Bean-first mode: we KNOW grounds still need to be added, so accept both a full
+            // single fast dump (~15g) AND split/partial taps (e.g. 8.8g + 6.3g = 15.1g).
+            added_g >= 2.0
+        } else {
+            // Even when beans were weighed before entering Pour Over, a fast initial dump
+            // landing right on the recipe dose (±20%, >=5g, <55% of Pour 1 target) is grounds,
+            // never a finished Bloom pour.
+            let tol = (expected * 0.20).max(2.5);
+            let min_g = (expected - tol).max(5.0);
+            self.prep_grounds_cumulative_g == 0.0 && added_g >= min_g
         }
-        true
     }
 
     fn auto_tare_grounds_addition(
@@ -1299,15 +1330,23 @@ impl LiveSession {
         added_g: f64,
         now: f64,
     ) {
-        let delivered_g = round_tenth(added_g.clamp(5.0, PREP_HARDWARE_MAX_DOSE_G));
-        self.prep_grounds_added_after_arm = true;
-        self.prep_grounds_auto_tared_g = Some(delivered_g);
+        let cumulative_g = round_tenth(
+            (self.prep_grounds_cumulative_g + added_g.max(0.0))
+                .clamp(2.0, PREP_HARDWARE_MAX_DOSE_G),
+        );
+        self.prep_grounds_cumulative_g = cumulative_g;
+        let expected = self.prep_captured_dose_g.unwrap_or(self.dose_g);
+        let tol = (expected * 0.20).max(2.5);
+        if !self.prep_dose_captured || cumulative_g >= (expected - tol).max(4.0) {
+            self.prep_grounds_added_after_arm = true;
+        }
+        self.prep_grounds_auto_tared_g = Some(cumulative_g);
         if let Some(captured) = self.prep_captured_dose_g
-            && (delivered_g - captured).abs() <= 1.5
+            && (cumulative_g - captured).abs() <= 1.5
         {
-            self.prep_captured_dose_g = Some(delivered_g);
-            self.prep_target_dose_g = delivered_g;
-            self.apply_scaled_dose(delivered_g);
+            self.prep_captured_dose_g = Some(cumulative_g);
+            self.prep_target_dose_g = cumulative_g;
+            self.apply_scaled_dose(cumulative_g);
         }
         if self.brewer_weight_g > 0.0 && raw_weight_g > self.brewer_weight_g {
             let est_server_g =
@@ -1340,6 +1379,7 @@ impl LiveSession {
         self.flow_estimator.reanchor(now, 0.0);
         self.detector.reset();
         self.stability.reset();
+        self.ready_grounds_stability.reset();
     }
 
     fn lock_captured_dose(&mut self, dose_g: f64) {
@@ -1347,6 +1387,7 @@ impl LiveSession {
         self.prep_dose_captured = true;
         self.prep_captured_dose_g = Some(rounded);
         self.prep_grounds_added_after_arm = false;
+        self.prep_grounds_cumulative_g = 0.0;
         self.prep_grounds_auto_tared_g = None;
         self.prep_pending_dose_g = None;
         self.prep_target_dose_g = rounded;
@@ -1364,6 +1405,8 @@ impl LiveSession {
         }
         self.prep_pending_dose_g = None;
         self.prep_suspicious_hardware = false;
+        self.prep_grounds_added_after_arm = false;
+        self.prep_grounds_cumulative_g = 0.0;
         self.prep_grounds_auto_tared_g = None;
         self.prep_detected_brewer_label = None;
         self.prep_detected_brewer_weight_g = None;
@@ -1374,6 +1417,7 @@ impl LiveSession {
         self.prep_bean_capture_stability.reset();
         self.prep_captured_rig_stability.reset();
         self.ready_negative_stability.reset();
+        self.ready_grounds_stability.reset();
     }
 
     fn matches_known_brewer_or_cluster(
@@ -2021,6 +2065,7 @@ impl PourOverSessionManager {
                 prep_dose_captured: false,
                 prep_captured_dose_g: None,
                 prep_grounds_added_after_arm: false,
+                prep_grounds_cumulative_g: 0.0,
                 prep_grounds_auto_tared_g: None,
                 prep_detected_brewer_label: None,
                 prep_detected_brewer_weight_g: None,
@@ -2031,6 +2076,7 @@ impl PourOverSessionManager {
                 prep_suppressed_raw_g: None,
                 ready_lift_since_ms: None,
                 ready_negative_stability: StabilityWindow::default(),
+                ready_grounds_stability: StabilityWindow::default(),
                 yield_lift_since_ms: None,
                 last_activity_ms: None,
                 last_activity_weight_g: initial_raw_weight_g,
@@ -2938,16 +2984,29 @@ impl PourOverSessionManager {
                 && session.ready_lift_since_ms.is_some()
             {
                 // Returned after a quick shake-to-level -> re-anchor baseline cleanly
-                // without triggering a phantom pour!
+                // without triggering a phantom pour! If grounds landed during the shake,
+                // record them so any remaining tail still auto-tares as grounds.
                 session.ready_lift_since_ms = None;
                 session.ready_negative_stability.reset();
-                session.water_baseline_raw_g = Some(raw_weight_g);
-                session.last_valid_load_raw_g = Some(raw_weight_g);
-                session.reset_disturbance_state(0.0, Some(now));
-                session.flow_estimator.reanchor(now, 0.0);
-                session.detector.reset();
-                session.weight_g = 0.0;
-                session.flow_gps = 0.0;
+                let delta_from_prev_base = round_tenth((raw_weight_g - water_base).max(0.0));
+                if delta_from_prev_base >= 2.0
+                    && session.is_grounds_addition_match(delta_from_prev_base)
+                {
+                    session.auto_tare_grounds_addition(
+                        &equipment_snapshot,
+                        raw_weight_g,
+                        delta_from_prev_base,
+                        now,
+                    );
+                } else {
+                    session.water_baseline_raw_g = Some(raw_weight_g);
+                    session.last_valid_load_raw_g = Some(raw_weight_g);
+                    session.reset_disturbance_state(0.0, Some(now));
+                    session.flow_estimator.reanchor(now, 0.0);
+                    session.detector.reset();
+                    session.weight_g = 0.0;
+                    session.flow_gps = 0.0;
+                }
                 Some(session.snapshot())
             } else if session.stage == "ready"
                 && session.brew_start_ms.is_none()
@@ -3140,11 +3199,18 @@ impl PourOverSessionManager {
                     // Also detect seamless resumption of clean pouring out of a brief swirl
                     // or bump using the local rise rate (not total jump / 0.1 s), without
                     // requiring a full 450 ms flat pause first.
-                    let resumed_pouring = session.disturbance_rise.update(
-                        now,
-                        weight_g,
-                        session.disturbance_pre_weight_g + 0.5,
-                    );
+                    // While still in `ready` expecting grounds, hold off on `resumed_pouring`
+                    // as long as weight stays inside the expected coffee dose band so a fast
+                    // single-shot 15g grounds dump settles and auto-tares instead of starting Pour 1.
+                    let awaiting_grounds_settle = session.stage == "ready"
+                        && session.brew_start_ms.is_none()
+                        && session.is_grounds_addition_candidate(weight_g);
+                    let resumed_pouring = !awaiting_grounds_settle
+                        && session.disturbance_rise.update(
+                            now,
+                            weight_g,
+                            session.disturbance_pre_weight_g + 0.5,
+                        );
 
                     if settled || resumed_pouring {
                         let disturbance_dur_s =
@@ -3326,6 +3392,31 @@ impl PourOverSessionManager {
                 session.weight_g = weight_g;
                 session.flow_gps = smoothed_flow;
                 session.last_valid_load_raw_g = Some(raw_weight_g);
+
+                // Direct settled grounds catch in `ready`: covers fast 1-2 frame dumps
+                // (e.g. +8.8g or +15g below SHAKE_MAX_STEP_GPS and below 3-sample PourStart)
+                // that sit flat without triggering either disturbance_active or PourStart.
+                if session.stage == "ready"
+                    && session.brew_start_ms.is_none()
+                    && session.is_grounds_addition_match(weight_g)
+                {
+                    if session.ready_grounds_stability.update(
+                        now,
+                        raw_weight_g,
+                        PREP_RIG_STABLE_RANGE_G,
+                        SHAKE_SETTLE_MS,
+                    ) {
+                        session.auto_tare_grounds_addition(
+                            &equipment_snapshot,
+                            raw_weight_g,
+                            weight_g,
+                            now,
+                        );
+                        return (Some(session.snapshot()), auto_record);
+                    }
+                } else {
+                    session.ready_grounds_stability.reset();
+                }
 
                 if let Some(start_ms) = session.brew_start_ms {
                     session.elapsed_ms = (now - start_ms).clamp(0.0, MAX_BREW_DURATION_MS);

@@ -1064,6 +1064,70 @@ async fn pour_over_captures_bean_first_dose_and_auto_arms_on_rig_placement() {
     assert_eq!(after_grounds.elapsed_ms, 0.0);
     assert!(after_grounds.pours.is_empty());
     assert_eq!(after_grounds.prep_grounds_auto_tared_g, Some(15.2));
+
+    // 5. Fast single-shot 15g grounds dump (>35 g/s impulse) AND split/two-part dump
+    //    (8.8g + 6.3g, matching real-world quick pour) must BOTH auto-tare cleanly
+    //    back to Ready (0.0g, 0 pours) instead of recording a phantom 6.3g Pour 1!
+    let _ = call(&app, Method::POST, "/api/v2/pour-over/session/abort", "").await;
+    let started_fast = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "free_pour", "doseG": 15.0, "brewerId": "variant-v60-01" }).to_string(),
+    )
+    .await;
+    assert_eq!(started_fast.status_code(), 200);
+    // Weigh 15.0g beans in 45g dosing cup and lift -> locks prep_dose_captured = true
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(30_000.0), 45.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(30_700.0), 45.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(31_000.0), 60.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(32_200.0), 60.0, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(32_500.0), 0.0, 0.0);
+    assert!(app.pour_over_session.snapshot().prep_dose_captured);
+
+    // Place empty Server + V60 01 (173.7g) -> arms Ready
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(35_000.0), 173.7, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(36_300.0), 173.7, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().stage, "ready");
+
+    // Fast two-part grounds dump: +8.8g impulse (182.5g) then +6.3g tail (188.8g) -> 15.1g total!
+    for (t, w, f) in [
+        (37_000.0, 182.5, 42.0),
+        (37_250.0, 182.5, 0.0),
+        (37_600.0, 182.5, 0.0),
+        (38_000.0, 185.5, 12.0),
+        (38_300.0, 188.8, 10.0),
+        (38_600.0, 188.8, 0.0),
+        (39_100.0, 188.8, 0.0),
+        (40_200.0, 188.8, 0.0),
+    ] {
+        app.pour_over_session.tick_scale_frame(&app, Some(t), w, f);
+    }
+    let after_fast_grounds = app.pour_over_session.snapshot();
+    assert_eq!(after_fast_grounds.stage, "ready");
+    assert_eq!(after_fast_grounds.weight_g, 0.0);
+    assert_eq!(after_fast_grounds.elapsed_ms, 0.0);
+    assert!(after_fast_grounds.pours.is_empty());
+    assert_eq!(after_fast_grounds.prep_grounds_auto_tared_g, Some(15.1));
+
+    // Real 45g Bloom water starts Pour 1 cleanly at 0g!
+    for i in 1..=20 {
+        let t = 42_000.0 + i as f64 * 250.0;
+        let w = 188.8 + i as f64 * 2.25;
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), w, 9.0);
+    }
+    let bloom = app.pour_over_session.snapshot();
+    assert_eq!(bloom.stage, "pouring");
+    assert_eq!(bloom.active_pour_number, Some(1));
+    assert!((bloom.weight_g - 45.0).abs() <= 1.0);
 }
 
 /// Scenario tests for unified Setup + Add Coffee auto-arm:
