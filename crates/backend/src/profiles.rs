@@ -201,6 +201,8 @@ struct State {
     known: HashMap<String, Value>,
     changes: Vec<Value>,
     default_images: Vec<String>,
+    /// The artwork of the template catalog served, by file name.
+    template_images: Vec<String>,
     accent_colors: Map<String, Value>,
     known_images: Vec<String>,
     hover: Hover,
@@ -246,10 +248,14 @@ impl ProfileManager {
         }
         self.refresh_image_list();
         app.simple_profile.load();
+        app.templates.activate(app);
         self.refresh_profile_list(app);
         self.ensure_manual_mode_profile(app);
+        let first_seeded = self.seed_new_machine(app);
         self.delete_unused_images();
-        if let Some(Value::Object(last)) = self.last_profile()
+        if let Some(id) = first_seeded {
+            self.state.lock().hover = Hover::new(&id, "focus", "backend");
+        } else if let Some(Value::Object(last)) = self.last_profile()
             && let Some(profile) = last.get("profile")
         {
             let id = profile
@@ -813,7 +819,7 @@ impl ProfileManager {
     /// `_delete_unused_images`.
     pub fn delete_unused_images(&self) {
         tracing::info!("Garbage collecting unused images");
-        let (referenced, known, defaults) = {
+        let (referenced, known, defaults, templates) = {
             let state = self.state.lock();
             let referenced: HashSet<String> = state
                 .known
@@ -825,10 +831,11 @@ impl ProfileManager {
                 referenced,
                 state.known_images.clone(),
                 state.default_images.clone(),
+                state.template_images.clone(),
             )
         };
         for name in known {
-            if defaults.contains(&name) || referenced.contains(&name) {
+            if defaults.contains(&name) || templates.contains(&name) || referenced.contains(&name) {
                 continue;
             }
             match std::fs::remove_file(self.images_dir.join(&name)) {
@@ -837,6 +844,12 @@ impl ProfileManager {
             }
         }
         self.refresh_image_list();
+    }
+
+    /// The images of the templates offered in `/profile/defaults`: kept by
+    /// `delete_unused_images` though no saved profile uses them.
+    pub fn protect_template_images(&self, names: Vec<String>) {
+        self.state.lock().template_images = names;
     }
 
     pub fn default_images(&self) -> Vec<String> {
@@ -935,6 +948,64 @@ impl ProfileManager {
                 false
             }
         }
+    }
+
+    /// Give a new machine the profiles its carousel starts with, the
+    /// templates marked `seed` in the catalog ([`TemplateCatalog::seeds`]),
+    /// under their own ids and in their order. Returns the id of the first,
+    /// the one the Dial opens on.
+    ///
+    /// It happens once: from then on they are the user's, and one the user
+    /// deletes stays deleted. A machine is new while it has no profile of its
+    /// own and never loaded one. Any other is only marked, whether its
+    /// carousel has profiles or its user emptied it. A factory reset wipes the
+    /// mark with the rest and makes the machine new again.
+    ///
+    /// [`TemplateCatalog::seeds`]: crate::template_catalog::TemplateCatalog::seeds
+    fn seed_new_machine(&self, app: &App) -> Option<String> {
+        let seeded = self.config.get(keys::PROFILES, keys::PROFILES_SEEDED);
+        if seeded == Value::Bool(true) {
+            return None;
+        }
+        let id_of = |profile: &Value| profile["id"].as_str().unwrap_or_default().to_string();
+        let seeds = app.templates.seeds(app);
+        // A power cut may have left some of them saved and not the mark: those
+        // do not make it a used machine, and the rest are still to be saved.
+        let has_own_profiles = self.state.lock().known.values().any(|known| {
+            known["manual"] != Value::Bool(true) && !seeds.iter().any(|s| id_of(s) == id_of(known))
+        });
+        if has_own_profiles || self.has_loaded_a_profile() {
+            self.config
+                .set_and_save(keys::PROFILES, keys::PROFILES_SEEDED, json!(true));
+            return None;
+        }
+        let first = id_of(seeds.first()?);
+        for profile in seeds {
+            let (id, name) = (id_of(&profile), profile["name"].clone());
+            if self.state.lock().known.contains_key(&id) {
+                continue;
+            }
+            match self.save_profile(app, profile, true, None, false) {
+                Ok(_) => tracing::info!("Seeded profile {id} ({name}) on a new machine"),
+                Err(error) => {
+                    // Best effort, like the Manual mode profile. Without the
+                    // mark, the next start tries again.
+                    tracing::error!("Failed to seed profile {id} ({name}): {error}");
+                    return None;
+                }
+            }
+        }
+        self.config
+            .set_and_save(keys::PROFILES, keys::PROFILES_SEEDED, json!(true));
+        Some(first)
+    }
+
+    /// Whether somebody ever loaded a profile here. The production line runs
+    /// its test shots as legacy JSON, which leave [`legacy_dummy_profile`] as
+    /// the last profile: that is not use.
+    fn has_loaded_a_profile(&self) -> bool {
+        self.last_profile()
+            .is_some_and(|last| last["profile"]["id"] != legacy_dummy_profile()["id"])
     }
 
     pub fn known_count(&self) -> usize {

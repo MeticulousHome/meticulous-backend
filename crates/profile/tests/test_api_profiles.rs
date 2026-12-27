@@ -191,10 +191,9 @@ fn loading_a_profile_body_with_an_undefined_variable_is_rejected() {
     );
 }
 
-/// `test_limited_access_loads_the_bundled_simple_profile_by_id`: the bytes
-/// streamed for the bundled profile.
+/// The bytes streamed for the bundled profile.
 #[test]
-fn limited_access_streams_the_bundled_simple_profile() {
+fn the_bundled_simple_profile_streams_as_the_firmware_reads_it() {
     let profile = simple_profile();
     assert_eq!(
         expected_serial_writes(&sent(&profile).expect("loads")),

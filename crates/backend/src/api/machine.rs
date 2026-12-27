@@ -1,5 +1,5 @@
-//! `api/machine.py`: unlocking a limited-access machine, the backlight, the
-//! factory reset, the OS update status and the system clock.
+//! `api/machine.py`: the backlight, the factory reset, the OS update status
+//! and the system clock.
 //!
 //! `GET /machine` (`MachineInfoHandler`) belongs here too; it is added with
 //! the machine runtime it reads.
@@ -9,17 +9,15 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::api::{local_only, redact_ip};
+use crate::api::local_only;
 use crate::app::App;
 use crate::config::keys;
 use crate::http::{Kind, Reply, Request, Route};
-use crate::limited_access;
 
 pub fn routes() -> Vec<Route> {
     let m = "api.machine";
     vec![
         Route::new("/machine", Kind::Base, m, "MachineInfoHandler").get(info),
-        Route::new("/machine/unlock", Kind::Base, m, "MachineUnlockHandler").post(unlock),
         Route::new(
             "/machine/backlight",
             Kind::Base,
@@ -75,64 +73,6 @@ fn cleanup_with(root: &Path, remove: impl Fn(&Path, bool) -> std::io::Result<()>
                 path.display()
             );
         }
-    }
-}
-
-fn invalid_body() -> Reply {
-    Reply::base().status(400).json(json!({
-        "status": "error",
-        "error": "body must be {\"code\": string}",
-        "data": {"code": "INVALID_BODY"},
-    }))
-}
-
-/// `MachineUnlockHandler.post`.
-async fn unlock(app: Arc<App>, req: Request) -> Reply {
-    let body = if req.body.is_empty() {
-        Value::Null
-    } else {
-        req.json().unwrap_or(Value::Null)
-    };
-    let code = body.get("code").cloned().unwrap_or(Value::Null);
-    let Some(text) = code.as_str() else {
-        return invalid_body();
-    };
-    if crate::ota::py_strip(text).is_empty() {
-        return invalid_body();
-    }
-    let throttle = &app.unlock_throttle;
-    let retry_after = throttle.retry_after(throttle.now());
-    if retry_after > 0 {
-        return Reply::base()
-            .status(429)
-            .with_header("Retry-After", retry_after.to_string())
-            .json(json!({
-                "status": "error",
-                "error": "too many failed attempts",
-                "data": {"code": "UNLOCK_THROTTLED", "retryAfterSeconds": retry_after},
-            }));
-    }
-    if !limited_access::validate_unlock_code(&app.config, &code) {
-        throttle.record_failure(throttle.now());
-        tracing::warn!("Rejected unlock code from {}", redact_ip(&req.remote_ip));
-        return Reply::base().status(403).json(json!({
-            "status": "error",
-            "error": "invalid unlock code",
-            "data": {"code": "INVALID_UNLOCK_CODE"},
-        }));
-    }
-    throttle.reset();
-    let unlocked = {
-        let app = app.clone();
-        tokio::task::spawn_blocking(move || limited_access::unlock(&app)).await
-    };
-    match unlocked {
-        Ok(channel) => Reply::base().json(json!({
-            "status": "ok",
-            "update_channel": channel,
-            "limited_access": false,
-        })),
-        Err(_) => Reply::error(Kind::Base, 500, &req),
     }
 }
 
@@ -220,6 +160,12 @@ async fn factory_reset(app: Arc<App>, req: Request) -> Reply {
     if app.emulated() {
         tracing::warn!("Factory reset only simluated in emulated mode");
         return Reply::base().json(json!({"status": "success", "message": "Emulated mode"}));
+    }
+    // First, while nothing is lost: without it the machine would stay on the
+    // production line's update channel for good.
+    if let Err(error) = app.ota.leave_production_line() {
+        tracing::error!("Could not record that the machine left the line: {error}");
+        return Reply::error(Kind::Base, 500, &req);
     }
     tracing::warn!("Performing factory reset");
     let rebooted = {
@@ -403,6 +349,115 @@ mod tests {
         // Only hidden entries survive (.device-identity, .dbmigrations).
         assert!(left.contains(&".device-identity".to_string()));
         assert!(left.iter().all(|name| name.starts_with('.')), "{left:?}");
+    }
+
+    /// A boot of the machine whose disk is `root`, on an image of `channel`
+    /// built at `time`: the user partition holds the settings, the updater
+    /// reads its channel from `/etc/hawkbit`.
+    fn boot_image(root: &Path, channel: &str, time: &str) -> Arc<App> {
+        let mut env = crate::env::Env::for_tests(root, crate::env::BackendMode::Fika);
+        env.paths.config_dir = env.paths.system.factory_reset_root.join("config");
+        let system = &env.paths.system;
+        for dir in [
+            &env.paths.config_dir,
+            &system.hawkbit_dir,
+            &root.join("opt"),
+        ] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        std::fs::write(&system.image_build_channel, format!("{channel}\n")).expect("channel");
+        let date = format!("Fri, 29 May 2026 {time} +0000\n");
+        std::fs::write(&system.image_build_date, date).expect("date");
+        let app = App::new_with_lookup(
+            env,
+            Arc::new(crate::logging::LogHooks::default()),
+            crate::sentry_reporting::Reporting::init(false),
+            |_| None,
+        );
+        fake_host(&app);
+        app.ota.init();
+        app
+    }
+
+    /// The channel in the settings, once the updater's file says the same.
+    fn follows(app: &App) -> String {
+        let hawkbit = &app.env.paths.system.hawkbit_dir;
+        let file = std::fs::read_to_string(hawkbit.join("channel")).expect("channel file");
+        let setting = app.config.get(keys::USER, keys::UPDATE_CHANNEL);
+        assert_eq!(setting, json!(file.trim()));
+        file.trim().to_string()
+    }
+
+    async fn reset(app: &Arc<App>) {
+        let uri = "/api/v1/machine/factory_reset?confirm=true";
+        let reply = call(app, http::Method::GET, uri, "").await;
+        assert_eq!(reply.status_code(), 200);
+        assert!(!app.env.paths.config_file().exists());
+    }
+
+    /// Regression: machines update themselves on the production line, or leave
+    /// it on the line's channel and never get a stable release: there is no
+    /// unlock code to take them off it any more.
+    /// Expected: `factory` on every boot of a factory image until the factory
+    /// reset that ends the line, `stable` from then on: even when something
+    /// saves the settings before the reboot, after a later reset, and when the
+    /// machine goes back to that image from an update (the rear button). A
+    /// channel the user picks is kept, and a reset on any other
+    /// image leaves it on that image's channel.
+    /// Catches: the reset not recorded, recorded where the reset wipes it, or
+    /// a factory image sent to `stable` on its first boot.
+    #[tokio::test]
+    async fn the_factory_reset_takes_a_machine_off_the_production_line() {
+        let disk = tempfile::tempdir().expect("disk");
+        let factory = || boot_image(disk.path(), "factory", "12:00:00");
+        assert_eq!(follows(&factory()), "factory");
+        let on_the_line = factory();
+        assert_eq!(follows(&on_the_line), "factory");
+
+        reset(&on_the_line).await;
+        // A setting saved before the reboot brings the old ones back.
+        on_the_line.config.save();
+        let sold = factory();
+        assert_eq!(follows(&sold), "stable");
+        reset(&sold).await;
+        assert_eq!(follows(&factory()), "stable");
+
+        let updated = boot_image(disk.path(), "stable", "13:00:00");
+        assert_eq!(follows(&updated), "stable");
+        let back = factory();
+        assert_eq!(follows(&back), "stable");
+        back.config
+            .set_and_save(keys::USER, keys::UPDATE_CHANNEL, json!("beta"));
+        assert_eq!(
+            factory().config.get(keys::USER, keys::UPDATE_CHANNEL),
+            json!("beta")
+        );
+
+        let disk = tempfile::tempdir().expect("disk");
+        reset(&boot_image(disk.path(), "beta", "12:00:00")).await;
+        assert_eq!(
+            follows(&boot_image(disk.path(), "beta", "12:00:00")),
+            "beta"
+        );
+    }
+
+    /// Regression: a reset that could not take the machine off the line looks
+    /// done, and the machine ships on the line's channel.
+    /// Expected: an error, which the Dial shows, with nothing wiped and no
+    /// reboot, so the reset can be tried again.
+    /// Catches: the failure only logged.
+    #[tokio::test]
+    async fn a_reset_that_cannot_leave_the_line_wipes_nothing() {
+        let disk = tempfile::tempdir().expect("disk");
+        let app = boot_image(disk.path(), "factory", "12:00:00");
+        let runner = fake_host(&app);
+        let root = user_root(&app);
+        // A folder in its place: the file cannot be written.
+        std::fs::create_dir(root.join(".left-production-line")).expect("mkdir");
+        let uri = "/api/v1/machine/factory_reset?confirm=true";
+        let reply = call(&app, http::Method::GET, uri, "").await;
+        assert_eq!(reply.status_code(), 500);
+        assert_nothing_wiped(&root, &runner);
     }
 
     /// tests/test_api_machine.py::test_confirmed_reset_is_only_simulated_on_an_emulated_machine

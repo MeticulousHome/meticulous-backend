@@ -40,6 +40,7 @@ WORKDIR /app
 COPY run_emulated.sh start_container.sh UI_timezones.json simple_profile.json ./
 COPY sounds/ sounds/
 COPY images/default/ images/default/
+COPY profile_catalog/ profile_catalog/
 COPY UI_timezones.json /usr/share/zoneinfo/
 
 EXPOSE 8080

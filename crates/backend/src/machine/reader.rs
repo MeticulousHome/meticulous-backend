@@ -72,7 +72,10 @@ pub(super) fn run(app: Arc<App>, port: Box<dyn Read + Send>) {
 
 /// One decoded line. Returns the valid message type (and the firmware
 /// version an ESPInfo carried) when the line counts as valid traffic.
-fn handle_line(app: &Arc<App>, data_str: &str) -> Option<(&'static str, Option<String>)> {
+pub(super) fn handle_line(
+    app: &Arc<App>,
+    data_str: &str,
+) -> Option<(&'static str, Option<String>)> {
     let machine = &app.machine;
     if app
         .config
@@ -279,6 +282,7 @@ fn handle_line(app: &Arc<App>, data_str: &str) -> Option<(&'static str, Option<S
         {
             tracing::debug!("Button Event recieved: {button:?}");
         }
+        app.pour_over_session.note_user_input();
         app.sio.emit("button", &button.to_sio());
     }
     let (now_ready, idle) = {

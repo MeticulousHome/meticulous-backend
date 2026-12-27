@@ -5,7 +5,8 @@
 //! The binary built from this checkout is booted twice with
 //! tests/boot/boot_harness.py in `--serve` mode, as the systemd service runs
 //! it with the hardware faked: on the repository's data, then on a package
-//! root holding only the default images. Both boots must log nothing at
+//! root holding only the images, which are not built into the binary: the
+//! default ones and the template catalog's artwork. Both boots must log nothing at
 //! ERROR, and the routes that serve the built-in data must answer the same.
 //! `--serve` skips the Socket.IO checks, so only `python3` is needed.
 
@@ -122,13 +123,16 @@ impl Served {
     }
 }
 
-fn copy_default_images(to: &Path) {
-    let images = to.join("images/default");
-    std::fs::create_dir_all(&images).expect("images folder");
-    for entry in std::fs::read_dir(repo_root().join("images/default")).expect("repository images") {
-        let path = entry.expect("entry").path();
-        if path.extension().is_some_and(|e| e == "png") {
-            std::fs::copy(&path, images.join(path.file_name().expect("name"))).expect("copy image");
+fn copy_images(to: &Path) {
+    for folder in ["images/default", "profile_catalog/images"] {
+        let images = to.join(folder);
+        std::fs::create_dir_all(&images).expect("images folder");
+        for entry in std::fs::read_dir(repo_root().join(folder)).expect("repository images") {
+            let path = entry.expect("entry").path();
+            if path.extension().is_some_and(|e| e == "png") {
+                std::fs::copy(&path, images.join(path.file_name().expect("name")))
+                    .expect("copy image");
+            }
         }
     }
 }
@@ -141,7 +145,7 @@ fn package_without_the_built_in_files_boots_and_serves_the_same_bytes() {
     }
     let tmp = tempfile::tempdir().expect("temporary directory");
     let stripped = tmp.path().join("package");
-    copy_default_images(&stripped);
+    copy_images(&stripped);
     std::fs::create_dir_all(stripped.join("api/web_ui")).expect("web_ui");
 
     let mut answers = Vec::new();

@@ -49,6 +49,12 @@ const STABLE_TIME_THRESHOLD: f64 = 2.0;
 
 pub use esp::encode::{ALLOWED_BACKEND_ACTIONS, ALLOWED_ESP_ACTIONS};
 
+/// Handles one UART line as the reader thread does, for tests without a port.
+#[cfg(test)]
+pub(crate) fn handle_line_for_test(app: &Arc<App>, line: &str) {
+    reader::handle_line(app, line);
+}
+
 /// The machine's last known state, as the rest of the backend reads it.
 pub(crate) struct State {
     pub info_ready: bool,

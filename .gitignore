@@ -15,6 +15,7 @@ images/profile-images
 /db-migrations
 /out
 /pour-over-profiles
+/profile-catalog-cache
 /alarms
 /reports
 memory_profiling_*

@@ -43,6 +43,9 @@ DATA_FILES = [
     "sounds/*",
     "images/default/*.png",
     "images/default/accent_colors.json",
+    "profile_catalog/index.json",
+    "profile_catalog/*/manifest.json",
+    "profile_catalog/images/*.png",
 ]
 
 BINARY = Path("usr/bin/meticulous-backend")

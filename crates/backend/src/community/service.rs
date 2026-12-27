@@ -1661,7 +1661,6 @@ impl CommunityService {
     }
 
     async fn push_machine_profile_changes(&self, app: &Arc<App>, token: &str) {
-        let limited_access = crate::limited_access::is_limited_access(&app.config);
         let pour_over_available = app.pour_over.is_available();
         let app_clone = Arc::clone(app);
         let current = tokio::task::spawn_blocking(move || {
@@ -1773,11 +1772,8 @@ impl CommunityService {
             if seen_ids.contains(&slot_id) {
                 continue;
             }
-            // Guard against spurious mass deletes when limited-access mode hides full
-            // espresso profiles or when Pour Over storage is temporarily unavailable.
-            if baseline.brew_type == "espresso" && limited_access {
-                continue;
-            }
+            // Guard against spurious mass deletes when Pour Over storage is
+            // temporarily unavailable.
             if baseline.brew_type == "pour_over" && !pour_over_available {
                 continue;
             }

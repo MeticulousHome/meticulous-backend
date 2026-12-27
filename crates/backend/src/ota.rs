@@ -75,8 +75,18 @@ impl BuildTimestamp {
     }
 }
 
+/// The channel of the images the production line works with, and the one such
+/// a machine follows once it left the line.
+const FACTORY_CHANNEL: &str = "factory";
+const AFTER_THE_LINE: &str = "stable";
+/// In the user partition: this machine left the production line. Hidden, so
+/// that the factory reset that ends the line, and any later one, keeps it;
+/// writing an image to the machine formats the partition and removes it.
+const LEFT_THE_LINE_FILE: &str = ".left-production-line";
+
 pub struct UpdateManager {
     config: Arc<ConfigStore>,
+    left_the_line_file: PathBuf,
     build_date_file: PathBuf,
     repo_info_file: PathBuf,
     build_channel_file: PathBuf,
@@ -92,6 +102,7 @@ impl UpdateManager {
     pub fn new(config: Arc<ConfigStore>, paths: &SystemPaths) -> UpdateManager {
         UpdateManager {
             config,
+            left_the_line_file: paths.factory_reset_root.join(LEFT_THE_LINE_FILE),
             build_date_file: paths.image_build_date.clone(),
             repo_info_file: paths.image_summary.clone(),
             build_channel_file: paths.image_build_channel.clone(),
@@ -116,15 +127,25 @@ impl UpdateManager {
             tracing::error!("Could not get build channel");
             return;
         };
+        // The channel this image follows.
+        let left_the_line = build_channel == FACTORY_CHANNEL && self.left_the_line_file.exists();
+        let image_follows = if left_the_line {
+            AFTER_THE_LINE
+        } else {
+            &build_channel
+        };
 
         let configured = self.config.get(keys::USER, keys::UPDATE_CHANNEL);
         let mut update_channel = configured.clone();
         if configured == json!("") {
-            update_channel = if build_channel == "stable" || build_channel == "factory" {
-                json!(build_channel)
+            update_channel = if image_follows == "stable" || image_follows == FACTORY_CHANNEL {
+                json!(image_follows)
             } else {
                 json!("stable")
             };
+        } else if left_the_line && configured == json!(FACTORY_CHANNEL) {
+            // Something saved the settings between the reset and its reboot.
+            update_channel = json!(AFTER_THE_LINE);
         }
 
         let Some(build_time) = self.build_timestamp() else {
@@ -154,7 +175,7 @@ impl UpdateManager {
 
         if is_changed {
             tracing::info!("System was updated to {this_version} from {last_known}");
-            update_channel = json!(build_channel);
+            update_channel = json!(image_follows);
         }
 
         let previous = self.config.get(keys::USER, keys::UPDATE_CHANNEL);
@@ -191,6 +212,17 @@ impl UpdateManager {
             );
             self.config.save();
         }
+    }
+
+    /// The factory reset that ends the production line: from its next boot on,
+    /// a machine on a factory image follows `stable`. Until then it stays on
+    /// the factory channel, so it does not update itself on the line. Other
+    /// images keep following their own channel after a reset.
+    pub fn leave_production_line(&self) -> std::io::Result<()> {
+        if self.image_channel().as_deref() != Some(FACTORY_CHANNEL) {
+            return Ok(());
+        }
+        std::fs::write(&self.left_the_line_file, "")
     }
 
     /// `UpdateManager.setChannel`: write the channel rauc-hawkbit-updater

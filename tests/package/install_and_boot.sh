@@ -47,7 +47,7 @@ echo "== boot 3 (package without the built-in data files)"
 stripped=$(mktemp -d)
 cp -a /opt/meticulous-backend/. "${stripped}/"
 rm -r "${stripped}/simple_profile.json" "${stripped}/sounds" \
-    "${stripped}/images/default/accent_colors.json"
+    "${stripped}/images/default/accent_colors.json" "${stripped}/profile_catalog"
 /tmp/harness/bin/python /src/tests/boot/boot_harness.py \
     --binary /usr/bin/meticulous-backend \
     --package-root "${stripped}" \
