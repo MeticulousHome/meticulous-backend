@@ -39,6 +39,14 @@ pub const MANUAL_CONTROLLER_STEP: f64 = 0.1;
 pub const MANUAL_CONTROLLER_MIN: f64 = 0.0;
 pub const MANUAL_CONTROLLER_MAX: f64 = 12.0;
 
+/// Bounds for profile-configured manual limits (`stage["limits"]`).
+/// Pressure caps stay within the machine's 1..=12 bar range; flow caps
+/// allow turbo/filter rates up to 15 ml/s.
+pub const MANUAL_PRESSURE_LIMIT_MIN: f64 = 1.0;
+pub const MANUAL_PRESSURE_LIMIT_MAX: f64 = 12.0;
+pub const MANUAL_FLOW_LIMIT_MIN: f64 = 1.0;
+pub const MANUAL_FLOW_LIMIT_MAX: f64 = 15.0;
+
 /// Re-entering a stage starts the target slightly above the sensor reading.
 pub const MANUAL_RESUME_SENSOR_GAIN: f64 = 1.1;
 
@@ -105,38 +113,71 @@ impl From<PyExc> for ProgramError {
 
 /// `_MANUAL_CONTROLLERS[stage_type]`.
 struct ManualController {
+    stage_type: &'static str,
     kind: &'static str,
     algorithm: &'static str,
     sensor: &'static str,
     stage_name: &'static str,
+    limit_min: f64,
+    limit_max: f64,
 }
 
 fn manual_controller_spec(stage_type: &str) -> Option<ManualController> {
     match stage_type {
         "pressure" => Some(ManualController {
+            stage_type: "pressure",
             kind: "manual_pressure_controller",
             algorithm: dictionaries::algorithms_type::PRESSURE_PID_V1,
             sensor: dictionaries::source_type::RAW_PRESSURE,
             stage_name: "Manual pressure",
+            limit_min: MANUAL_PRESSURE_LIMIT_MIN,
+            limit_max: MANUAL_PRESSURE_LIMIT_MAX,
         }),
         "flow" => Some(ManualController {
+            stage_type: "flow",
             kind: "manual_flow_controller",
             algorithm: dictionaries::algorithms_type::FLOW_PID_V1,
             sensor: dictionaries::source_type::RAW_FLOW,
             stage_name: "Manual flow",
+            limit_min: MANUAL_FLOW_LIMIT_MIN,
+            limit_max: MANUAL_FLOW_LIMIT_MAX,
         }),
         _ => None,
     }
 }
 
-/// `_manual_controller(stage_type, initial)`.
-fn manual_controller(spec: &ManualController, initial: Value) -> Value {
+/// Controller upper bound from `stage["limits"]` matching `spec.stage_type`,
+/// clamped to `[spec.limit_min, spec.limit_max]`, falling back to
+/// `MANUAL_CONTROLLER_MAX` when no matching limit is present.
+fn stage_controller_max(stage: &Value, spec: &ManualController) -> f64 {
+    let Some(limits) = stage.get("limits").and_then(Value::as_array) else {
+        return MANUAL_CONTROLLER_MAX;
+    };
+    for entry in limits {
+        let Some(entry_type) = entry.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        if entry_type != spec.stage_type {
+            continue;
+        }
+        if let Some(number) = entry.get("value").and_then(Value::as_f64)
+            && number.is_finite()
+            && number > 0.0
+        {
+            return number.clamp(spec.limit_min, spec.limit_max);
+        }
+    }
+    MANUAL_CONTROLLER_MAX
+}
+
+/// `_manual_controller(stage_type, initial, max)`.
+fn manual_controller(spec: &ManualController, initial: Value, max: f64) -> Value {
     let mut data = Map::new();
     data.insert("kind".into(), Value::from(spec.kind));
     data.insert("algorithm".into(), Value::from(spec.algorithm));
     data.insert("step".into(), float_value(MANUAL_CONTROLLER_STEP));
     data.insert("min".into(), float_value(MANUAL_CONTROLLER_MIN));
-    data.insert("max".into(), float_value(MANUAL_CONTROLLER_MAX));
+    data.insert("max".into(), float_value(max));
     data.insert("initial".into(), initial);
     Value::Object(data)
 }
@@ -263,12 +304,18 @@ pub fn manual_stages(
         let other_resume_id = plans[(index + 1) % plans.len()].resume_id;
         let mut nodes = vec![init_node.get_node()];
 
+        let controller_max = stage_controller_max(plan.stage, &plan.spec);
+
         if let Some(start_id) = plan.start_id {
             let mut start_node = Nodes::new(start_id);
             let mut initial = Map::new();
             initial.insert("kind".into(), Value::from("value"));
             initial.insert("value".into(), float_value(initial_target(plan.stage)?));
-            start_node.add_controller(manual_controller(&plan.spec, Value::Object(initial)));
+            start_node.add_controller(manual_controller(
+                &plan.spec,
+                Value::Object(initial),
+                controller_max,
+            ));
             for trigger in &manual_triggers(final_weight, other_resume_id) {
                 start_node.add_trigger(trigger);
             }
@@ -280,7 +327,11 @@ pub fn manual_stages(
         initial.insert("kind".into(), Value::from("sensor"));
         initial.insert("source".into(), Value::from(plan.spec.sensor));
         initial.insert("gain".into(), float_value(MANUAL_RESUME_SENSOR_GAIN));
-        resume_node.add_controller(manual_controller(&plan.spec, Value::Object(initial)));
+        resume_node.add_controller(manual_controller(
+            &plan.spec,
+            Value::Object(initial),
+            controller_max,
+        ));
         for trigger in &manual_triggers(final_weight, other_resume_id) {
             resume_node.add_trigger(trigger);
         }

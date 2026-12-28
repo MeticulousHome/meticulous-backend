@@ -1519,3 +1519,126 @@ fn from_manual_errors_map_to_the_handler_answers() {
         )
     );
 }
+
+// --- profile limits on manual controllers & saved profiles ------------------
+
+/// Regression prevented: configuring Max Pressure (e.g. 9 bar) or Max Flow
+/// (up to 15 ml/s) in Manual Setup would be ignored by the ESP32 controller,
+/// clamping flow at 12 ml/s or letting pressure exceed 9 bar.
+/// Expected values: `stage["limits"]` values propagated to controller `max`,
+/// clamped to `MANUAL_PRESSURE_LIMIT_MAX` (12.0) and `MANUAL_FLOW_LIMIT_MAX`
+/// (15.0) from `crates/profile/src/manual_program.rs`.
+/// Catches: hardcoded `MANUAL_CONTROLLER_MAX = 12.0` ignoring `stage["limits"]`.
+#[test]
+fn build_manual_program_applies_stage_pressure_and_flow_limits() {
+    let mut profile = build_manual_mode_profile();
+    profile["stages"][0]["dynamics"]["points"] = json!([[0, 2.0]]);
+    profile["stages"][0]["limits"] = json!([
+        {"type": "pressure", "value": 9.0},
+        {"type": "flow", "value": 15.0},
+    ]);
+    profile["stages"][1]["dynamics"]["points"] = json!([[0, 3.0]]);
+    profile["stages"][1]["limits"] = json!([
+        {"type": "pressure", "value": 9.0},
+        {"type": "flow", "value": 15.0},
+    ]);
+
+    assert_schema_valid(&profile);
+
+    let program = build_manual_program(
+        &profile,
+        &ProgramSettings::default(),
+        &mut ReferenceIds::default(),
+    )
+    .expect("manual program builds with limits");
+    let stages = manual_program_stages(&program);
+    assert_eq!(stages.len(), 2);
+
+    // Pressure start & resume nodes both clamp at 9.0 bar and start at 2.0 bar.
+    let pressure_nodes = stages[0]["nodes"].as_array().expect("pressure nodes");
+    assert_eq!(pressure_nodes[1]["controllers"][0]["max"], json!(9.0));
+    assert_eq!(
+        pressure_nodes[1]["controllers"][0]["initial"],
+        json!({"kind": "value", "value": 2.0})
+    );
+    assert_eq!(pressure_nodes[2]["controllers"][0]["max"], json!(9.0));
+
+    // Flow resume node clamps at 15.0 ml/s (above the legacy 12.0 default).
+    let flow_nodes = stages[1]["nodes"].as_array().expect("flow nodes");
+    assert_eq!(flow_nodes[1]["controllers"][0]["max"], json!(15.0));
+
+    // Out-of-bounds limits clamp safely to [1.0, 12.0] for pressure and [1.0, 15.0] for flow.
+    profile["stages"][0]["limits"] = json!([{"type": "pressure", "value": 20.0}]);
+    profile["stages"][1]["limits"] = json!([{"type": "flow", "value": 25.0}]);
+    let clamped = build_manual_program(
+        &profile,
+        &ProgramSettings::default(),
+        &mut ReferenceIds::default(),
+    )
+    .expect("clamped manual program builds");
+    let clamped_stages = manual_program_stages(&clamped);
+    assert_eq!(
+        clamped_stages[0]["nodes"][1]["controllers"][0]["max"],
+        json!(12.0)
+    );
+    assert_eq!(
+        clamped_stages[1]["nodes"][1]["controllers"][0]["max"],
+        json!(15.0)
+    );
+}
+
+/// Regression prevented: saving a manual brew pulled with custom Max Pressure
+/// and Max Flow limits drops those limits from the saved reusable profile.
+/// Expected values: pressure stages receive the `flow` cross-limit and flow
+/// stages receive the `pressure` cross-limit from the source manual profile,
+/// matching `profile_schema/schema.json`.
+/// Catches: `stage_from_run` hardcoding `limits: []`.
+#[test]
+fn build_profile_from_manual_shot_preserves_cross_limits() {
+    let mut shot = manual_shot(json!([
+        pressure_sample(1000, 8.5, json!(12.0)),
+        flow_sample(2000, 2.5, json!(36.0)),
+    ]));
+    shot["profile"]["stages"] = json!([
+        {
+            "name": MANUAL_MODE_PRESSURE_STAGE_NAME,
+            "key": MANUAL_MODE_PRESSURE_STAGE_KEY,
+            "type": "pressure",
+            "dynamics": {"points": [[0, 2.0]], "over": "time", "interpolation": "none"},
+            "exit_triggers": [{"type": "user_interaction", "value": 1}],
+            "limits": [
+                {"type": "pressure", "value": 9.0},
+                {"type": "flow", "value": 14.5},
+            ],
+        },
+        {
+            "name": MANUAL_MODE_FLOW_STAGE_NAME,
+            "key": MANUAL_MODE_FLOW_STAGE_KEY,
+            "type": "flow",
+            "dynamics": {"points": [[0, 3.0]], "over": "time", "interpolation": "none"},
+            "exit_triggers": [{"type": "user_interaction", "value": 1}],
+            "limits": [
+                {"type": "pressure", "value": 9.0},
+                {"type": "flow", "value": 14.5},
+            ],
+        },
+    ]);
+
+    let built =
+        build_profile_from_manual_shot(&shot, Some("Saved Manual"), &mut TestEnv::default())
+            .expect("builds saved profile with cross limits");
+
+    assert_schema_valid(&built);
+    let stages = built["stages"].as_array().expect("stages");
+    assert_eq!(stages.len(), 2);
+    assert_eq!(stages[0]["type"], json!("pressure"));
+    assert_eq!(
+        stages[0]["limits"],
+        json!([{"type": "flow", "value": 14.5}])
+    );
+    assert_eq!(stages[1]["type"], json!("flow"));
+    assert_eq!(
+        stages[1]["limits"],
+        json!([{"type": "pressure", "value": 9.0}])
+    );
+}
