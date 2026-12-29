@@ -7,11 +7,17 @@
 
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use regex::Regex;
 
 use crate::py::{CommandRunner, PyError, PyResult, RunError, run_command};
 use crate::wifi::types::{Connection, Device, DeviceDetails, ScanEntry};
+
+/// Deliberate fix: bound read-only NetworkManager status/listing queries so a
+/// wedged `nmcli`/NetworkManager call cannot pin a Tokio blocking worker
+/// indefinitely. Mutating, connect, and scan commands keep their own timing.
+pub const NMCLI_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What `wifi.py` calls on `nmcli.device` and `nmcli.connection`.
 pub trait Nmcli: Send + Sync {
@@ -57,11 +63,19 @@ impl NmcliCli {
 
     /// `SystemCommand.nmcli(parameters)`.
     fn nmcli(&self, parameters: &[&str]) -> PyResult<String> {
+        self.nmcli_with_timeout(parameters, None)
+    }
+
+    fn nmcli_with_timeout(
+        &self,
+        parameters: &[&str],
+        timeout: Option<Duration>,
+    ) -> PyResult<String> {
         let mut argv = vec!["nmcli".to_string()];
         argv.extend(parameters.iter().map(|p| p.to_string()));
         let result = match &self.runner {
-            Some(runner) => runner.run(&argv, None),
-            None => run_command(&argv, None, &[("LANG", "C.UTF-8")]),
+            Some(runner) => runner.run(&argv, timeout),
+            None => run_command(&argv, timeout, &[("LANG", "C.UTF-8")]),
         };
         let done = result.map_err(|e: RunError| e.to_py())?;
         if done.returncode == 0 {
@@ -130,7 +144,7 @@ fn wait_option(wait: Option<u32>) -> Vec<String> {
 
 impl Nmcli for NmcliCli {
     fn device_status(&self) -> PyResult<Vec<Device>> {
-        let out = self.nmcli(&["device", "status"])?;
+        let out = self.nmcli_with_timeout(&["device", "status"], Some(NMCLI_READ_TIMEOUT))?;
         out.split('\n')
             .skip(1)
             .filter(|row| !row.is_empty())
@@ -139,12 +153,12 @@ impl Nmcli for NmcliCli {
     }
 
     fn device_show(&self, ifname: &str) -> PyResult<DeviceDetails> {
-        let out = self.nmcli(&["device", "show", ifname])?;
+        let out = self.nmcli_with_timeout(&["device", "show", ifname], Some(NMCLI_READ_TIMEOUT))?;
         Ok(parse_details(&out))
     }
 
     fn device_show_all(&self) -> PyResult<Vec<DeviceDetails>> {
-        let out = self.nmcli(&["device", "show"])?;
+        let out = self.nmcli_with_timeout(&["device", "show"], Some(NMCLI_READ_TIMEOUT))?;
         Ok(parse_details_all(&out))
     }
 
@@ -191,7 +205,10 @@ impl Nmcli for NmcliCli {
         // " Home" or "Home " was listed as "Home", and `connection up` or
         // `delete` of that name exited 10 (NotExistException). Terse output
         // keeps every character of the name.
-        let out = self.nmcli(&["-t", "-f", "NAME,UUID,TYPE,DEVICE", "connection", "show"])?;
+        let out = self.nmcli_with_timeout(
+            &["-t", "-f", "NAME,UUID,TYPE,DEVICE", "connection", "show"],
+            Some(NMCLI_READ_TIMEOUT),
+        )?;
         out.split('\n')
             .filter(|row| !row.is_empty())
             .map(parse_connection)
@@ -557,6 +574,73 @@ mod tests {
         assert_eq!(
             exception_for(1, "Error: Scanning not allowed").kind,
             "ScanningNotAllowedException"
+        );
+    }
+
+    /// Protects read-only nmcli timeouts: status/show/list queries pass a
+    /// finite subprocess deadline so a wedged NetworkManager call cannot hang
+    /// a blocking worker forever, while connect/scan/mutating calls stay
+    /// governed by their own timers.
+    #[test]
+    fn readonly_queries_use_timeout_while_mutations_do_not() {
+        struct TimeoutRunner {
+            calls: parking_lot::Mutex<Vec<(String, Option<Duration>)>>,
+        }
+        impl CommandRunner for TimeoutRunner {
+            fn run(
+                &self,
+                argv: &[String],
+                timeout: Option<Duration>,
+            ) -> Result<crate::py::Completed, RunError> {
+                let line = argv.join(" ");
+                self.calls.lock().push((line.clone(), timeout));
+                let stdout = if line == "nmcli device status" {
+                    "DEVICE TYPE STATE CONNECTION\nwlan0 wifi disconnected --\n".to_string()
+                } else {
+                    String::new()
+                };
+                Ok(crate::py::Completed {
+                    stdout,
+                    ..Default::default()
+                })
+            }
+            fn run_shell(&self, _script: &str) -> Result<crate::py::Completed, RunError> {
+                Ok(crate::py::Completed::default())
+            }
+        }
+
+        let runner = Arc::new(TimeoutRunner {
+            calls: parking_lot::Mutex::new(Vec::new()),
+        });
+        let cli = NmcliCli::with_runner(runner.clone());
+
+        cli.device_status().expect("device_status");
+        cli.device_show("wlan0").expect("device_show");
+        cli.device_show_all().expect("device_show_all");
+        cli.connections().expect("connections");
+        cli.device_wifi(Some(false)).expect("device_wifi");
+        cli.connection_up("Home", Some(12)).expect("connection_up");
+
+        assert_eq!(
+            *runner.calls.lock(),
+            vec![
+                ("nmcli device status".to_string(), Some(NMCLI_READ_TIMEOUT)),
+                (
+                    "nmcli device show wlan0".to_string(),
+                    Some(NMCLI_READ_TIMEOUT)
+                ),
+                ("nmcli device show".to_string(), Some(NMCLI_READ_TIMEOUT)),
+                (
+                    "nmcli -t -f NAME,UUID,TYPE,DEVICE connection show".to_string(),
+                    Some(NMCLI_READ_TIMEOUT)
+                ),
+                (
+                    "nmcli -t -f IN-USE,SSID,BSSID,MODE,CHAN,FREQ,RATE,SIGNAL,SECURITY device wifi list --rescan no"
+                        .to_string(),
+                    None
+                ),
+                ("nmcli --wait 12 connection up Home".to_string(), None),
+            ]
         );
     }
 }

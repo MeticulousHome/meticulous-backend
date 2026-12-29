@@ -7,6 +7,7 @@ use std::time::Instant;
 use serde_json::{Map, Value, json};
 
 use super::config_trace::KnownWifiTimings;
+use super::nmcli::NMCLI_READ_TIMEOUT;
 use super::types::{AP_CONNECTION, WifiType};
 use super::{WifiManager, cmd};
 use crate::config::{WIFI_MODE_CLIENT, keys, python_truthy};
@@ -89,9 +90,22 @@ impl WifiManager {
 
     fn network_manager_wifi_connections(
         &self,
-        mut timings: Option<&mut KnownWifiTimings>,
+        timings: Option<&mut KnownWifiTimings>,
     ) -> Map<String, Value> {
+        self.try_network_manager_wifi_connections(timings)
+            .map(|(known, _)| known)
+            .unwrap_or_default()
+    }
+
+    /// Deliberate fix: preserve whether NetworkManager enumeration and per-profile
+    /// security lookups succeeded so migration never mistakes a timeout or error
+    /// for an empty profile list or overwrites saved config with a fallback type.
+    fn try_network_manager_wifi_connections(
+        &self,
+        mut timings: Option<&mut KnownWifiTimings>,
+    ) -> PyResult<(Map<String, Value>, bool)> {
         let mut known = Map::new();
+        let mut all_types_authoritative = true;
         let started = timings.as_ref().map(|_| Instant::now());
         let connections = self.host().nmcli().connections();
         if let Some((timings, started)) = timings.as_deref_mut().zip(started) {
@@ -103,7 +117,9 @@ impl WifiManager {
                 for connection in connections {
                     if connection.conn_type == "wifi" && connection.name != AP_CONNECTION {
                         let started = timings.as_ref().map(|_| Instant::now());
-                        let wifi_type = self.saved_wifi_type(&connection.name);
+                        let (wifi_type, authoritative) =
+                            self.saved_wifi_type_checked(&connection.name);
+                        all_types_authoritative &= authoritative;
                         if let Some((timings, started)) = timings.as_deref_mut().zip(started) {
                             let elapsed = started.elapsed();
                             timings.security_queries += 1;
@@ -116,14 +132,22 @@ impl WifiManager {
                         );
                     }
                 }
+                Ok((known, all_types_authoritative))
             }
-            Err(error) => tracing::warn!("Failed to list known Wi-Fi connections: {error}"),
+            Err(error) => {
+                tracing::warn!("Failed to list known Wi-Fi connections: {error}");
+                Err(error)
+            }
         }
-        known
     }
 
-    /// `getSavedWifiType(ssid)`: from the profile's key management.
-    fn saved_wifi_type(&self, ssid: &str) -> WifiType {
+    /// `getSavedWifiType(ssid)`: from the profile's key management, paired with
+    /// whether the lookup succeeded authoritatively.
+    ///
+    /// Deliberate fix: bound the read-only `nmcli` lookup with
+    /// [`NMCLI_READ_TIMEOUT`] and check `returncode == 0` so a failed command
+    /// with empty stdout is never classified as `WifiType::Open`.
+    fn saved_wifi_type_checked(&self, ssid: &str) -> (WifiType, bool) {
         let command = crate::py::argv(&[
             "nmcli",
             "-g",
@@ -132,29 +156,43 @@ impl WifiManager {
             "show",
             ssid,
         ]);
-        match self.host().run(&command, None) {
-            Ok(done) => {
+        match self
+            .host()
+            .run(&command, Some(NMCLI_READ_TIMEOUT.as_secs_f64()))
+        {
+            Ok(done) if done.returncode == 0 => {
                 let key_mgmt = done.stdout.trim().to_lowercase();
                 if key_mgmt.is_empty() || key_mgmt == "none" {
-                    return WifiType::Open;
+                    return (WifiType::Open, true);
                 }
                 if key_mgmt.contains("sae") {
-                    return WifiType::PskSae;
+                    return (WifiType::PskSae, true);
                 }
                 if key_mgmt.contains("wpa-psk") {
-                    return WifiType::PreSharedKey;
+                    return (WifiType::PreSharedKey, true);
                 }
                 if key_mgmt.contains("802-1x") {
-                    return WifiType::Enterprise;
+                    return (WifiType::Enterprise, true);
                 }
+                (WifiType::PreSharedKey, true)
             }
-            Err(error) => tracing::warn!(
-                "Failed to read saved Wi-Fi type for {} ({})",
-                self.redact_ssid(ssid),
-                error.kind()
-            ),
+            Ok(done) => {
+                tracing::warn!(
+                    "Failed to read saved Wi-Fi type for {} (exit {})",
+                    self.redact_ssid(ssid),
+                    done.returncode
+                );
+                (WifiType::PreSharedKey, false)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "Failed to read saved Wi-Fi type for {} ({})",
+                    self.redact_ssid(ssid),
+                    error.kind()
+                );
+                (WifiType::PreSharedKey, false)
+            }
         }
-        WifiType::PreSharedKey
     }
 
     /// `normalizeWifiType(wifi_type)`.
@@ -305,7 +343,13 @@ impl WifiManager {
             )));
         };
 
-        let network_manager = self.network_manager_wifi_connections(timings);
+        // Deliberate fix: if listing NetworkManager connections fails or times
+        // out, do not treat the unavailable list as empty and recreate profiles.
+        let Ok((network_manager, types_authoritative)) =
+            self.try_network_manager_wifi_connections(timings)
+        else {
+            return Ok(());
+        };
         let mut scrubbed = Map::new();
         let mut changed = false;
         for (ssid, entry) in &known {
@@ -314,6 +358,10 @@ impl WifiManager {
             let wifi_type = credentials.wifi_type;
 
             if dict_has(&network_manager, &credentials.ssid)? {
+                if !types_authoritative {
+                    scrubbed.insert(ssid.clone(), entry.clone());
+                    continue;
+                }
                 let replacement = json!({
                     "ssid": credentials.ssid,
                     "type": network_manager[&saved_ssid]["type"],

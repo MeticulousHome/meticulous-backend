@@ -50,6 +50,8 @@ pub struct FakeState {
     pub down_error: Option<PyError>,
     pub scan_error: Option<PyError>,
     pub show_all_error: Option<PyError>,
+    pub connections_error: Option<PyError>,
+    pub command_timeouts: Vec<Option<f64>>,
     pub threads: Vec<String>,
     pub dns_lookups: Vec<(String, u16)>,
     pub internet_calls: usize,
@@ -88,6 +90,8 @@ impl FakeNetwork {
                 down_error: None,
                 scan_error: None,
                 show_all_error: None,
+                connections_error: None,
+                command_timeouts: Vec::new(),
                 threads: Vec::new(),
                 dns_lookups: Vec::new(),
                 internet_calls: 0,
@@ -319,7 +323,11 @@ impl Nmcli for FakeNetwork {
     }
 
     fn connections(&self) -> PyResult<Vec<Connection>> {
-        Ok(self.state.lock().connections.clone())
+        let state = self.state.lock();
+        if let Some(error) = state.connections_error.clone() {
+            return Err(error);
+        }
+        Ok(state.connections.clone())
     }
 
     fn connection_up(&self, name: &str, wait: Option<u32>) -> PyResult<()> {
@@ -371,9 +379,10 @@ impl WifiHost for FakeNetwork {
         self
     }
 
-    fn run(&self, argv: &[String], _timeout: Option<f64>) -> Result<Completed, RunError> {
+    fn run(&self, argv: &[String], timeout: Option<f64>) -> Result<Completed, RunError> {
         let mut state = self.state.lock();
         state.commands.push(argv.to_vec());
+        state.command_timeouts.push(timeout);
         let mut done = Completed::default();
         let failing = state.failing_command_prefix.clone();
         if let Some((prefix, stderr)) = failing.filter(|(p, _)| argv.starts_with(p)) {

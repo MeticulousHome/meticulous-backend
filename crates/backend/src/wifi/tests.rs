@@ -931,6 +931,65 @@ fn legacy_known_wifis_are_scrubbed() {
     assert_eq!(f.saves.get(), 1);
 }
 
+/// Protects against duplicate NetworkManager profiles and config corruption:
+/// if listing saved NetworkManager connections times out or fails during
+/// migration, legacy `KnownWifis` entries are left untouched and no `nmcli
+/// connection add` is attempted.
+#[test]
+fn migration_skips_writes_when_connection_listing_fails() {
+    let (_dir, app, f) = setup();
+    let legacy = json!({
+        "Saved": "secret",
+        "Cafe": {"ssid": "Cafe", "type": "OPEN", "password": null},
+    });
+    app.config
+        .set(keys::WIFI, keys::WIFI_KNOWN_WIFIS, legacy.clone());
+    f.network.state.lock().connections_error = Some(PyError::new(
+        "TimeoutExpired",
+        "Command timed out after 10 seconds",
+    ));
+
+    let known = app.wifi.get_known_wifis().expect("known");
+
+    assert!(known.is_empty());
+    assert_eq!(app.config.get(keys::WIFI, keys::WIFI_KNOWN_WIFIS), legacy);
+    assert!(f.network.commands_except_type_lookups().is_empty());
+    assert_eq!(f.saves.get(), 0);
+}
+
+/// Protects saved Wi-Fi security classification: a non-zero exit with empty
+/// stdout from `nmcli -g ... connection show` must not classify the network as
+/// `OPEN` or overwrite `KnownWifis`, and the lookup must pass a finite timeout.
+#[test]
+fn failed_security_lookup_does_not_classify_open_or_overwrite_known_wifis() {
+    let (_dir, app, f) = setup();
+    f.network.add_connection("Saved", "wifi");
+    let legacy = json!({
+        "Saved": {"ssid": "Saved", "type": "SAE"},
+    });
+    app.config
+        .set(keys::WIFI, keys::WIFI_KNOWN_WIFIS, legacy.clone());
+    f.network.state.lock().failing_command_prefix = Some((
+        vec![
+            "nmcli".into(),
+            "-g".into(),
+            "802-11-wireless-security.key-mgmt".into(),
+        ],
+        "Error: timeout".into(),
+    ));
+
+    let known = app.wifi.get_known_wifis().expect("known");
+
+    // Failed lookup falls back to PSK for the in-memory response, never OPEN,
+    // and leaves persisted KnownWifis untouched.
+    assert_eq!(known["Saved"], json!({"ssid": "Saved", "type": "PSK"}));
+    assert_eq!(app.config.get(keys::WIFI, keys::WIFI_KNOWN_WIFIS), legacy);
+    assert_eq!(f.saves.get(), 0);
+    let timeouts = f.network.state.lock().command_timeouts.clone();
+    assert!(!timeouts.is_empty());
+    assert!(timeouts.iter().all(|t| t.is_some()));
+}
+
 /// The hotspot is never a known network, and deleting it is refused.
 #[test]
 fn hotspot_profile_is_not_a_known_network() {
