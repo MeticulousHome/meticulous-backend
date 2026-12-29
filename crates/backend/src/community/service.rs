@@ -29,9 +29,13 @@ const ENROLLMENT_EXCHANGE_GRACE_SECONDS: i64 = 300;
 const TOKEN_REFRESH_LEAD_SECONDS: i64 = 30;
 const MAX_QUEUE_LEN: usize = 256;
 const MAX_DELIVERIES_PER_TICK: usize = 10;
-const DEFAULT_IDLE_POLL_MS: u64 = 10_000; // 10 s awake idle poll (0 traffic while sleeping)
+const DEFAULT_IDLE_POLL_MS: u64 = 20_000; // 20 s awake idle poll (0 traffic while sleeping)
 const DEFAULT_ACTIVE_POLL_MS: u64 = 3_000; // 3 s right after activity/delivery/dial turn
-const ACTIVE_WINDOW_SECONDS: i64 = 180;
+const ACTIVE_WINDOW_SECONDS: i64 = 60;
+const MIN_SERVER_POLL_INTERVAL_SECS: u64 = 2;
+const MAX_SERVER_POLL_INTERVAL_SECS: u64 = 300;
+const MIN_RETRY_AFTER_SECS: i64 = 5;
+const MAX_RETRY_AFTER_SECS: i64 = 300;
 const DIAL_HOVER_DEBOUNCE_MS: u64 = 350;
 const ENROLLMENT_POLL_MS: u64 = 2_000;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -55,6 +59,7 @@ struct VolatileState {
     profile_token_expires_at: i64,
     clock_offset_seconds: i64,
     active_until: i64,
+    server_poll_interval_ms: Option<u64>,
     profile_sync_not_before: i64,
     equipment_sync_not_before: i64,
     /// When true, tests can simulate busy/brewing state to verify brew-safety deferral.
@@ -108,6 +113,27 @@ fn parse_rfc3339_unix(value: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(value)
         .ok()
         .map(|dt| dt.timestamp())
+}
+
+fn parse_poll_interval_ms(headers: &reqwest::header::HeaderMap, body: &Value) -> Option<u64> {
+    let secs = body
+        .get("pollIntervalSeconds")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            headers
+                .get("x-poll-interval-seconds")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        })?;
+    Some(secs.clamp(MIN_SERVER_POLL_INTERVAL_SECS, MAX_SERVER_POLL_INTERVAL_SECS) * 1_000)
+}
+
+fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<i64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .map(|secs| secs.clamp(MIN_RETRY_AFTER_SECS, MAX_RETRY_AFTER_SECS))
 }
 
 impl CommunityService {
@@ -301,6 +327,11 @@ impl CommunityService {
         if !sleeping {
             self.wake_now();
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn expire_active_window_for_test(&self) {
+        self.runtime.lock().volatile.active_until = 0;
     }
 
     pub fn is_sleeping(&self, _app: &App) -> bool {
@@ -1415,10 +1446,17 @@ impl CommunityService {
             else {
                 return;
             };
-            self.update_clock_offset(response.headers());
+            let headers = response.headers().clone();
+            self.update_clock_offset(&headers);
             let status = response.status().as_u16();
             if status == 401 {
                 self.runtime.lock().volatile.profile_token = None;
+                return;
+            }
+            if status == 429 || status == 503 {
+                if let Some(delay_secs) = parse_retry_after_secs(&headers) {
+                    self.runtime.lock().volatile.profile_sync_not_before = unix_now() + delay_secs;
+                }
                 return;
             }
             if status != 200 {
@@ -1430,6 +1468,9 @@ impl CommunityService {
             let Ok(body) = serde_json::from_str::<Value>(&text) else {
                 return;
             };
+            if let Some(poll_ms) = parse_poll_interval_ms(&headers, &body) {
+                self.runtime.lock().volatile.server_poll_interval_ms = Some(poll_ms);
+            }
             if body.get("enabled").and_then(Value::as_bool) == Some(false) {
                 let mut rt = self.runtime.lock();
                 rt.profile_sync.enabled = false;
@@ -1846,7 +1887,11 @@ impl CommunityService {
         } else if rt.volatile.active_until > unix_now() {
             Duration::from_millis(DEFAULT_ACTIVE_POLL_MS)
         } else {
-            Duration::from_millis(DEFAULT_IDLE_POLL_MS)
+            Duration::from_millis(
+                rt.volatile
+                    .server_poll_interval_ms
+                    .unwrap_or(DEFAULT_IDLE_POLL_MS),
+            )
         };
         if let Some((_, _, _, ready_at)) = rt.volatile.pending_dial_hover.as_ref() {
             let until_ready = ready_at.saturating_duration_since(Instant::now());
