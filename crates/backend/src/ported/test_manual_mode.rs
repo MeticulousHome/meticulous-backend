@@ -553,3 +553,58 @@ async fn a_malformed_body_is_rejected() {
     assert_eq!(body_json(&reply)["status"], "error");
     assert_nothing_saved(&app);
 }
+
+/// Regression prevented: saving a manual shot that used custom Max Pressure / Max Flow limits
+/// through `POST /api/v1/profile/from_manual` would silently drop the cross-dimension safety
+/// ceilings on the generated profile stages.
+/// Expected value source: `crates/profile/src/manual_mode.rs` (`source_cross_limits`), preserving
+/// the flow limit (`13.5 ml/s`) on saved pressure stages and the pressure limit (`8.5 bar`) on
+/// saved flow stages.
+/// Bug caught: reverting cross-limit propagation leaves `stages[*].limits` empty while every
+/// legacy test still passes.
+#[tokio::test]
+async fn from_manual_preserves_custom_limits_from_recorded_profile() {
+    let (_dir, app) = profiles_app();
+    let mut profile = profile::build_manual_mode_profile();
+    profile["last_changed"] = json!(SHOT_TIME);
+    profile["stages"][0]["limits"] = json!([{"type": "pressure", "value": 8.5}]);
+    profile["stages"][1]["limits"] = json!([{"type": "flow", "value": 13.5}]);
+
+    let data = json!([
+        pressure_sample(1000, 6.0, 0.0),
+        {
+            "shot": {
+                "pressure": 5.5,
+                "flow": 3.0,
+                "weight": 12.0,
+                "gravimetric_flow": 2.8,
+                "setpoints": {"active": "flow", "flow": 3.0},
+            },
+            "time": 4000,
+            "profile_time": 4000,
+            "status": "Manual flow",
+        }
+    ]);
+    record_shot(&app, NEWER_SHOT_ID, SHOT_TIME, profile, data);
+
+    let reply = from_manual(&app, r#"{"name": "Limited Manual"}"#, &[]).await;
+
+    assert_eq!(
+        reply.status_code(),
+        200,
+        "{}",
+        String::from_utf8_lossy(reply.body())
+    );
+    let saved = &body_json(&reply)["profile"];
+    assert_eq!(saved["name"], "Limited Manual");
+    assert_eq!(saved["stages"][0]["type"], "pressure");
+    assert_eq!(
+        saved["stages"][0]["limits"],
+        json!([{"type": "flow", "value": 13.5}])
+    );
+    assert_eq!(saved["stages"][1]["type"], "flow");
+    assert_eq!(
+        saved["stages"][1]["limits"],
+        json!([{"type": "pressure", "value": 8.5}])
+    );
+}

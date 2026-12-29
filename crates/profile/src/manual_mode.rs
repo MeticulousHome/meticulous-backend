@@ -247,8 +247,56 @@ fn capitalized(control: &str) -> &'static str {
     }
 }
 
+/// Cross-dimension limit from the manual source profile's stages:
+/// a saved `pressure` stage carries the manual profile's `flow` limit and a
+/// saved `flow` stage carries its `pressure` limit. Empty when the source
+/// profile carried no matching limit (preserving legacy `limits: []`).
+fn source_cross_limits(source_profile: &Value, run_control: &str) -> Vec<Value> {
+    let limit_type = if run_control == "pressure" {
+        "flow"
+    } else {
+        "pressure"
+    };
+    let Some(stages) = source_profile.get("stages").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let find_in = |stage: &Value| -> Option<Value> {
+        let limits = stage.get("limits").and_then(Value::as_array)?;
+        for entry in limits {
+            if entry.get("type").and_then(Value::as_str) != Some(limit_type) {
+                continue;
+            }
+            if let Some(num) = is_number(entry.get("value"))
+                && num.as_f64().is_finite()
+                && num.as_f64() > 0.0
+            {
+                return Some(json!({
+                    "type": limit_type,
+                    "value": round_number(num, 1),
+                }));
+            }
+        }
+        None
+    };
+    // Prefer a limit declared on the matching manual stage, else any stage.
+    if let Some(found) = stages
+        .iter()
+        .filter(|stage| stage.get("type").and_then(Value::as_str) == Some(run_control))
+        .find_map(find_in)
+        .or_else(|| stages.iter().find_map(find_in))
+    {
+        return vec![found];
+    }
+    Vec::new()
+}
+
 /// `_stage_from_run(run, index)`.
-fn stage_from_run(run: &Run, index: usize, env: &mut dyn ManualShotEnv) -> Value {
+fn stage_from_run(
+    run: &Run,
+    index: usize,
+    source_profile: &Value,
+    env: &mut dyn ManualShotEnv,
+) -> Value {
     let duration = run
         .points
         .last()
@@ -285,7 +333,10 @@ fn stage_from_run(run: &Run, index: usize, env: &mut dyn ManualShotEnv) -> Value
             "comparison": ">=",
         }]),
     );
-    stage.insert("limits".into(), json!([]));
+    stage.insert(
+        "limits".into(),
+        Value::Array(source_cross_limits(source_profile, run.control)),
+    );
     Value::Object(stage)
 }
 
@@ -304,10 +355,19 @@ pub fn build_profile_from_manual_shot(
         return Err(ManualShotError::NoTargets);
     }
 
+    let empty = Value::Object(Map::new());
+    let source_profile = match shot.get("profile") {
+        Some(profile) if truthy(profile) => profile,
+        _ => &empty,
+    };
+    if !source_profile.is_object() {
+        return Err(pyops::no_attribute_get(source_profile).into());
+    }
+
     let stages: Vec<Value> = runs
         .iter()
         .enumerate()
-        .map(|(index, run)| stage_from_run(run, index + 1, env))
+        .map(|(index, run)| stage_from_run(run, index + 1, source_profile, env))
         .collect();
 
     let final_weight = match runs
@@ -323,14 +383,6 @@ pub fn build_profile_from_manual_shot(
         _ => float_value(MANUAL_MODE_FINAL_WEIGHT_SENTINEL),
     };
 
-    let empty = Value::Object(Map::new());
-    let source_profile = match shot.get("profile") {
-        Some(profile) if truthy(profile) => profile,
-        _ => &empty,
-    };
-    if !source_profile.is_object() {
-        return Err(pyops::no_attribute_get(source_profile).into());
-    }
     let temperature = match source_profile.get("temperature") {
         Some(t) if is_number(Some(t)).is_some() => t.clone(),
         _ => float_value(MANUAL_MODE_TEMPERATURE),
