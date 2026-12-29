@@ -33,6 +33,9 @@ KNOWN_GAPS = {
     "event actuators": "the backend sends the motor and heater values inside 'sensors'",
     "event communication": "the backend sends the pressure and ADC values inside 'sensors'",
     "Temperatures.t_valv": "the backend's sensors payload has no valve temperature",
+    "POST /api/v1/machine/unlock": (
+        "unlockMachine() is for machines on older software, still locked on the factory channel"
+    ),
     "GET /api/v1/auth/request/{}": AUTH_GAP,
     "GET /api/v1/auth/validate": AUTH_GAP,
     "POST /api/v1/auth/pairing": AUTH_GAP,

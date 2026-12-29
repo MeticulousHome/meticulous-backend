@@ -158,7 +158,8 @@ fn ensure_manual_mode_profile_survives_a_failing_save() {
 /// profile the user already set up (renamed, its stage pair reordered, an
 /// uploaded image) survives because the refresh read it before the seeding
 /// looked for it, and its image survives because the image collection ran
-/// after the refresh. A fresh machine gets the profile seeded.
+/// after the refresh. A fresh machine gets the profile seeded, with the
+/// templates the shipped catalog starts a new machine with and nothing else.
 #[tokio::test]
 async fn init_seeds_the_manual_mode_profile_after_refreshing() {
     let image = "0123456789abcdef0123456789abcdef.png";
@@ -216,10 +217,12 @@ async fn init_seeds_the_manual_mode_profile_after_refreshing() {
         .expect("seeded profile");
     assert_eq!(seeded["name"], "Manual mode");
     assert_eq!(seeded["manual"], true);
-    assert_eq!(
-        stored_files(&fresh),
-        vec![format!("{MANUAL_MODE_PROFILE_ID}.json")]
-    );
+    let mut expected = vec![format!("{MANUAL_MODE_PROFILE_ID}.json")];
+    for template in fresh.templates.seeds(&fresh) {
+        expected.push(format!("{}.json", template["id"].as_str().expect("id")));
+    }
+    expected.sort();
+    assert_eq!(stored_files(&fresh), expected);
 }
 
 // --- locating the manual shot ------------------------------------------------

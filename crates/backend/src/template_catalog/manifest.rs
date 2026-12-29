@@ -29,7 +29,7 @@ pub const BACKEND_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct Entry {
     /// The profile as published, served as it is.
     pub profile: Value,
-    /// Whether a new machine's carousel starts with it. Carried, not acted on.
+    /// Whether a new machine's carousel starts with it.
     pub seed: bool,
     pub min_backend: Option<String>,
     pub min_firmware: Option<String>,

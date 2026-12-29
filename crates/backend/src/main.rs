@@ -30,7 +30,6 @@ mod http;
 mod http_client;
 mod imager;
 mod images;
-mod limited_access;
 mod logging;
 mod machine;
 mod machine_info;

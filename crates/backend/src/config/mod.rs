@@ -78,6 +78,9 @@ pub mod keys {
 
     // profiles
     pub const PROFILE_LAST: &str = "LastProfile";
+    /// The carousel got the profiles a new machine starts with, or this is
+    /// not a new machine (`ProfileManager::seed_new_machine`).
+    pub const PROFILES_SEEDED: &str = "default_profiles_seeded";
 
     // manufacturing
     pub const FORCE_MANUFACTURING_ENABLED: &str = "enabled";
@@ -184,7 +187,7 @@ pub fn defaults() -> Value {
             WIFI_AP_PASSWORD: ap_password,
             WIFI_KNOWN_WIFIS: {},
         },
-        PROFILES: {PROFILE_LAST: null},
+        PROFILES: {PROFILE_LAST: null, PROFILES_SEEDED: false},
         MANUFACTURING: {
             FORCE_MANUFACTURING_ENABLED: false,
             LAST_BOOT_MODE: null,

@@ -1,11 +1,11 @@
-//! `simple_profile.py`: the bundled profile limited access serves and new
-//! profiles start from.
+//! `simple_profile.py`: the bundled profile offered as a template when the
+//! catalog has none.
 
 use std::borrow::Cow;
 use std::path::PathBuf;
 
 use parking_lot::Mutex;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 pub struct SimpleProfile {
     path: PathBuf,
@@ -26,7 +26,7 @@ impl SimpleProfile {
     ///
     /// Deliberate change: Python answers `None` for a missing file too
     /// (tests/test_simple_profile.py::test_missing_file_is_empty_not_fatal),
-    /// which leaves a factory machine without its only profile.
+    /// which leaves a machine without a catalog with no template to offer.
     pub fn load(&self) -> Option<Value> {
         let text = match std::fs::read_to_string(&self.path) {
             Ok(text) => Ok(Cow::Owned(text)),
@@ -78,45 +78,19 @@ impl SimpleProfile {
         let cached = self.profile.lock().clone();
         cached.or_else(|| self.load())
     }
-
-    pub fn get_by_id(&self, id: &str) -> Option<Value> {
-        self.get()
-            .filter(|p| p.get("id").and_then(Value::as_str) == Some(id))
-    }
-
-    /// `SimpleProfile.list(full)`: the profile, without stages unless full.
-    pub fn list(&self, full: bool) -> Vec<Value> {
-        let Some(mut profile) = self.get() else {
-            return Vec::new();
-        };
-        if !full && let Some(map) = profile.as_object_mut() {
-            map.shift_remove("stages");
-        }
-        vec![profile]
-    }
-
-    /// `SimpleProfile.defaults()`.
-    pub fn defaults(&self) -> Value {
-        let default: Vec<Value> = self.get().into_iter().collect();
-        json!({"default": default, "community": []})
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// tests/test_simple_profile.py: the bundled profile loads and lists.
+    /// tests/test_simple_profile.py: the bundled profile loads.
     #[test]
     fn bundled_profile() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../simple_profile.json");
         let simple = SimpleProfile::new(path);
         let profile = simple.get().expect("bundled simple profile");
         assert_eq!(profile["id"], "f5db85cc-ab0d-4c81-aee8-bcac7da77141");
-        assert!(simple.list(false)[0].get("stages").is_none());
-        assert!(simple.list(true)[0].get("stages").is_some());
-        assert_eq!(simple.defaults()["community"], json!([]));
-        assert!(simple.get_by_id("nope").is_none());
     }
 
     /// tests/test_simple_profile.py::test_path_override: a file that is
@@ -145,6 +119,5 @@ mod tests {
         std::fs::write(&broken, "{not json").expect("broken profile");
         let simple = SimpleProfile::new(broken);
         assert!(simple.get().is_none());
-        assert_eq!(simple.defaults()["default"], json!([]));
     }
 }
