@@ -29,6 +29,10 @@ pub struct BacklightController {
     brightness_file: PathBuf,
     max_brightness_file: PathBuf,
     max_brightness: Mutex<Option<i64>>,
+    /// Serializes stop-join-spawn-store in `dim()` so overlapping requests
+    /// (such as wake restore racing with an idle dim fade) cannot orphan an
+    /// older fade thread writing concurrently to sysfs.
+    dim_lock: Mutex<()>,
     adjust: Mutex<Option<(Arc<AtomicBool>, JoinHandle<()>)>>,
     /// The saved `screen_brightness` setting every level is scaled by.
     screen_brightness: Mutex<f64>,
@@ -51,6 +55,7 @@ impl BacklightController {
             brightness_file: sysfs_dir.join("brightness"),
             max_brightness_file: sysfs_dir.join("max_brightness"),
             max_brightness: Mutex::new(None),
+            dim_lock: Mutex::new(()),
             adjust: Mutex::new(None),
             screen_brightness: Mutex::new(SCREEN_BRIGHTNESS_MAX),
             level: Mutex::new(1.0),
@@ -110,6 +115,12 @@ impl BacklightController {
         if leave_hardware_alone {
             return;
         }
+        // Signal any active fade immediately before waiting on `dim_lock` so
+        // an in-progress fade exits on its current step.
+        if let Some((stop, _)) = self.adjust.lock().as_ref() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        let _dim = self.dim_lock.lock();
         self.stop_adjust_thread();
         let interpolation = match interpolation.as_str() {
             Some("linear") => Some(Interpolation::Linear),
@@ -316,5 +327,52 @@ mod tests {
         );
         assert_eq!(perceived_to_light(2.0), 1.0);
         assert_eq!(perceived_to_light(f64::NAN), 1.0);
+    }
+
+    /// Protects wake brightness restoration: concurrent `dim()` calls (e.g., an
+    /// idle fade to 0.03 overlapping a wake restore to 1.0) must serialize
+    /// stop-join-spawn so no orphaned fade thread can overwrite the final panel
+    /// brightness after the last request completes.
+    #[test]
+    fn concurrent_dim_calls_never_orphan_a_fade_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("max_brightness"), "100").expect("max");
+        std::fs::write(dir.path().join("brightness"), "50").expect("cur");
+        let controller = Arc::new(BacklightController::new(dir.path().to_path_buf()));
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut threads = Vec::new();
+        for idx in 0..4 {
+            let c = Arc::clone(&controller);
+            let b = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                b.wait();
+                let target = if idx % 2 == 0 { 0.05 } else { 0.9 };
+                c.dim(
+                    &Value::from(target),
+                    &Value::from("curve"),
+                    &Value::from(0.08),
+                    None,
+                    false,
+                );
+            }));
+        }
+        for t in threads {
+            t.join().expect("join caller");
+        }
+
+        // Issue a definitive wake restore to 100% after the concurrent burst.
+        controller.dim(
+            &Value::from(1.0),
+            &Value::from("curve"),
+            &Value::from(0.05),
+            None,
+            false,
+        );
+        controller.wait();
+        // Give any hypothetically orphaned earlier fade thread time to race.
+        std::thread::sleep(Duration::from_millis(100));
+        let final_brightness = read_int(&dir.path().join("brightness")).expect("final");
+        assert_eq!(final_brightness, 100);
     }
 }

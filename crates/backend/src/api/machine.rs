@@ -136,7 +136,12 @@ async fn backlight(app: Arc<App>, req: Request) -> Reply {
         tracing::info!("Dimming to {}", crate::ota::python_str(&brightness));
         let leave_alone = app.emulated() || app.env.hooks.fake_hardware;
         let controller = app.backlight.clone();
+        let guard = app
+            .diagnostics
+            .submit(crate::diagnostics::BlockingKind::Backlight);
         let _ = tokio::task::spawn_blocking(move || {
+            guard.mark_started();
+            let _guard = guard;
             controller.dim(
                 &brightness,
                 &interpolation,

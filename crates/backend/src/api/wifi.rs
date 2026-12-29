@@ -34,10 +34,17 @@ async fn blocking<T: Send + 'static>(
     app: &Arc<App>,
     f: impl FnOnce(&App) -> PyResult<T> + Send + 'static,
 ) -> PyResult<T> {
+    let guard = app
+        .diagnostics
+        .submit(crate::diagnostics::BlockingKind::WifiConfig);
     let app = app.clone();
-    tokio::task::spawn_blocking(move || f(&app))
-        .await
-        .unwrap_or_else(|e| Err(PyError::new("RuntimeError", e.to_string())))
+    tokio::task::spawn_blocking(move || {
+        guard.mark_started();
+        let _guard = guard;
+        f(&app)
+    })
+    .await
+    .unwrap_or_else(|e| Err(PyError::new("RuntimeError", e.to_string())))
 }
 
 /// What tornado does with an exception the handler does not catch.
