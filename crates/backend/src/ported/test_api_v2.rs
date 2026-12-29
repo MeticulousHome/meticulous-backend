@@ -325,41 +325,8 @@ fn community_state_preserves_legacy_qt_dial_pairing_and_queue_on_upgrade() {
     );
 }
 
-#[tokio::test]
-async fn pour_over_session_handles_zero_click_rig_dose_scaling_pouring_and_beverage_calc() {
-    use crate::pour_over_session::{PourOverEquipmentContext, SyncedBrewer, SyncedVessel};
-
-    let (_dir, app) = app();
-    app.profiles.init(&app);
-    app.pour_over.init();
-
-    // Seed synced Community brewer + vessel weights.
-    app.pour_over_session
-        .update_equipment(PourOverEquipmentContext {
-            brewers: vec![SyncedBrewer {
-                id: "brewer-v60".into(),
-                variant_id: Some("var-v60-02".into()),
-                label: "Plastic V60 02".into(),
-                weight_g: 93.0,
-                wet_filter_offset_g: 5.0,
-                effective_weight_g: 98.0,
-                is_default: true,
-                weight_source: "measured".into(),
-                is_estimate: false,
-                weight_clusters: Vec::new(),
-            }],
-            vessels: vec![SyncedVessel {
-                id: "vessel-range".into(),
-                name: "Range Server".into(),
-                weight_g: 215.0,
-                sample_count: 5,
-                auto_learned: false,
-            }],
-            default_brewer_id: Some("brewer-v60".into()),
-            updated_at: Some("2026-12-08T12:00:00Z".into()),
-        });
-
-    // Save a 2-pour profile (15g -> 45g / 225g).
+/// Saves a 2-pour profile (15g -> 45g / 225g) and returns its id.
+async fn save_two_pour_profile(app: &std::sync::Arc<crate::app::App>) -> String {
     let profile_id = Uuid::new_v4().to_string();
     let profile_payload = json!({
         "version": 1,
@@ -409,13 +376,51 @@ async fn pour_over_session_handles_zero_click_rig_dose_scaling_pouring_and_bever
     })
     .to_string();
     let put = call(
-        &app,
+        app,
         Method::PUT,
         &format!("/api/v2/profiles/{profile_id}"),
         profile_payload,
     )
     .await;
     assert_eq!(put.status_code(), 200);
+    profile_id
+}
+
+#[tokio::test]
+async fn pour_over_session_handles_zero_click_rig_dose_scaling_pouring_and_beverage_calc() {
+    use crate::pour_over_session::{PourOverEquipmentContext, SyncedBrewer, SyncedVessel};
+
+    let (_dir, app) = app();
+    app.profiles.init(&app);
+    app.pour_over.init();
+
+    // Seed synced Community brewer + vessel weights.
+    app.pour_over_session
+        .update_equipment(PourOverEquipmentContext {
+            brewers: vec![SyncedBrewer {
+                id: "brewer-v60".into(),
+                variant_id: Some("var-v60-02".into()),
+                label: "Plastic V60 02".into(),
+                weight_g: 93.0,
+                wet_filter_offset_g: 5.0,
+                effective_weight_g: 98.0,
+                is_default: true,
+                weight_source: "measured".into(),
+                is_estimate: false,
+                weight_clusters: Vec::new(),
+            }],
+            vessels: vec![SyncedVessel {
+                id: "vessel-range".into(),
+                name: "Range Server".into(),
+                weight_g: 215.0,
+                sample_count: 5,
+                auto_learned: false,
+            }],
+            default_brewer_id: Some("brewer-v60".into()),
+            updated_at: Some("2026-12-08T12:00:00Z".into()),
+        });
+
+    let profile_id = save_two_pour_profile(&app).await;
 
     // 1. Start profile session -> auto-selects V60 02 (98g) and waits for rig.
     let started = call(
@@ -1353,7 +1358,8 @@ async fn pour_over_handles_shake_to_level_ready_lift_mug_autosave_and_idle_timeo
         app.pour_over_session
             .tick_scale_frame(&app, Some(t), w, 3.75);
     }
-    // Lift entire mug off scale (0g) -> enters paused with countdown, auto-saves after 3s!
+    // Lift entire mug off scale (0g) -> enters paused with countdown, auto-saves after 15s: a free
+    // pour has no recipe to tell that the water is all in.
     app.pour_over_session
         .tick_scale_frame(&app, Some(60_000.0), 0.0, 0.0);
     app.pour_over_session
@@ -1363,7 +1369,11 @@ async fn pour_over_handles_shake_to_level_ready_lift_mug_autosave_and_idle_timeo
     assert!(paused.pause_auto_save_sec.is_some());
 
     app.pour_over_session
-        .tick_scale_frame(&app, Some(63_200.0), 0.0, 0.0);
+        .tick_scale_frame(&app, Some(74_900.0), 0.0, 0.0);
+    assert_eq!(app.pour_over_session.snapshot().stage, "paused");
+
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(75_000.0), 0.0, 0.0);
     let auto_saved = app.pour_over_session.snapshot();
     assert_eq!(auto_saved.stage, "result");
     assert!(auto_saved.saved_file.is_some());
@@ -1383,6 +1393,87 @@ async fn pour_over_handles_shake_to_level_ready_lift_mug_autosave_and_idle_timeo
         .tick_scale_frame(&app, Some(401_000.0), 0.0, 0.0);
     assert_eq!(app.pour_over_session.snapshot().stage, "idle");
     assert!(!app.pour_over_session.snapshot().active);
+}
+
+/// 1. Regression prevented: taking everything off the scale between two pours, for example to
+///    swirl it in the hand, ends the brew and saves it with half its water.
+/// 2. Expected values: `AUTO_FINISH_EMPTY_SCALE_MS` (15 s) while the recipe has pours left and
+///    `AUTO_FINISH_EMPTY_SCALE_RECIPE_POURED_MS` (3 s) after the last, in `pour_over_session.rs`.
+/// 3. Bug caught: one wait for both cases. With 3 s the swirl ends the brew; with 15 s the
+///    finished brew is still `paused` at the end.
+#[tokio::test]
+async fn an_empty_scale_ends_a_brew_quickly_only_once_the_recipe_is_poured() {
+    let (_dir, app) = app();
+    app.pour_over.init();
+    let profile_id = save_two_pour_profile(&app).await;
+    let scale = |t_ms: f64, weight_g: f64, flow: f64| {
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t_ms), weight_g, flow);
+        app.pour_over_session.snapshot()
+    };
+    let started = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "profile", "profileId": profile_id }).to_string(),
+    )
+    .await;
+    assert_eq!(started.status_code(), 200);
+    scale(1_000.0, 300.0, 0.0);
+    let armed = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "armReady": true }).to_string(),
+    )
+    .await;
+    assert_eq!(armed.status_code(), 200);
+    scale(2_000.0, 300.0, 0.0);
+
+    // First pour: 45 g in 15 s, then the bloom.
+    for step in 1..=60 {
+        let step = f64::from(step);
+        scale(2_000.0 + step * 250.0, 300.0 + step * 0.75, 3.0);
+    }
+    for t in [18_000.0, 19_000.0, 20_000.0, 60_000.0] {
+        scale(t, 345.0, 0.0);
+    }
+    let bloom = app.pour_over_session.snapshot();
+    assert_eq!(
+        (bloom.stage.as_str(), bloom.water_poured_g),
+        ("waiting", 45.0)
+    );
+
+    // Everything off the scale for 14 s, and back: the brew goes on.
+    let lifted = scale(61_000.0, 0.0, 0.0);
+    assert_eq!(lifted.stage, "paused");
+    assert_eq!(lifted.pause_auto_save_sec, Some(15));
+    assert_eq!(scale(65_000.0, 0.0, 0.0).stage, "paused");
+    assert_eq!(scale(75_000.0, 0.0, 0.0).stage, "paused");
+    for t in [75_500.0, 76_000.0, 76_500.0, 77_000.0] {
+        scale(t, 345.0, 0.0);
+    }
+    assert_eq!(app.pour_over_session.snapshot().stage, "waiting");
+
+    // Second and last pour: 180 g in 45 s.
+    for step in 1..=180 {
+        let step = f64::from(step);
+        scale(77_000.0 + step * 250.0, 345.0 + step, 4.0);
+    }
+    for t in [123_000.0, 124_000.0, 125_000.0] {
+        scale(t, 525.0, 0.0);
+    }
+    assert_eq!(app.pour_over_session.snapshot().stage, "drawdown");
+
+    // The cup is taken away: saved after 3 s.
+    let lifted = scale(150_000.0, 0.0, 0.0);
+    assert_eq!(lifted.stage, "paused");
+    assert_eq!(lifted.pause_auto_save_sec, Some(3));
+    assert_eq!(scale(152_900.0, 0.0, 0.0).stage, "paused");
+    let done = scale(153_000.0, 0.0, 0.0);
+    assert_eq!(done.stage, "result");
+    assert_eq!(done.water_poured_g, 225.0);
+    assert!(done.saved_file.is_some());
 }
 
 /// Starts a Free Pour on a 300 g rig and pours 180 g of water by t = 58 s, then lets the

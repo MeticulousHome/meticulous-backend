@@ -76,7 +76,8 @@ const AUTO_FINISH_YIELD_STABLE_RANGE_G: f64 = 1.5;
 const AUTO_FINISH_YIELD_MAX_WAIT_MS: f64 = 3000.0;
 const AUTO_FINISH_MIN_WATER_G: f64 = 20.0;
 const AUTO_FINISH_MIN_ELAPSED_MS: f64 = 15_000.0;
-const AUTO_FINISH_EMPTY_SCALE_MS: f64 = 3_000.0;
+const AUTO_FINISH_EMPTY_SCALE_MS: f64 = 15_000.0;
+const AUTO_FINISH_EMPTY_SCALE_RECIPE_POURED_MS: f64 = 3_000.0;
 const AUTO_FINISH_EMPTY_MIN_ELAPSED_MS: f64 = 45_000.0;
 const AUTO_FINISH_EMPTY_MIN_WATER_G: f64 = 40.0;
 const PREP_GROUNDS_ADD_MAX_DURATION_MS: f64 = 8_000.0;
@@ -1244,6 +1245,21 @@ impl LiveSession {
 
     fn target_water_g(&self) -> Option<f64> {
         self.pour_targets.last().map(|t| t.stop_weight_g)
+    }
+
+    /// Every pour of the recipe is in. Never true without a recipe.
+    fn recipe_poured(&self) -> bool {
+        !self.pour_targets.is_empty() && self.completed_target_count >= self.pour_targets.len()
+    }
+
+    /// How long the scale stays empty before the brew is saved. With pours left, or no recipe to
+    /// tell, everything may be off the scale for a swirl: only a poured recipe finishes quickly.
+    fn empty_scale_finish_ms(&self) -> f64 {
+        if self.recipe_poured() {
+            AUTO_FINISH_EMPTY_SCALE_RECIPE_POURED_MS
+        } else {
+            AUTO_FINISH_EMPTY_SCALE_MS
+        }
     }
 
     fn active_target(&self) -> Option<PourTarget> {
@@ -2817,23 +2833,23 @@ impl PourOverSessionManager {
             }
 
             if !auto_finished {
-                // Whole-mug lift auto-save: if scale stays empty (< 15g) for 15s after a real
-                // brew (>= 45s elapsed, >= 40g poured) with no calibrated server yield, save cleanly.
+                // Whole-mug lift auto-save: if scale stays empty (< 15g) for 15s (3s once the recipe
+                // is poured) after a real brew (>= 45s elapsed, >= 40g poured) with no calibrated
+                // server yield, save cleanly.
                 if session.beverage_g.is_none()
                     && raw_weight_g < EMPTY_SCALE_MAX_WEIGHT_G
                     && session.peak_water_g >= AUTO_FINISH_EMPTY_MIN_WATER_G
                     && lift_brew_elapsed_ms >= AUTO_FINISH_EMPTY_MIN_ELAPSED_MS
                 {
+                    let finish_ms = session.empty_scale_finish_ms();
                     let empty_done = session.empty_pause_stability.update(
                         now,
                         raw_weight_g,
                         LIFT_RETURN_STABLE_RANGE_G,
-                        AUTO_FINISH_EMPTY_SCALE_MS,
+                        finish_ms,
                     );
-                    let prog = session
-                        .empty_pause_stability
-                        .progress(now, AUTO_FINISH_EMPTY_SCALE_MS);
-                    let rem = ((1.0 - prog) * (AUTO_FINISH_EMPTY_SCALE_MS / 1000.0)).ceil() as u32;
+                    let prog = session.empty_pause_stability.progress(now, finish_ms);
+                    let rem = ((1.0 - prog) * (finish_ms / 1000.0)).ceil() as u32;
                     session.pause_auto_save_sec = Some(rem.max(1));
                     if empty_done {
                         if let Some(lift_ms) = session.lift_candidate_ms
@@ -2930,9 +2946,7 @@ impl PourOverSessionManager {
                         session.flow_gps = 0.0;
                         session.flow_estimator.reanchor(now, resumed_water_g);
                         session.detector.reset();
-                        let all_done = !session.pour_targets.is_empty()
-                            && session.completed_target_count >= session.pour_targets.len();
-                        session.stage = if all_done {
+                        session.stage = if session.recipe_poured() {
                             "drawdown".into()
                         } else {
                             "waiting".into()
@@ -3116,15 +3130,15 @@ impl PourOverSessionManager {
                     && session.peak_water_g >= AUTO_FINISH_EMPTY_MIN_WATER_G
                     && lift_brew_elapsed_ms >= AUTO_FINISH_EMPTY_MIN_ELAPSED_MS
                 {
+                    let finish_ms = session.empty_scale_finish_ms();
                     session.empty_pause_stability.reset();
                     let _ = session.empty_pause_stability.update(
                         now,
                         raw_weight_g,
                         LIFT_RETURN_STABLE_RANGE_G,
-                        AUTO_FINISH_EMPTY_SCALE_MS,
+                        finish_ms,
                     );
-                    session.pause_auto_save_sec =
-                        Some((AUTO_FINISH_EMPTY_SCALE_MS / 1000.0).ceil() as u32);
+                    session.pause_auto_save_sec = Some((finish_ms / 1000.0).ceil() as u32);
                 } else {
                     session.empty_pause_stability.reset();
                     session.pause_auto_save_sec = None;
@@ -3529,9 +3543,7 @@ impl PourOverSessionManager {
                                 end_time_ms,
                                 Some(end_sample.weight_g),
                             ) {
-                                let all_done = !session.pour_targets.is_empty()
-                                    && session.completed_target_count >= session.pour_targets.len();
-                                session.stage = if all_done {
+                                session.stage = if session.recipe_poured() {
                                     "drawdown".into()
                                 } else {
                                     "waiting".into()
