@@ -1060,6 +1060,75 @@ async fn loading_a_schema_invalid_profile_body_is_rejected_before_the_esp32() {
     fx.assert_nothing_sent();
 }
 
+/// Regression prevented: a profile whose stage over the piston position asks for
+/// 0 bar is saved or started, and the shot hangs; or it is refused and nobody at
+/// the machine learns why.
+/// Expected values: 400 with the message of
+/// `profile::validate_piston_position_minimum` as `error` (the app shows it as
+/// is) from every route that saves or loads, and on a load that message as a
+/// notification, as for a stressed motor.
+/// Bug caught: the check missing from one of the routes, its message reported as
+/// `failed to load profile`, or a check inside `validate_profile`, which drops a
+/// profile already on disk from the list at boot.
+#[tokio::test]
+async fn a_piston_position_stage_under_its_minimum_is_refused_with_the_reason() {
+    let mut profile = example_profile();
+    profile["variables"] = json!([]);
+    profile["stages"] = json!([{
+        "name": "Spring Stroke",
+        "key": "spring_1",
+        "type": "pressure",
+        "dynamics": {
+            "points": [[0, 6], [10, 0]],
+            "over": "piston_position",
+            "interpolation": "linear"
+        },
+        "exit_triggers": [{"type": "time", "value": 65, "relative": true, "comparison": ">="}],
+        "limits": []
+    }]);
+    let id = profile["id"].as_str().expect("id").to_string();
+    let reason = profile::validate_piston_position_minimum(&profile)
+        .expect_err("under the minimum")
+        .to_string();
+    let refusal = json!({"status": "error", "error": reason});
+
+    let fx = Fx::new();
+    let saved = fx.post_json("/profile/save", &profile).await;
+    assert_eq!(saved.status_code(), 400);
+    assert_eq!(body_json(&saved), refusal);
+    let saved = call(
+        &fx.app,
+        Method::POST,
+        "/api/v2/profiles",
+        profile.to_string(),
+    )
+    .await;
+    assert_eq!(saved.status_code(), 400);
+    assert_eq!(body_json(&saved)["error"], reason);
+    fx.assert_nothing_persisted();
+    assert_eq!(fx.notifications(), vec![]);
+
+    let loaded = fx.post_json("/profile/load", &profile).await;
+    assert_eq!(loaded.status_code(), 400);
+    assert_eq!(body_json(&loaded), refusal);
+    let warning = Some(crate::images::WARNING_TRIANGLE_IMAGE.to_string());
+    assert_eq!(fx.notifications(), vec![(reason.clone(), warning)]);
+    fx.assert_nothing_sent();
+
+    // Saved by an earlier version: still listed, so it can be edited, but not started.
+    std::fs::write(
+        fx.profiles_dir().join(format!("{id}.json")),
+        profile.to_string(),
+    )
+    .expect("profile file");
+    fx.app.profiles.refresh_profile_list(&fx.app);
+    assert_eq!(fx.get_json(&format!("/profile/get/{id}")).await["id"], id);
+    let loaded = fx.get(&format!("/profile/load/{id}")).await;
+    assert_eq!(loaded.status_code(), 400);
+    assert_eq!(body_json(&loaded), refusal);
+    assert_eq!(fx.uart(), Vec::<u8>::new());
+}
+
 /// tests/test_api_profiles.py::TestEspressoProfileRoutes::test_loading_a_profile_body_with_an_undefined_variable_is_rejected
 #[tokio::test]
 async fn loading_a_profile_body_with_an_undefined_variable_is_rejected() {

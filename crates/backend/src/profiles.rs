@@ -177,6 +177,10 @@ pub enum ProfileError {
     /// and message, for `"variable error: {class}:{message}"`.
     #[error("{message}")]
     Variable { class: String, message: String },
+    /// A stage over the piston position asks for too little: the HTTP layer
+    /// answers the message as it is, for the user to read.
+    #[error("{0}")]
+    PistonPositionMinimum(String),
     #[error("{0}")]
     Other(String),
 }
@@ -190,6 +194,9 @@ impl From<profile::ProfileError> for ProfileError {
                     class: err.class_name().to_string(),
                     message: err.to_string(),
                 }
+            }
+            profile::ProfileError::PistonPositionMinimum(message) => {
+                ProfileError::PistonPositionMinimum(message)
             }
             other => ProfileError::Other(other.to_string()),
         }
@@ -448,6 +455,7 @@ impl ProfileManager {
         self.handle_accent_color(&mut data);
         if !skip_validation {
             validate_profile(app, &data)?;
+            profile::validate_piston_position_minimum(&data)?;
         }
         let now = now_seconds();
         if set_last_changed && let Some(map) = data.as_object_mut() {
@@ -602,7 +610,12 @@ impl ProfileManager {
         );
         tracing::info!("processing simplified profile");
         let started = std::time::Instant::now();
-        let program = prepare_for_esp32(app, &data)?;
+        let program = prepare_for_esp32(app, &data).inspect_err(|error| {
+            // Whoever pressed start is at the machine: say there why nothing happens.
+            if let ProfileError::PistonPositionMinimum(message) = error {
+                app.alarms.notify(message, WARNING_TRIANGLE_IMAGE);
+            }
+        })?;
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         if ms > 10.0 {
             tracing::info!("Preprocessing and variable expansion took {} ms", ms as u64);

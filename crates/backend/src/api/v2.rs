@@ -168,6 +168,9 @@ fn map_profile_error(err: UnifiedProfileError) -> Reply {
         UnifiedProfileError::Espresso(ProfileError::Validation(message)) => {
             error(400, format!("JSON validation error: {message}"))
         }
+        UnifiedProfileError::Espresso(ProfileError::PistonPositionMinimum(message)) => {
+            error(400, message)
+        }
         UnifiedProfileError::Espresso(e) => Reply::base().status(400).json(json!({
             "status": "error",
             "error": "failed to save profile",

@@ -9,7 +9,7 @@ use common::{TestEnv, dumps, md5_hex, repo_json};
 use profile::manual_mode::build_profile_from_manual_shot;
 use profile::{
     ESP32_PROFILE_FIELDS, ProfileError, ProgramSettings, ReferenceIds, build_manual_mode_profile,
-    prepare_for_esp32, validate_profile,
+    prepare_for_esp32, validate_piston_position_minimum, validate_profile,
 };
 use serde_json::{Map, Value, json};
 
@@ -88,6 +88,81 @@ fn sent(profile: &Value) -> Result<Value, ProfileError> {
         &ProgramSettings::default(),
         &mut ReferenceIds::default(),
     )
+}
+
+/// Regression prevented: a stage over the piston position that asks for 0 bar or
+/// 0 ml/s anywhere on its curve stops the piston, and the curve with it, so the
+/// shot hangs mid-stage.
+///
+/// Expected values: `PISTON_POSITION_MINIMUM_SETPOINT` (0.1) and the message of
+/// `validate_piston_position_minimum`, both in `crates/profile/src/profiles.rs`.
+///
+/// Bug caught: checking only the first point, or the raw points before their
+/// variables resolve; and a rule that also refuses curves that rise, power
+/// stages or stages over time.
+#[test]
+fn a_stage_over_the_piston_position_needs_its_minimum_at_every_point() {
+    let check = |kind: &str, over: &str, points: Value| {
+        let mut profile = simple_profile();
+        profile["variables"] = json!([
+            {"key": "low", "name": "Low", "type": "pressure", "value": 0.05}
+        ]);
+        profile["stages"] = json!([{
+            "name": "Spring Stroke",
+            "key": "spring_1",
+            "type": kind,
+            "dynamics": {"points": points, "over": over, "interpolation": "linear"},
+            "exit_triggers": [
+                {"type": "time", "value": 65, "relative": true, "comparison": ">="}
+            ],
+            "limits": []
+        }]);
+        // The schema accepts them all, so a profile already on disk stays in the list.
+        assert_eq!(validate_profile(&profile), Ok(()));
+        let result = validate_piston_position_minimum(&profile);
+        assert_eq!(
+            sent(&profile).map(|_| ()),
+            result,
+            "loading applies the same rule"
+        );
+        result.map_err(|error| error.to_string())
+    };
+
+    let piston = "piston_position";
+    assert_eq!(
+        check("pressure", piston, json!([[0, 6], [10, 0], [20, 6]])),
+        Err(
+            "Stage \"Spring Stroke\" asks for 0 bar at point 2. A stage that follows the piston \
+             position needs at least 0.1 bar at every point, or the piston can stop. Raise that \
+             point to 0.1 bar or more."
+                .to_string()
+        )
+    );
+    assert!(check("pressure", piston, json!([[0, 0], [10, 6]])).is_err());
+    assert!(
+        check("flow", piston, json!([[0, 2], [10, 0.09]]))
+            .is_err_and(|m| m.contains("0.09 ml/s at point 2"))
+    );
+    assert!(
+        check("pressure", piston, json!([[0, 6], [10, "$low"]]))
+            .is_err_and(|m| m.contains("0.05 bar"))
+    );
+
+    // At the minimum, with the rounding an editor that steps by 0.1 leaves.
+    assert_eq!(
+        check("pressure", piston, json!([[0, 0.1], [10, 0.7 - 0.6]])),
+        Ok(())
+    );
+    // Rising curves, power down to negative values and stages over time are fine.
+    assert_eq!(
+        check("pressure", piston, json!([[0, 2.5], [1.5, 8.8], [34, 3]])),
+        Ok(())
+    );
+    assert_eq!(
+        check("power", piston, json!([[0, 50], [10, 0], [20, -20]])),
+        Ok(())
+    );
+    assert_eq!(check("pressure", "time", json!([[0, 6], [10, 0]])), Ok(()));
 }
 
 /// `test_save_rejects_a_profile_missing_a_required_field`.

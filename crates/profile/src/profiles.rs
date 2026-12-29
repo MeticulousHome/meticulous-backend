@@ -45,6 +45,11 @@ pub const MANUAL_MODE_AUTHOR_ID: &str = "00000000-0000-0000-0000-000000000000";
 /// The author id `refresh_profile_list` gives a profile without one.
 pub const ZERO_AUTHOR_ID: &str = "00000000-0000-0000-0000-000000000000";
 
+/// The least pressure (bar) or flow (ml/s) a stage over the piston position
+/// may ask for. The firmware raises lower targets to the same value
+/// (`PISTON_POSITION_MIN_SETPOINT` in EspressoProfileEngine.h).
+pub const PISTON_POSITION_MINIMUM_SETPOINT: f64 = 0.1;
+
 static ESPRESSO_VALIDATOR: LazyLock<Validator> = LazyLock::new(|| {
     Validator::from_json(ESPRESSO_PROFILE_SCHEMA, false)
         .expect("the vendored espresso profile schema loads (checked by the crate's tests)")
@@ -64,6 +69,8 @@ pub fn espresso_validator() -> &'static Validator {
 /// - on `POST /profile/load`, a `Preprocess` error whose
 ///   [`PreprocessError::is_variable_error`] holds: 400
 ///   `{"status": "error", "error": "variable error: <class_name>:<message>"}`;
+/// - `PistonPositionMinimum`: 400 `{"status": "error", "error": "<message>"}`
+///   on save and load alike;
 /// - anything else on load: 400 `{"status": "error", "error": "failed to load profile <message>"}`;
 /// - anything else on save: 400
 ///   `{"status": "error", "error": "failed to save profile", "cause": "<message>"}`.
@@ -81,6 +88,10 @@ pub enum ProfileError {
     /// `jsonschema.validate` raised this `best_match` error.
     #[error("{}", .0.message)]
     Schema(Box<ValidationError>),
+    /// A stage over the piston position asks for less than
+    /// [`PISTON_POSITION_MINIMUM_SETPOINT`]; the message is for the user.
+    #[error("{0}")]
+    PistonPositionMinimum(String),
     /// `build_manual_program` failed.
     #[error("{0}")]
     Program(ProgramError),
@@ -92,7 +103,7 @@ impl ProfileError {
         match self {
             ProfileError::Preprocess(err) => err.class_name(),
             ProfileError::MissingId => "KeyError",
-            ProfileError::Schema(_) => "ValidationError",
+            ProfileError::Schema(_) | ProfileError::PistonPositionMinimum(_) => "ValidationError",
             ProfileError::Program(err) => err.class_name(),
         }
     }
@@ -136,6 +147,53 @@ pub fn validate_profile(data: &Value) -> Result<(), ProfileError> {
         .map_err(ProfileError::Schema)
 }
 
+/// Deliberate fix: Python accepted a stage over the piston position that asks
+/// for 0 bar or 0 ml/s. The piston does not move at 0, so the position, and
+/// with it the target, never changes again and the stage hangs until another
+/// exit trigger ends it. Every point needs [`PISTON_POSITION_MINIMUM_SETPOINT`],
+/// not only the first. The curve may rise or fall, and power stages may go to
+/// 0 or below, which retracts the piston.
+///
+/// Apart from [`validate_profile`] so a profile already on disk stays in the
+/// list, where it can be edited.
+pub fn validate_piston_position_minimum(data: &Value) -> Result<(), ProfileError> {
+    // An editor that steps by 0.1 may write 0.09999999999999998.
+    const ROUNDING: f64 = 1e-9;
+    let profile = process_variables(data)?;
+    let stages = profile.get("stages").and_then(Value::as_array);
+    for (index, stage) in stages.into_iter().flatten().enumerate() {
+        let unit = match stage.get("type").and_then(Value::as_str) {
+            Some("pressure") => "bar",
+            Some("flow") => "ml/s",
+            _ => continue,
+        };
+        let dynamics = &stage["dynamics"];
+        if dynamics["over"] != "piston_position" {
+            continue;
+        }
+        let points = dynamics["points"].as_array();
+        for (point, setpoint) in points.into_iter().flatten().enumerate() {
+            let Some(setpoint) = setpoint.get(1).and_then(Value::as_f64) else {
+                continue;
+            };
+            if setpoint < PISTON_POSITION_MINIMUM_SETPOINT - ROUNDING {
+                let name = match stage["name"].as_str().map(str::trim) {
+                    Some(name) if !name.is_empty() => format!("\"{name}\""),
+                    _ => (index + 1).to_string(),
+                };
+                return Err(ProfileError::PistonPositionMinimum(format!(
+                    "Stage {name} asks for {setpoint} {unit} at point {}. A stage that follows \
+                     the piston position needs at least {PISTON_POSITION_MINIMUM_SETPOINT} {unit} \
+                     at every point, or the piston can stop. Raise that point to \
+                     {PISTON_POSITION_MINIMUM_SETPOINT} {unit} or more.",
+                    point + 1
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `ProfileManager._profile_for_esp32(profile)`: the runtime fields, in
 /// `ESP32_PROFILE_FIELDS` order.
 pub fn profile_for_esp32(profile: &Value) -> Value {
@@ -164,6 +222,7 @@ pub fn prepare_for_esp32(
     reference_ids: &mut ReferenceIds,
 ) -> Result<Value, ProfileError> {
     validate_profile(data)?;
+    validate_piston_position_minimum(data)?;
     let preprocessed = process_variables(data)?;
     let program = if data.get("manual") == Some(&Value::Bool(true)) {
         build_manual_program(&preprocessed, settings, reference_ids)?
