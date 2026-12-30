@@ -101,6 +101,7 @@ enum Command {
 
 fn main() -> std::process::ExitCode {
     tune_allocator();
+    install_tls_provider();
     let cli = Cli::parse();
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => serve(),
@@ -137,6 +138,15 @@ fn tune_allocator() {
         nix::libc::mallopt(nix::libc::M_ARENA_MAX, 2);
         nix::libc::mallopt(nix::libc::M_MMAP_THRESHOLD, 4 << 20);
     }
+}
+
+/// The dependencies compile rustls with both `ring` and `aws-lc-rs`. With two
+/// providers rustls does not choose one: a client that relies on the process
+/// default panics on its first TLS connection, as tokio-tungstenite did on
+/// Community's `wss://` sockets (`doorbell.rs`, `live_relay.rs`). An error
+/// only means a provider is already installed, which is as good.
+fn install_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 fn serve() -> std::process::ExitCode {
@@ -267,4 +277,15 @@ fn after_listen(app: &Arc<app::App>) {
     // harness, the emulator).
     tokio::spawn(template_catalog::run_refresher(app.clone()));
     app.imager.flash_if_required();
+}
+
+#[cfg(test)]
+mod tests {
+    /// `ClientConfig::builder()` panics when rustls has two providers and none
+    /// is installed.
+    #[test]
+    fn a_tls_client_can_be_built_once_the_provider_is_installed() {
+        super::install_tls_provider();
+        let _ = rustls::ClientConfig::builder();
+    }
 }
