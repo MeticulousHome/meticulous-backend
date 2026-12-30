@@ -34,8 +34,10 @@ use crate::pour_over_session::PourOverLiveState;
 pub const TAP_CAPACITY: usize = 32;
 const WS_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 const HTTP_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
-const PRE_EXTRACT_WS_INTERVAL: Duration = Duration::from_secs(2);
-const PRE_EXTRACT_HTTP_INTERVAL: Duration = Duration::from_secs(5);
+const PRE_EXTRACT_WS_INTERVAL: Duration = Duration::from_millis(500);
+const PRE_EXTRACT_HTTP_INTERVAL: Duration = Duration::from_secs(2);
+const PRE_EXTRACT_TEMP_HTTP_MIN_INTERVAL: Duration = Duration::from_secs(1);
+const PRE_EXTRACT_TEMP_HTTP_DELTA_C: f64 = 1.0;
 const BREAKER_BACKOFF_SECS: &[u64] = &[2, 4, 8];
 const PRIORITY_RETRY_DELAYS: &[Duration] = &[
     Duration::from_secs(1),
@@ -332,6 +334,7 @@ struct OpenStreamNotifyMeta {
     target_temp_c: Option<f64>,
     current_temp_c: Option<f64>,
     stage_name: Option<String>,
+    heating_algorithm: Option<&'static str>,
 }
 
 /// Spawns a completely non-blocking background handshake to mint an ephemeral
@@ -366,6 +369,12 @@ fn spawn_direct_ws_opener(
             }
             if let Some(stage) = meta.stage_name {
                 obj.insert("stageName".into(), json!(stage));
+            }
+            if let Some(algo) = meta.heating_algorithm {
+                obj.insert("heatingAlgorithm".into(), json!(algo));
+                if let Some(scale) = legacy_temperature_scale_for_algorithm(Some(algo)) {
+                    obj.insert("temperatureScale".into(), json!(scale));
+                }
             }
         }
         let Ok(body_bytes) = serde_json::to_vec(&open_body) else {
@@ -546,6 +555,9 @@ struct ActiveEspressoRelay {
     target_weight_g: Option<f64>,
     target_temp_c: Option<f64>,
     current_temp_c: Option<f64>,
+    heating_algorithm: Option<&'static str>,
+    heating_eta_s: Option<f64>,
+    last_keyframe_temp_c: Option<f64>,
     stage_names: Vec<String>,
     last_state: String,
     last_stage_name: Option<String>,
@@ -583,6 +595,30 @@ struct ActivePourOverRelay {
     consecutive_failures: Arc<AtomicU32>,
     breaker_trip_count: Arc<AtomicU32>,
     breaker_tripped: Arc<AtomicBool>,
+}
+
+fn active_heating_algorithm(app: &App) -> Option<&'static str> {
+    app.machine.esp_info().map(|info| {
+        if info.temperature_controls_supported() {
+            "v4"
+        } else {
+            "legacy"
+        }
+    })
+}
+
+fn legacy_temperature_scale_for_algorithm(heating_algorithm: Option<&str>) -> Option<&'static str> {
+    match heating_algorithm {
+        Some("v4") => Some("precise"),
+        Some("legacy") => Some("classic"),
+        _ => None,
+    }
+}
+
+fn resolve_heating_eta_s(sensors: Option<&esp::SensorData>) -> Option<f64> {
+    sensors
+        .and_then(|s| s.heating_eta_s.as_f64())
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 3600.0)
 }
 
 fn read_loaded_profile_hints(app: &App) -> (Option<f64>, Option<f64>, Vec<String>) {
@@ -827,6 +863,12 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                 .get("setpoints")
                                 .and_then(|s| opt_json_f64(s, "temperature"))
                                 .filter(|v| *v > 0.0 && *v < 150.0);
+                            let heating_algorithm = active_heating_algorithm(&app);
+                            let heating_eta_s = if !extracting {
+                                resolve_heating_eta_s(app.machine.sensor_sensors().as_ref())
+                            } else {
+                                None
+                            };
 
                             let relay = espresso.get_or_insert_with(|| {
                                 let (target_weight_g, hint_target_temp_c, stage_names) = read_loaded_profile_hints(&app);
@@ -841,6 +883,7 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                         target_temp_c: resolved_target_temp,
                                         current_temp_c: live_temp_c,
                                         stage_name: stage_name.clone(),
+                                        heating_algorithm,
                                     }),
                                 );
                                 ActiveEspressoRelay {
@@ -852,6 +895,9 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                     target_weight_g,
                                     target_temp_c: resolved_target_temp,
                                     current_temp_c: live_temp_c,
+                                    heating_algorithm,
+                                    heating_eta_s,
+                                    last_keyframe_temp_c: None,
                                     stage_names,
                                     last_state: state_str.clone(),
                                     last_stage_name: stage_name.clone(),
@@ -930,6 +976,7 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                         target_temp_c: live_target_temp_c.or(relay.target_temp_c),
                                         current_temp_c: live_temp_c,
                                         stage_name: stage_name.clone(),
+                                        heating_algorithm,
                                     }),
                                 );
                                 relay.consecutive_failures.store(0, Ordering::Relaxed);
@@ -972,6 +1019,10 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                             if live_temp_c.is_some() {
                                 relay.current_temp_c = live_temp_c;
                             }
+                            if heating_algorithm.is_some() {
+                                relay.heating_algorithm = heating_algorithm;
+                            }
+                            relay.heating_eta_s = heating_eta_s;
                             if live_target_temp_c.is_some() {
                                 relay.target_temp_c = live_target_temp_c;
                             }
@@ -1090,6 +1141,7 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                                         target_temp_c,
                                         current_temp_c: None,
                                         stage_name: Some(snap.stage.clone()),
+                                        heating_algorithm: None,
                                     }),
                                 );
                                 pour_over = Some(ActivePourOverRelay {
@@ -1301,10 +1353,24 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                         } else {
                             KEYFRAME_INTERVAL
                         };
-                        if relay.dirty_stage || now.duration_since(relay.last_flush) >= interval {
+                        let pre_extract_temp_crossed = !relay.last_extracting
+                            && now.duration_since(relay.last_keyframe)
+                                >= PRE_EXTRACT_TEMP_HTTP_MIN_INTERVAL
+                            && match (relay.current_temp_c, relay.last_keyframe_temp_c) {
+                                (Some(cur), Some(prev)) => {
+                                    (cur - prev).abs() >= PRE_EXTRACT_TEMP_HTTP_DELTA_C
+                                }
+                                (Some(_), None) => true,
+                                _ => false,
+                            };
+                        if relay.dirty_stage
+                            || pre_extract_temp_crossed
+                            || now.duration_since(relay.last_flush) >= interval
+                        {
                             relay.seq += 1;
                             let include_keyframe = relay.seq == 1
                                 || relay.dirty_stage
+                                || pre_extract_temp_crossed
                                 || now.duration_since(relay.last_keyframe) >= keyframe_interval;
                             let payload = build_espresso_payload(
                                 relay,
@@ -1321,6 +1387,7 @@ pub async fn run_live_relay(app: Arc<App>, mut rx: mpsc::Receiver<LiveTapEvent>)
                             relay.last_flush = now;
                             if include_keyframe {
                                 relay.last_keyframe = now;
+                                relay.last_keyframe_temp_c = relay.current_temp_c;
                             }
 
                             let sent_over_ws = relay
@@ -1477,18 +1544,30 @@ fn build_espresso_payload(
     lifecycle_state: &str,
     terminal_reason: Option<&str>,
 ) -> Value {
+    let mut meta = json!({
+        "profileId": relay.profile_id,
+        "profileName": relay.profile_name,
+        "targetWeightG": relay.target_weight_g,
+        "targetTempC": relay.target_temp_c,
+        "currentTempC": relay.current_temp_c,
+        "stageNames": relay.stage_names,
+        "state": relay.last_state,
+        "stageName": relay.last_stage_name,
+        "extracting": relay.last_extracting,
+    });
+    if let Some(meta_obj) = meta.as_object_mut() {
+        if let Some(algo) = relay.heating_algorithm {
+            meta_obj.insert("heatingAlgorithm".into(), json!(algo));
+            if let Some(scale) = legacy_temperature_scale_for_algorithm(Some(algo)) {
+                meta_obj.insert("temperatureScale".into(), json!(scale));
+            }
+        }
+        if let Some(eta_s) = relay.heating_eta_s {
+            meta_obj.insert("heatingEtaS".into(), json!(eta_s));
+        }
+    }
     let mut esp = json!({
-        "meta": {
-            "profileId": relay.profile_id,
-            "profileName": relay.profile_name,
-            "targetWeightG": relay.target_weight_g,
-            "targetTempC": relay.target_temp_c,
-            "currentTempC": relay.current_temp_c,
-            "stageNames": relay.stage_names,
-            "state": relay.last_state,
-            "stageName": relay.last_stage_name,
-            "extracting": relay.last_extracting,
-        },
+        "meta": meta,
         "samples": relay.pending_batch,
     });
     if include_keyframe
@@ -1733,6 +1812,9 @@ mod tests {
             target_weight_g: Some(40.0),
             target_temp_c: Some(92.0),
             current_temp_c: Some(91.5),
+            heating_algorithm: Some("v4"),
+            heating_eta_s: Some(18.5),
+            last_keyframe_temp_c: Some(91.0),
             stage_names: vec!["Fill".into(), "Bloom".into()],
             last_state: "brewing".into(),
             last_stage_name: Some("click to start".into()),
@@ -1770,6 +1852,63 @@ mod tests {
         assert_eq!(payload["lifecycleState"], json!("active"));
         assert!(payload["producerGeneration"].as_u64().unwrap_or(0) > 0);
         assert!(payload.get("terminalReason").is_none());
+        assert_eq!(payload["espresso"]["meta"]["heatingAlgorithm"], json!("v4"));
+        assert_eq!(
+            payload["espresso"]["meta"]["temperatureScale"],
+            json!("precise")
+        );
+        assert_eq!(payload["espresso"]["meta"]["heatingEtaS"], json!(18.5));
+    }
+
+    /// 1. **Customer/Dial regression prevented:** preheat ETA in Community Live
+    ///    Brew must ignore `"NaN"` and out-of-range values while surfacing valid
+    ///    Brew Temp v4 countdowns.
+    /// 2. **Expected-value source:** `resolve_heating_eta_s` range [0, 3600].
+    /// 3. **Bug caught:** emitting NaN or negative/huge ETA to Community.
+    #[test]
+    fn resolve_heating_eta_s_filters_nan_and_out_of_range() {
+        let mut s = esp::SensorData::default();
+        assert_eq!(resolve_heating_eta_s(Some(&s)), None);
+
+        s.heating_eta_s = esp::PyNum::Float(24.5);
+        assert_eq!(resolve_heating_eta_s(Some(&s)), Some(24.5));
+
+        s.heating_eta_s = esp::PyNum::Float(-1.0);
+        assert_eq!(resolve_heating_eta_s(Some(&s)), None);
+
+        s.heating_eta_s = esp::PyNum::Float(5000.0);
+        assert_eq!(resolve_heating_eta_s(Some(&s)), None);
+    }
+
+    /// 1. **Customer/Dial regression prevented:** Community must accurately
+    ///    identify Brew Temp v4 vs legacy machines from live telemetry without
+    ///    requiring LAN access.
+    /// 2. **Expected-value source:** `EspInfo::temperature_controls_supported()`.
+    /// 3. **Bug caught:** cloud-paired v4 machines stuck as legacy.
+    #[test]
+    fn active_heating_algorithm_detects_v4_and_legacy_from_esp_info() {
+        let (_dir, app) = crate::testing::app();
+        assert_eq!(active_heating_algorithm(&app), None);
+
+        let v4_info = esp::EspInfo {
+            heating_aggression: Some("turbo".into()),
+            boiling_temperature: Some(100.0),
+            ..esp::EspInfo::default()
+        };
+        app.machine.state.lock().esp_info = Some(v4_info);
+        assert_eq!(active_heating_algorithm(&app), Some("v4"));
+        assert_eq!(
+            legacy_temperature_scale_for_algorithm(active_heating_algorithm(&app)),
+            Some("precise")
+        );
+
+        let legacy_info = esp::EspInfo::default();
+        app.machine.state.lock().esp_info = Some(legacy_info);
+        assert_eq!(active_heating_algorithm(&app), Some("legacy"));
+        assert_eq!(
+            legacy_temperature_scale_for_algorithm(active_heating_algorithm(&app)),
+            Some("classic")
+        );
     }
 
     /// 1. **Customer/Dial regression prevented:** late-joining live viewers
