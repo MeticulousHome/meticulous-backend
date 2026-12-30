@@ -2072,3 +2072,175 @@ async fn pour_over_batch_brew_40g_bloom_is_never_zeroed_as_grounds_or_hardware()
     assert_eq!(snap.pours.len(), 1);
     assert!((snap.pours[0].water_g - 103.0).abs() <= 1.0);
 }
+
+/// 1. Regression prevented: stopping a guided pour 4-6g early (matching the Dial's early
+///    "STOP POURING" cue at 7-8 g/s) left `completed_target_count` stuck on the completed pour,
+///    so after Pour 4 (e.g. 244.8g / 250g) the session stayed in `waiting` with `activeTarget = 4`
+///    (locking the Dial on flashing "POUR 4 NOW") instead of entering `drawdown`.
+/// 2. Expected values: proportional stop tolerance `(water_g * 0.15).clamp(3.0, 12.0)` in
+///    `crates/backend/src/pour_over_session.rs` (`advance_completed_targets`), while an actual
+///    mid-pour split well below tolerance stays on the current target.
+/// 3. Bug caught: fixed 3.0g `GUIDED_STOP_TOLERANCE_G` fails on Pour 3 (185.9g vs 190g) and
+///    Pour 4 (244.8g vs 250g), leaving stage in `waiting` instead of `drawdown`.
+#[tokio::test]
+async fn guided_pour_over_advances_targets_and_enters_drawdown_when_stopping_within_pour_tolerance()
+{
+    let (_dir, app) = app();
+    app.profiles.init(&app);
+    app.pour_over.init();
+    let profile_id = Uuid::new_v4().to_string();
+    let saved = call(
+        &app,
+        Method::PUT,
+        &format!("/api/v2/profiles/{profile_id}"),
+        json!({
+            "version": 1,
+            "brew_type": "pour_over",
+            "id": profile_id,
+            "name": "DAK Filter 4-Pour",
+            "author": "Test",
+            "author_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "display": {
+                "accentColor": "#23383F",
+                "shortDescription": "Four pour test",
+                "description": "Four pour test."
+            },
+            "recipe": {
+                "coffee_dose_g": 15,
+                "total_water_g": 250,
+                "water_temperature_c": 93,
+                "target_total_time_s": 120,
+                "target_total_time_max_s": 150
+            },
+            "stages": [
+                {
+                    "key": "pour-1",
+                    "name": "Pour 1",
+                    "starts_at_s": 0,
+                    "pour": { "water_g": 50, "duration_s": 6, "target_cumulative_water_g": 50, "flow_rate_g_s": 8.3, "pattern": "spiral_out" }
+                },
+                {
+                    "key": "pour-2",
+                    "name": "Pour 2",
+                    "starts_at_s": 30,
+                    "pour": { "water_g": 70, "duration_s": 9, "target_cumulative_water_g": 120, "flow_rate_g_s": 7.8, "pattern": "spiral_out" }
+                },
+                {
+                    "key": "pour-3",
+                    "name": "Pour 3",
+                    "starts_at_s": 60,
+                    "pour": { "water_g": 70, "duration_s": 9, "target_cumulative_water_g": 190, "flow_rate_g_s": 7.8, "pattern": "spiral_out" }
+                },
+                {
+                    "key": "pour-4",
+                    "name": "Pour 4",
+                    "starts_at_s": 90,
+                    "pour": { "water_g": 60, "duration_s": 12, "target_cumulative_water_g": 250, "flow_rate_g_s": 5.0, "pattern": "spiral_out" }
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(saved.status_code(), 200);
+
+    let started = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "profile", "profileId": profile_id, "doseG": 15.0 }).to_string(),
+    )
+    .await;
+    assert_eq!(started.status_code(), 200);
+
+    // Arm ready on a 300g rig.
+    let base_raw = 300.0;
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(500.0), base_raw, 0.0);
+    let _ = call(
+        &app,
+        Method::PUT,
+        "/api/v2/pour-over/session",
+        json!({ "armReady": true }).to_string(),
+    )
+    .await;
+    assert_eq!(app.pour_over_session.snapshot().stage, "ready");
+
+    let run_pour = |start_t: f64, from_w: f64, to_w: f64| {
+        let steps = 28;
+        let dt = 250.0;
+        let delta = to_w - from_w;
+        let flow = delta / ((steps as f64) * dt / 1000.0);
+        for i in 1..=steps {
+            let t = start_t + (i as f64) * dt;
+            let w = from_w + delta * (i as f64) / (steps as f64);
+            app.pour_over_session
+                .tick_scale_frame(&app, Some(t), base_raw + w, flow);
+        }
+        let end_t = start_t + (steps as f64) * dt;
+        for j in 1..=6 {
+            app.pour_over_session.tick_scale_frame(
+                &app,
+                Some(end_t + (j as f64) * 250.0),
+                base_raw + to_w,
+                0.0,
+            );
+        }
+    };
+
+    // P1: 0 -> 49.4g (target 50g)
+    run_pour(1_000.0, 0.0, 49.4);
+    assert_eq!(
+        app.pour_over_session
+            .snapshot()
+            .active_target
+            .as_ref()
+            .map(|t| t.number),
+        Some(2)
+    );
+
+    // P2: 49.4 -> 121.5g (target 120g)
+    run_pour(31_000.0, 49.4, 121.5);
+    assert_eq!(
+        app.pour_over_session
+            .snapshot()
+            .active_target
+            .as_ref()
+            .map(|t| t.number),
+        Some(3)
+    );
+
+    // Genuine split pour on P3 (+25g -> 146.5g of 190g): must NOT advance past P3.
+    run_pour(55_000.0, 121.5, 146.5);
+    assert_eq!(
+        app.pour_over_session
+            .snapshot()
+            .active_target
+            .as_ref()
+            .map(|t| t.number),
+        Some(3),
+        "partial split pour well below tolerance must keep activeTarget on Pour 3"
+    );
+
+    // Finish P3 at 185.9g (4.1g short of 190g, within 15% of 70g = 10.5g): must advance to P4.
+    run_pour(65_000.0, 146.5, 185.9);
+    let after_p3 = app.pour_over_session.snapshot();
+    assert_eq!(after_p3.stage, "waiting");
+    assert_eq!(
+        after_p3.active_target.as_ref().map(|t| t.number),
+        Some(4),
+        "Pour 3 at 185.9g / 190g must advance to Pour 4"
+    );
+
+    // P4: 185.9 -> 244.8g (5.2g short of 250g, within 15% of 60g = 9.0g): must enter drawdown!
+    run_pour(95_000.0, 185.9, 244.8);
+    let after_p4 = app.pour_over_session.snapshot();
+    assert_eq!(
+        after_p4.stage, "drawdown",
+        "Final Pour 4 at 244.8g / 250g must enter drawdown instead of sticking in waiting"
+    );
+    assert!(
+        after_p4.active_target.is_none(),
+        "No active pour target should remain once final pour completes"
+    );
+}

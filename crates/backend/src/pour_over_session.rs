@@ -110,6 +110,11 @@ const PREP_COFFEE_MIN_RATIO: f64 = 0.75;
 const PREP_COFFEE_MAX_RATIO: f64 = 1.40;
 const PREP_SUSPICIOUS_MIN_G: f64 = 32.0;
 const GUIDED_STOP_TOLERANCE_G: f64 = 3.0;
+/// Proportional stop tolerance (15% of a pour's planned water, clamped to `[3g, 12g]`)
+/// so obeying the Dial's early "STOP POURING" lead (~4–8g at 7–8 g/s) marks the pour
+/// complete and enters drawdown instead of getting stuck on "POUR N NOW".
+const GUIDED_STOP_TOLERANCE_RATIO: f64 = 0.15;
+const GUIDED_STOP_TOLERANCE_MAX_G: f64 = 12.0;
 const MAX_PLAUSIBLE_WATER_RISE_GPS: f64 = 15.0;
 const MAX_FILTER_INTERVAL_MS: f64 = 250.0;
 
@@ -1729,7 +1734,9 @@ impl LiveSession {
 
     fn advance_completed_targets(&mut self) {
         while let Some(target) = self.pour_targets.get(self.completed_target_count) {
-            if self.peak_water_g >= target.stop_weight_g - GUIDED_STOP_TOLERANCE_G {
+            let tolerance_g = (target.water_g * GUIDED_STOP_TOLERANCE_RATIO)
+                .clamp(GUIDED_STOP_TOLERANCE_G, GUIDED_STOP_TOLERANCE_MAX_G);
+            if self.peak_water_g >= target.stop_weight_g - tolerance_g {
                 self.completed_target_count += 1;
             } else {
                 break;
@@ -2942,6 +2949,7 @@ impl PourOverSessionManager {
                             session.committed_water_g =
                                 session.committed_water_g.max(resumed_water_g);
                             session.peak_water_g = session.peak_water_g.max(resumed_water_g);
+                            session.advance_completed_targets();
                         }
                         session.flow_gps = 0.0;
                         session.flow_estimator.reanchor(now, resumed_water_g);
