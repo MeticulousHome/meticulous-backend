@@ -2244,3 +2244,87 @@ async fn guided_pour_over_advances_targets_and_enters_drawdown_when_stopping_wit
         "No active pour target should remain once final pour completes"
     );
 }
+
+/// 1. Regression prevented: placing a preloaded brewer+server+coffee rig on the scale and
+///    starting to pour water directly without first pressing Confirm left the session stuck
+///    in `waiting_for_rig` (flagging "Brewer? Press Tare" or re-zeroing Pour 1 as hardware)
+///    and dropped the entire first pour.
+/// 2. Expected values: continuous pour-rate rise (`1.0..=22.0 g/s`, `>= 1.5s`) crossing above
+///    `max_auto` (`15g * 1.4 = 21g`) in `crates/backend/src/pour_over_session.rs` transitions
+///    directly to `pouring` as Pour 1 anchored at the pre-pour rig weight (`0g` lost), keeping
+///    `doseG = 15.0`, while a discrete 45g brewer drop still flags `prep_suspicious_hardware`.
+/// 3. Bug caught: without `prep_water_pour_rise` / `start_pour_from_prep`, pouring 45g straight
+///    from `waiting_for_rig` never enters `pouring` and fails with `stage == "waiting_for_rig"`.
+#[tokio::test]
+async fn pouring_water_directly_into_preloaded_brewer_auto_starts_pour_1_without_losing_grams() {
+    let (_dir, app) = app();
+    app.profiles.init(&app);
+    app.pour_over.init();
+    let profile_id = save_two_pour_profile(&app).await;
+
+    let started = call(
+        &app,
+        Method::POST,
+        "/api/v2/pour-over/session/start",
+        json!({ "mode": "profile", "profileId": profile_id, "doseG": 15.0 }).to_string(),
+    )
+    .await;
+    assert_eq!(started.status_code(), 200);
+
+    // 1. User places Server + Brewer + preloaded 15g coffee (261.8g total) on the scale;
+    //    it latches as the settled rig baseline in `waiting_for_rig` (0.0g delta).
+    let rig_raw = 261.8;
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1_000.0), rig_raw, 0.0);
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(1_700.0), rig_raw, 0.0);
+    let settled = app.pour_over_session.snapshot();
+    assert_eq!(settled.stage, "waiting_for_rig");
+    assert!(settled.prep_rig_settled);
+
+    // 2. Without pressing Confirm, user pours 45g of water continuously at ~6 g/s over 7.5s.
+    let mut t = 3_000.0;
+    app.pour_over_session
+        .tick_scale_frame(&app, Some(t), rig_raw, 0.0);
+    for step in 1..=30 {
+        t += 250.0;
+        let poured = (step as f64) * 1.5; // 6.0 g/s -> 45.0g total
+        app.pour_over_session
+            .tick_scale_frame(&app, Some(t), rig_raw + poured, 6.0);
+    }
+    let pouring = app.pour_over_session.snapshot();
+    assert_eq!(
+        pouring.stage, "pouring",
+        "continuous pour past max coffee dose must auto-start Pour 1"
+    );
+    assert_eq!(pouring.dose_g, 15.0, "must preserve recipe dose (15g)");
+    assert!(
+        (pouring.weight_g - 45.0).abs() <= 0.5,
+        "must preserve all 45g from pre-pour rig baseline, got {}",
+        pouring.weight_g
+    );
+    assert!(
+        pouring.elapsed_ms >= 6_500.0,
+        "brew clock must backdate to pour start, got {}ms",
+        pouring.elapsed_ms
+    );
+
+    // 3. Stop pouring -> commits Pour 1 (~45g) and advances to Pour 2!
+    for j in 1..=6 {
+        app.pour_over_session.tick_scale_frame(
+            &app,
+            Some(t + (j as f64) * 250.0),
+            rig_raw + 45.0,
+            0.0,
+        );
+    }
+    let after_p1 = app.pour_over_session.snapshot();
+    assert_eq!(after_p1.stage, "waiting");
+    assert_eq!(after_p1.pours.len(), 1);
+    assert!((after_p1.pours[0].water_g - 45.0).abs() <= 0.5);
+    assert_eq!(
+        after_p1.active_target.as_ref().map(|t| t.number),
+        Some(2),
+        "Pour 1 (~45g) must advance activeTarget to Pour 2"
+    );
+}

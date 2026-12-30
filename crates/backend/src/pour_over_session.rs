@@ -109,6 +109,14 @@ const PREP_READY_HARDWARE_ADD_MIN_G: f64 = 30.0;
 const PREP_COFFEE_MIN_RATIO: f64 = 0.75;
 const PREP_COFFEE_MAX_RATIO: f64 = 1.40;
 const PREP_SUSPICIOUS_MIN_G: f64 = 32.0;
+/// Continuous pour-rate stream in `waiting_for_rig`/`weigh_coffee` crossing above
+/// `max_auto` (`target_dose * 1.4`) auto-starts Pour 1 from the pre-pour settled rig
+/// weight so pouring straight into a preloaded brewer never loses Pour 1.
+const PREP_POUR_THROUGH_MIN_STEP_GPS: f64 = 0.5;
+const PREP_POUR_THROUGH_MIN_AVG_GPS: f64 = 1.0;
+const PREP_POUR_THROUGH_MAX_GPS: f64 = 22.0;
+const PREP_POUR_THROUGH_MIN_WINDOWS: u32 = 4;
+const PREP_POUR_THROUGH_MIN_SPAN_MS: f64 = 1_500.0;
 const GUIDED_STOP_TOLERANCE_G: f64 = 3.0;
 /// Proportional stop tolerance (15% of a pour's planned water, clamped to `[3g, 12g]`)
 /// so obeying the Dial's early "STOP POURING" lead (~4–8g at 7–8 g/s) marks the pour
@@ -892,6 +900,61 @@ impl SmoothRiseTracker {
             && gained_g >= MIN_RETAINED_POUR_G
             && (START_FLOW_GPS..=SHAKE_RESUME_RISE_MAX_GPS).contains(&avg_gps)
     }
+
+    /// Strict unbroken pour-stream detector used during setup (`waiting_for_rig` / `weigh_coffee`)
+    /// to distinguish pouring water straight into a preloaded brewer from discrete hardware drops
+    /// (> 22 g/s or < 1.5s) and paused spoon-by-spoon coffee additions.
+    fn update_continuous_pour(
+        &mut self,
+        now_ms: f64,
+        weight_g: f64,
+        trigger_weight_g: f64,
+    ) -> bool {
+        let Some(prev_ms) = self.prev_ms else {
+            self.prev_ms = Some(now_ms);
+            self.prev_w = weight_g;
+            return false;
+        };
+        let dt_ms = now_ms - prev_ms;
+        if dt_ms < DETECTOR_MIN_WINDOW_MS {
+            return false;
+        }
+        let dt_s = dt_ms / 1000.0;
+        let step_g = weight_g - self.prev_w;
+        let step_gps = step_g / dt_s;
+        self.prev_ms = Some(now_ms);
+        self.prev_w = weight_g;
+
+        if (PREP_POUR_THROUGH_MIN_STEP_GPS..=PREP_POUR_THROUGH_MAX_GPS).contains(&step_gps) {
+            if self.start_ms.is_none() {
+                self.start_ms = Some(prev_ms);
+                self.start_w = (weight_g - step_g).max(0.0);
+                self.rising_windows = 1;
+            } else {
+                self.rising_windows += 1;
+            }
+        } else {
+            self.start_ms = None;
+            self.rising_windows = 0;
+            return false;
+        }
+
+        let Some(start_ms) = self.start_ms else {
+            return false;
+        };
+        let span_ms = now_ms - start_ms;
+        let gained_g = weight_g - self.start_w;
+        let avg_gps = if span_ms > 0.0 {
+            gained_g / (span_ms / 1000.0)
+        } else {
+            0.0
+        };
+        self.rising_windows >= PREP_POUR_THROUGH_MIN_WINDOWS
+            && span_ms >= PREP_POUR_THROUGH_MIN_SPAN_MS
+            && weight_g > trigger_weight_g
+            && gained_g > trigger_weight_g * 0.75
+            && (PREP_POUR_THROUGH_MIN_AVG_GPS..=PREP_POUR_THROUGH_MAX_GPS).contains(&avg_gps)
+    }
 }
 
 // ---- Live Session State & Socket.IO Payload --------------------------------
@@ -1222,6 +1285,7 @@ struct LiveSession {
     disturbance_stability: StabilityWindow,
     disturbance_rise: SmoothRiseTracker,
     pause_resume_rise: SmoothRiseTracker,
+    prep_water_pour_rise: SmoothRiseTracker,
     flow_estimator: PourFlowEstimator,
     last_sample_ms: f64,
     detector: PourDetector,
@@ -1439,6 +1503,7 @@ impl LiveSession {
         self.prep_captured_rig_stability.reset();
         self.ready_negative_stability.reset();
         self.ready_grounds_stability.reset();
+        self.prep_water_pour_rise.reset(0.0, None);
     }
 
     fn matches_known_brewer_or_cluster(
@@ -1730,6 +1795,104 @@ impl LiveSession {
         self.prep_captured_rig_stability.reset();
         self.empty_pause_stability.reset();
         self.pause_resume_rise.reset(0.0, None);
+        self.prep_water_pour_rise.reset(0.0, None);
+    }
+
+    /// Auto-starts Pour 1 directly from setup when the user places a preloaded brewer
+    /// on the scale and starts pouring water without tapping Confirm first.
+    /// Anchors water zero at the pre-pour settled rig weight (`base_raw_g`) so zero
+    /// grams or seconds of Pour 1 are lost.
+    fn start_pour_from_prep(
+        &mut self,
+        base_raw_g: f64,
+        raw_weight_g: f64,
+        rise_start_ms: f64,
+        now_ms: f64,
+        equipment: &PourOverEquipmentContext,
+    ) {
+        self.apply_scaled_dose(self.prep_target_dose_g);
+        if self.brewer_weight_g > 0.0 && base_raw_g > self.brewer_weight_g {
+            let est_server_g =
+                round_tenth((base_raw_g - self.brewer_weight_g - self.dose_g).max(0.0));
+            if est_server_g > 10.0 {
+                self.server_weight_g = Some(est_server_g);
+                if let Some(vessel) = equipment.match_vessel(est_server_g) {
+                    self.vessel_id = Some(vessel.id.clone());
+                    self.vessel_name = Some(vessel.name.clone());
+                }
+            }
+        }
+        let water_g = round_tenth((raw_weight_g - base_raw_g).max(0.0));
+        let elapsed_ms = (now_ms - rise_start_ms).clamp(0.0, MAX_BREW_DURATION_MS);
+        let span_s = (elapsed_ms / 1000.0).max(0.1);
+        let est_flow = plausible_peak_flow(water_g / span_s);
+
+        self.water_baseline_raw_g = Some(base_raw_g);
+        self.last_valid_load_raw_g = Some(raw_weight_g);
+        self.brew_start_ms = Some(rise_start_ms);
+        self.started_at_iso = iso_now();
+        self.elapsed_ms = elapsed_ms;
+        self.weight_g = water_g;
+        self.flow_gps = est_flow;
+        self.committed_water_g = water_g;
+        self.peak_water_g = water_g;
+        self.last_peak_filter_ms = Some(now_ms);
+        self.reset_disturbance_state(water_g, Some(now_ms));
+        self.flow_estimator.reanchor(now_ms, water_g);
+        self.detector.reset();
+        self.detector.pouring = true;
+        self.detector.previous = Some(DetectorSample {
+            time_ms: now_ms,
+            weight_g: water_g,
+            flow_gps: est_flow,
+        });
+        self.active_pour = Some(ActivePour {
+            number: 1,
+            start_time_ms: 0.0,
+            start_weight_g: 0.0,
+            baseline_water_g: 0.0,
+            peak_weight_g: water_g,
+            peak_flow_gps: est_flow,
+        });
+        self.samples.clear();
+        self.samples.push(RecordedSample {
+            t: 0.0,
+            w: 0.0,
+            f: round_tenth(est_flow),
+            p: 1,
+        });
+        if elapsed_ms >= SAMPLE_INTERVAL_MS {
+            self.samples.push(RecordedSample {
+                t: elapsed_ms.round(),
+                w: water_g,
+                f: round_tenth(est_flow),
+                p: 1,
+            });
+            self.last_sample_ms = elapsed_ms;
+        } else {
+            self.last_sample_ms = 0.0;
+        }
+        self.stage = "pouring".into();
+        self.prep_coffee_g = None;
+        self.prep_suspicious_hardware = false;
+        self.prep_grounds_auto_tared_g = None;
+        self.prep_detected_brewer_label = None;
+        self.prep_detected_brewer_weight_g = None;
+        self.prep_detected_brewer_source = None;
+        self.prep_pending_dose_g = None;
+        self.prep_auto_arm_progress = 0.0;
+        self.prep_auto_arm_suppressed = false;
+        self.prep_suppressed_raw_g = None;
+        self.ready_lift_since_ms = None;
+        self.pause_auto_save_sec = None;
+        self.stability.reset();
+        self.prep_hardware_stability.reset();
+        self.prep_coffee_stability.reset();
+        self.prep_bean_capture_stability.reset();
+        self.prep_captured_rig_stability.reset();
+        self.empty_pause_stability.reset();
+        self.pause_resume_rise.reset(water_g, Some(now_ms));
+        self.prep_water_pour_rise.reset(0.0, None);
     }
 
     fn advance_completed_targets(&mut self) {
@@ -2123,6 +2286,7 @@ impl PourOverSessionManager {
                 disturbance_stability: StabilityWindow::default(),
                 disturbance_rise: SmoothRiseTracker::default(),
                 pause_resume_rise: SmoothRiseTracker::default(),
+                prep_water_pour_rise: SmoothRiseTracker::default(),
                 flow_estimator: PourFlowEstimator::default(),
                 last_sample_ms: 0.0,
                 detector: PourDetector::default(),
@@ -2617,6 +2781,24 @@ impl PourOverSessionManager {
 
             if let Some(base) = session.prep_baseline_raw_g {
                 let coffee_g = round_tenth((raw_weight_g - base).max(0.0));
+                let can_pour_from_settled_rig =
+                    session.stage == "weigh_coffee" || base >= min_rig_for_auto_arm;
+                if !session.prep_auto_arm_suppressed
+                    && can_pour_from_settled_rig
+                    && session
+                        .prep_water_pour_rise
+                        .update_continuous_pour(now, coffee_g, max_auto)
+                {
+                    let rise_start_ms = session.prep_water_pour_rise.start_ms.unwrap_or(now);
+                    session.start_pour_from_prep(
+                        base,
+                        raw_weight_g,
+                        rise_start_ms,
+                        now,
+                        &equipment_snapshot,
+                    );
+                    return (Some(session.snapshot()), auto_record);
+                }
                 session.prep_coffee_g = Some(coffee_g);
                 session.weight_g = if session.stage == "weigh_coffee" {
                     coffee_g
@@ -2763,6 +2945,7 @@ impl PourOverSessionManager {
                     if settled {
                         session.prep_baseline_raw_g = Some(raw_weight_g);
                         session.prep_coffee_g = Some(0.0);
+                        session.prep_water_pour_rise.reset(0.0, Some(now));
                         session
                             .try_unique_vessel_brewer_pair_match(&equipment_snapshot, raw_weight_g);
                         session.stability.reset();
