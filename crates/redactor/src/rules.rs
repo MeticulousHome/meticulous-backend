@@ -138,6 +138,7 @@ pub struct RedactionCancelled;
 pub(crate) struct Rules {
     cred_kv: Regex,
     cred_nm: Regex,
+    bearer_token: Regex,
     mac: Regex,
     ssid: Vec<SsidRule>,
     tz_abbrev: Regex,
@@ -198,20 +199,26 @@ impl Rules {
             ci("passphrase"),
             ci("psk"),
             format!("{}_?{}_?{}", ci("pre"), ci("shared"), ci("key")),
+            format!("{}[ _-]?{}", ci("pairing"), ci("code")),
             ci("secret"),
+            format!("{}_?{}", ci("bearer"), ci("token")),
             ci("token"),
             format!("{}[_-]?{}", ci("api"), ci("key")),
             ci("authorization"),
             ci("bearer"),
         ]
         .join("|");
+        // [A-Za-z0-9._~+/-] under CPython re.IGNORECASE (adds i/k/s folds).
+        let bearer_chars = r"A-Za-z\x{130}\x{131}\x{17F}\x{212A}0-9._~+/-";
+        let bearer_ci = ci("bearer");
         // _CRED_VALUE under re.IGNORECASE: the token alternatives fold too.
         let cred_value = format!(
-            r#"(?P<val>\[{redacted}\]|\[(?:{ssid}|{mac}|{ipv6})_[0-9a-fA-F]{{8}}\]|'[^'\n]*'|"[^"\n]*"|[^{ws},;}}\]]+)"#,
+            r#"(?P<val>\[{redacted}\]|\[(?:{ssid}|{mac}|{ipv6})_[0-9a-fA-F]{{8}}\]|'[^'\n]*'|"[^"\n]*"|{bearer}[{ws}]+[{bearer_chars}]{{8,}}={{0,2}}|[^{ws},;}}\]]+)"#,
             redacted = ci("REDACTED"),
             ssid = ci("SSID"),
             mac = ci("MAC"),
             ipv6 = ci("IPV6"),
+            bearer = bearer_ci,
         );
         // RE_CRED_KV without its `\b`s: the leading one is checked by hand
         // (see sub_cred_kv) and the trailing one always holds, because what
@@ -223,6 +230,11 @@ impl Rules {
             r"(?P<key>{added}[{ws}]+'(?:{cred_key})'[{ws}]+{value}[{ws}]+)(?P<val>'[^'\n]*')",
             added = ci("added"),
             value = ci("value"),
+        ));
+        // RE_BEARER_TOKEN without its `\b` and trailing negative lookahead,
+        // both checked by hand in sub_bearer_token.
+        let bearer_token = compile(&format!(
+            r"(?P<key>{bearer_ci})(?P<sep>[{ws}]+)(?P<val>[{bearer_chars}]{{8,}}={{0,2}})"
         ));
         // RE_MAC without its `\b`s, which are checked by hand.
         let mac = compile(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}");
@@ -293,6 +305,7 @@ impl Rules {
         Rules {
             cred_kv,
             cred_nm,
+            bearer_token,
             mac,
             ssid,
             tz_abbrev,
@@ -365,6 +378,9 @@ impl Rules {
         }
         if count_byte(&cur, b'\'') >= 4 {
             apply(&mut cur, |l| self.sub_cred_nm(l));
+        }
+        if contains_ignorecase_bearer(&cur) {
+            apply(&mut cur, |l| self.sub_bearer_token(l));
         }
         if count_byte(&cur, b':') >= 5 {
             apply(&mut cur, |l| self.sub_mac(l, key));
@@ -459,6 +475,19 @@ impl Rules {
         })
     }
 
+    /// Rule 1c, `RE_BEARER_TOKEN.sub(_sub_cred, line)`.
+    fn sub_bearer_token<'t>(&self, line: &'t str) -> Cow<'t, str> {
+        sub_regex(&self.bearer_token, line, |text, caps| {
+            let whole = caps.get(0).expect("group 0 always participates");
+            if prev_char(text, whole.start()).is_some_and(is_word)
+                || next_char(text, whole.end()).is_some_and(is_bearer_lookahead)
+            {
+                return Sub::Veto;
+            }
+            sub_cred(&caps["key"], &caps["sep"], &caps["val"])
+        })
+    }
+
     /// Rule 2, MAC addresses.
     fn sub_mac<'t>(&self, line: &'t str, key: &[u8]) -> Cow<'t, str> {
         sub_regex(&self.mac, line, |text, caps| {
@@ -480,6 +509,27 @@ impl Rules {
 
 fn count_byte(s: &str, byte: u8) -> usize {
     s.bytes().filter(|&b| b == byte).count()
+}
+
+/// Whether `s` contains ASCII `bearer` case-insensitively (none of its letters
+/// have non-ASCII CPython `re.IGNORECASE` folds).
+fn contains_ignorecase_bearer(s: &str) -> bool {
+    s.as_bytes()
+        .windows(6)
+        .any(|w| w.eq_ignore_ascii_case(b"bearer"))
+}
+
+/// `[A-Za-z0-9._~+/-=]` under CPython `re.IGNORECASE`.
+///
+/// PARITY: in `redactor.py`, `-` sits between `/` (0x2F) and `=` (0x3D) in the
+/// trailing lookahead class, so CPython parses `/-=` as the ASCII range
+/// `'/'..='='` (including `:`, `;` and `<`, and excluding literal `-`).
+fn is_bearer_lookahead(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '.' | '_' | '~' | '+' | '/'..='=' | '\u{130}' | '\u{131}' | '\u{17F}' | '\u{212A}'
+        )
 }
 
 /// Whether `s` contains `ssid` as `re.IGNORECASE` reads it (R4h and R4i

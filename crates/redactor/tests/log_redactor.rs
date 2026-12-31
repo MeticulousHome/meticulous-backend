@@ -93,6 +93,38 @@ fn network_manager_credential_form_is_redacted() {
     );
 }
 
+/// `LogRedactorTests.test_pairing_code_and_bearer_tokens_are_redacted`.
+#[test]
+fn pairing_code_and_bearer_tokens_are_redacted() {
+    let text = [
+        "pairing code: 482913",
+        "Authorization: Bearer abcDEF-123_xyz987",
+        "request header Bearer abcDEF-123_xyz987",
+        "bearer_token=abcDEF-123_xyz987",
+    ]
+    .join("\n");
+
+    let output = redact(&text);
+
+    assert!(!output.contains("482913"));
+    assert!(!output.contains("abcDEF-123_xyz987"));
+    assert_eq!(
+        output,
+        [
+            "pairing code: [REDACTED]",
+            "Authorization: [REDACTED]",
+            "request header Bearer [REDACTED]",
+            "bearer_token=[REDACTED]",
+        ]
+        .join("\n")
+    );
+    assert_eq!(redact("bearer token missing"), "bearer token missing");
+    assert_eq!(
+        redact("request header Bearer abcDEF-123==="),
+        "request header Bearer abcDEF-123==="
+    );
+}
+
 /// `LogRedactorTests.test_credentials_run_before_identifier_rules`.
 #[test]
 fn credentials_run_before_identifier_rules() {
